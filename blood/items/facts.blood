@@ -1,0 +1,401 @@
+namespace items
+
+/// The numbers a `#` in a sentence can be.
+@derive(Copy, Eq, Show)
+pub struct Range { pub low: f64, pub high: f64 }
+
+/// One sentence of a modifier with a `#` for every number, and what each number can be.
+@derive(Eq, Show)
+pub struct Part { pub text: str, pub ranges: Vec<Range> }
+
+/// A row of `facts["affixes"]["mods"]`; its place in the list is the modifier's id.
+pub struct ModFact {
+    pub name: str
+    pub side: str
+    pub level: i64
+    pub family: str
+    pub parts: Vec<Part>
+}
+
+/// A row of `facts["affixes"]["groups"]`: bases that share their modifiers. `mods` are ids.
+pub struct GroupFact { pub cls: str, pub tags: Vec<str>, pub mods: Vec<u64> }
+
+@derive(Copy)
+pub struct BaseFact { pub group: u64, pub level: i64 }
+
+/// `facts["affixes"]`. `bases` keeps the order of the file.
+pub struct Affixes {
+    pub mods: Vec<ModFact>
+    pub groups: Vec<GroupFact>
+    pub bases: Map<str, BaseFact>
+}
+
+/// A modifier (by id) that an Essence can give, and how often.
+@derive(Copy)
+pub struct Chance { pub id: u64, pub p: f64 }
+
+/// A row of `g["ess"]`. `swap`: it takes a modifier away first.
+pub struct EssenceFact { pub name: str, pub swap: bool, pub out: Vec<Chance> }
+
+/// A row of `g["des"]`: a modifier of the Abyss and its lord (-1: none).
+@derive(Copy)
+pub struct DeepFact { pub id: u64, pub lord: i64 }
+
+/// A row of `g["blood"]`: a modifier and the Bloodvial it comes from.
+pub struct VialFact { pub id: u64, pub vial: str }
+
+/// A row of `facts["craft"]["groups"]`; `w` stands beside the ids of the same group in `affixes`.
+pub struct Odds {
+    pub w: Vec<f64>
+    pub sure: i64
+    pub ess: Vec<EssenceFact>
+    pub des: Vec<DeepFact>
+    pub blood: Vec<VialFact>
+}
+
+/// A row of `facts["craft"]["bones"]`. `most` and `floor` are item levels, 0: no limit.
+pub struct Bone {
+    pub name: str
+    pub classes: Vec<str>
+    pub most: i64
+    pub floor: i64
+    pub sure: i64
+    pub luck: f64
+    pub lords: bool
+}
+
+/// A row of `facts["craft"]["marks"]`. `blood`: a Bloodvial.
+pub struct Mark {
+    pub name: str
+    pub classes: Vec<str>
+    pub most: i64
+    pub floor: i64
+    pub blood: bool
+}
+
+/// How many squares a base takes in the stash.
+@derive(Copy, Eq, Show)
+pub struct Size { pub w: i64, pub h: i64 }
+
+/// `facts["craft"]`. `tags` stands beside `affixes.mods`.
+pub struct Craft {
+    pub groups: Vec<Odds>
+    pub bones: Vec<Bone>
+    pub marks: Vec<Mark>
+    pub sizes: Map<str, Size>
+    pub implicits: Map<str, Vec<str>>
+    pub tags: Vec<Vec<str>>
+}
+
+/// `facts["trade"]`: the site's sentences and names with their ids, each in the order of the file.
+pub struct Trade {
+    pub pseudo: Map<str, str>
+    pub explicit: Map<str, str>
+    pub implicit: Map<str, str>
+    pub static: Map<str, str>
+}
+
+/// What the item parts read from `data/sheet.json.gz`.
+pub struct Facts {
+    pub patch: str
+    pub affixes: Affixes
+    pub craft: Craft
+    pub trade: Trade
+}
+
+// ---------- reading them ----------
+/// More than the file will ever unpack to; a broken one stops here instead of filling the memory.
+priv const MOST_BYTES: u64 = 67_108_864
+
+/// Reads `sheet.json.gz` in the data folder.
+pub fn load_facts(folder: str) -> Facts needs { std.sys.Fs } fails { std.sys.IoError, std.compress.gzip.Error, std.json.Bad } {
+    let packed = std.sys.Fs.read(std.path.join(folder, "sheet.json.gz"))?
+    let text = std.compress.gzip.decompress(packed, MOST_BYTES)?
+    Facts.from_json(text)?
+}
+
+/// The facts from the unpacked text of `sheet.json.gz`, for who has it already. What nobody here needs is skipped.
+pub fn Facts.from_json(text: [u8]) -> Facts fails { std.json.Bad } {
+    let p = std.json.Pull.new(text)
+    let facts = Facts {
+        patch: "",
+        affixes: Affixes { mods: [], groups: [], bases: Map.new() },
+        craft: Craft { groups: [], bones: [], marks: [], sizes: Map.new(), implicits: Map.new(), tags: [] },
+        trade: Trade { pseudo: Map.new(), explicit: Map.new(), implicit: Map.new(), static: Map.new() },
+    }
+    p.enter_object()?
+    while p.next_field_key()? is .Some(k) {
+        if k.eq(b"patch") { facts.patch = p.read_str()? }
+        else if k.eq(b"affixes") { facts.affixes = read_affixes(mut p)? }
+        else if k.eq(b"craft") { facts.craft = read_craft(mut p)? }
+        else if k.eq(b"trade") { facts.trade = read_trade(mut p)? }
+        else { p.skip_value()? }
+    }
+    facts
+}
+
+/// What kind of item a base is (`Rings`), or `.None` when we do not know the base.
+pub fn Facts.class_of(facts: Facts, base: str) -> Option<view str> {
+    let .Some(b) = facts.affixes.bases.get_view_str(base) else { return .None }
+    .Some(facts.affixes.groups[b.group].cls)
+}
+
+/// On to the next value of a row that has to have one.
+priv fn next(mut p: std.json.Pull) fails { std.json.Bad } {
+    if p.next_elem_kind()? is .None { fail std.json.Bad { at: p.offset(), expected: "another value in this row", found: .End } }
+}
+
+/// To the end of a row, over whatever a newer file may have added.
+priv fn close(mut p: std.json.Pull) fails { std.json.Bad } {
+    while p.next_elem_kind()? is .Some(_) { p.skip_value()? }
+}
+
+priv fn read_strs(mut p: std.json.Pull) -> Vec<str> fails { std.json.Bad } {
+    let out: Vec<str> = []
+    p.enter_array()?
+    while p.next_elem_kind()? is .Some(_) { out.push(p.read_str()?) }
+    out
+}
+
+/// `[[sentence, [[low, high], …]], …]`
+priv fn read_parts(mut p: std.json.Pull) -> Vec<Part> fails { std.json.Bad } {
+    let out: Vec<Part> = []
+    p.enter_array()?
+    while p.next_elem_kind()? is .Some(_) {
+        p.enter_array()?
+        next(mut p)?
+        let text = p.read_str()?
+        next(mut p)?
+        let ranges: Vec<Range> = []
+        p.enter_array()?
+        while p.next_elem_kind()? is .Some(_) {
+            p.enter_array()?
+            next(mut p)?
+            let low = p.read_f64()?
+            next(mut p)?
+            let high = p.read_f64()?
+            close(mut p)?
+            ranges.push(Range { low, high })
+        }
+        close(mut p)?
+        out.push(Part { text, ranges })
+    }
+    out
+}
+
+priv fn read_affixes(mut p: std.json.Pull) -> Affixes fails { std.json.Bad } {
+    let out = Affixes { mods: [], groups: [], bases: Map.new() }
+    p.enter_object()?
+    while p.next_field_key()? is .Some(k) {
+        if k.eq(b"mods") {
+            p.enter_array()?
+            while p.next_elem_kind()? is .Some(_) {
+                p.enter_array()?
+                next(mut p)?
+                let name = p.read_str()?
+                next(mut p)?
+                let side = p.read_str()?
+                next(mut p)?
+                let level = p.read_i64()?
+                next(mut p)?
+                let family = p.read_str()?
+                next(mut p)?
+                let parts = read_parts(mut p)?
+                close(mut p)?
+                out.mods.push(ModFact { name, side, level, family, parts })
+            }
+        } else if k.eq(b"groups") {
+            p.enter_array()?
+            while p.next_elem_kind()? is .Some(_) {
+                p.enter_array()?
+                next(mut p)?
+                let cls = p.read_str()?
+                next(mut p)?
+                let tags = read_strs(mut p)?
+                next(mut p)?
+                let mods: Vec<u64> = []
+                p.enter_array()?
+                while p.next_elem_kind()? is .Some(_) { mods.push(p.read_u64()?) }
+                close(mut p)?
+                out.groups.push(GroupFact { cls, tags, mods })
+            }
+        } else if k.eq(b"bases") {
+            p.enter_object()?
+            while p.next_field_key()? is .Some(name) {
+                let base = text_of(name)?
+                p.enter_array()?
+                next(mut p)?
+                let group = p.read_u64()?
+                next(mut p)?
+                let level = p.read_i64()?
+                close(mut p)?
+                out.bases.insert(move base, BaseFact { group, level })
+            }
+        } else { p.skip_value()? }
+    }
+    out
+}
+
+priv fn read_craft(mut p: std.json.Pull) -> Craft fails { std.json.Bad } {
+    let out = Craft { groups: [], bones: [], marks: [], sizes: Map.new(), implicits: Map.new(), tags: [] }
+    p.enter_object()?
+    while p.next_field_key()? is .Some(k) {
+        if k.eq(b"groups") {
+            p.enter_array()?
+            while p.next_elem_kind()? is .Some(_) { out.groups.push(read_odds(mut p)?) }
+        } else if k.eq(b"bones") {
+            p.enter_array()?
+            while p.next_elem_kind()? is .Some(_) {
+                p.enter_array()?
+                next(mut p)?
+                let name = p.read_str()?
+                next(mut p)?
+                let classes = read_strs(mut p)?
+                next(mut p)?
+                let most = p.read_i64()?
+                next(mut p)?
+                let floor = p.read_i64()?
+                next(mut p)?
+                let sure = p.read_i64()?
+                next(mut p)?
+                let luck = p.read_f64()?
+                next(mut p)?
+                let lords = p.read_f64()? != 0.0
+                close(mut p)?
+                out.bones.push(Bone { name, classes, most, floor, sure, luck, lords })
+            }
+        } else if k.eq(b"marks") {
+            p.enter_array()?
+            while p.next_elem_kind()? is .Some(_) {
+                p.enter_array()?
+                next(mut p)?
+                let name = p.read_str()?
+                next(mut p)?
+                let classes = read_strs(mut p)?
+                next(mut p)?
+                let most = p.read_i64()?
+                next(mut p)?
+                let floor = p.read_i64()?
+                next(mut p)?
+                let blood = p.read_f64()? != 0.0
+                close(mut p)?
+                out.marks.push(Mark { name, classes, most, floor, blood })
+            }
+        } else if k.eq(b"sizes") {
+            p.enter_object()?
+            while p.next_field_key()? is .Some(name) {
+                let base = text_of(name)?
+                p.enter_array()?
+                next(mut p)?
+                let w = p.read_i64()?
+                next(mut p)?
+                let h = p.read_i64()?
+                close(mut p)?
+                out.sizes.insert(move base, Size { w, h })
+            }
+        } else if k.eq(b"implicits") {
+            p.enter_object()?
+            while p.next_field_key()? is .Some(name) {
+                let base = text_of(name)?
+                out.implicits.insert(move base, read_strs(mut p)?)
+            }
+        } else if k.eq(b"tags") {
+            p.enter_array()?
+            while p.next_elem_kind()? is .Some(_) { out.tags.push(read_strs(mut p)?) }
+        } else { p.skip_value()? }
+    }
+    out
+}
+
+/// The odds of one group of bases.
+priv fn read_odds(mut p: std.json.Pull) -> Odds fails { std.json.Bad } {
+    let out = Odds { w: [], sure: 0, ess: [], des: [], blood: [] }
+    p.enter_object()?
+    while p.next_field_key()? is .Some(k) {
+        if k.eq(b"w") {
+            p.enter_array()?
+            while p.next_elem_kind()? is .Some(_) { out.w.push(p.read_f64()?) }
+        } else if k.eq(b"sure") {
+            out.sure = p.read_i64()?
+        } else if k.eq(b"ess") {
+            p.enter_array()?
+            while p.next_elem_kind()? is .Some(_) {
+                p.enter_array()?
+                next(mut p)?
+                let name = p.read_str()?
+                next(mut p)?
+                let swap = p.read_f64()? != 0.0
+                next(mut p)?
+                let gives: Vec<Chance> = []
+                p.enter_array()?
+                while p.next_elem_kind()? is .Some(_) {
+                    p.enter_array()?
+                    next(mut p)?
+                    let id = p.read_u64()?
+                    next(mut p)?
+                    let share = p.read_f64()?
+                    close(mut p)?
+                    gives.push(Chance { id, p: share })
+                }
+                close(mut p)?
+                out.ess.push(EssenceFact { name, swap, out: gives })
+            }
+        } else if k.eq(b"des") {
+            p.enter_array()?
+            while p.next_elem_kind()? is .Some(_) {
+                p.enter_array()?
+                next(mut p)?
+                let id = p.read_u64()?
+                next(mut p)?
+                let lord = p.read_i64()?
+                close(mut p)?
+                out.des.push(DeepFact { id, lord })
+            }
+        } else if k.eq(b"blood") {
+            p.enter_array()?
+            while p.next_elem_kind()? is .Some(_) {
+                p.enter_array()?
+                next(mut p)?
+                let id = p.read_u64()?
+                next(mut p)?
+                let vial = p.read_str()?
+                close(mut p)?
+                out.blood.push(VialFact { id, vial })
+            }
+        } else { p.skip_value()? }
+    }
+    out
+}
+
+priv fn read_trade(mut p: std.json.Pull) -> Trade fails { std.json.Bad } {
+    let out = Trade { pseudo: Map.new(), explicit: Map.new(), implicit: Map.new(), static: Map.new() }
+    p.enter_object()?
+    while p.next_field_key()? is .Some(k) {
+        if k.eq(b"pseudo") { out.pseudo = read_names(mut p)? }
+        else if k.eq(b"explicit") { out.explicit = read_names(mut p)? }
+        else if k.eq(b"implicit") { out.implicit = read_names(mut p)? }
+        else if k.eq(b"static") { out.static = read_names(mut p)? }
+        else { p.skip_value()? }
+    }
+    out
+}
+
+priv fn read_names(mut p: std.json.Pull) -> Map<str, str> fails { std.json.Bad } {
+    let out: Map<str, str> = Map.new()
+    p.enter_object()?
+    while p.next_field_key()? is .Some(name) {
+        let k = text_of(name)?
+        out.insert(move k, p.read_str()?)
+    }
+    out
+}
+
+/// A key of an object as text, its escapes undone (the site's sentences have line ends in them).
+priv fn text_of(raw: [u8]) -> str fails { std.json.Bad } {
+    if std.bytes.find_byte_opt(raw, 92) is .None { return std.text.from_utf8_lossy(raw) }
+    let quoted = std.bytes.Bytes.with_capacity(raw.len() + 2)
+    quoted.push_byte('"')
+    quoted.push_bytes(raw)
+    quoted.push_byte('"')
+    std.json.Cursor.new(quoted.view_of()).as_str()?
+}

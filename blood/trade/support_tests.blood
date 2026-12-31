@@ -1,0 +1,82 @@
+/// What the tests share: the answers of Python in `cases/`, and an internet that says what a test wants.
+namespace trade
+
+priv fn case_file(name: str) -> std.json.Value needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
+    std.json.Value.parse_bytes(std.sys.Fs.read("trade/cases/$name")?)?
+}
+
+/// A list or a row of it.
+priv fn nth(v: std.json.Value, i: u64) -> view std.json.Value fails { NotFound } { v.at_view(i) ?? fail NotFound {} }
+priv fn under(v: std.json.Value, key: str) -> view std.json.Value fails { NotFound } { v.get_view(key) ?? fail NotFound {} }
+priv fn n_at(v: std.json.Value, i: u64) -> f64 fails { NotFound } { nth(v, i)?.as_f64() ?? fail NotFound {} }
+priv fn s_at(v: std.json.Value, i: u64) -> view str fails { NotFound } { nth(v, i)?.as_str_view() ?? fail NotFound {} }
+priv fn has_n(v: std.json.Value) -> Option<f64> { v.as_f64() }
+
+/// Where two JSON values differ, empty when they are the same: numbers by value, the keys of an object in any order.
+priv fn differs(got: std.json.Value, want: std.json.Value) -> str {
+    if got.is_array() && want.is_array() && got.len() == want.len() {
+        for i in 0..got.len() {
+            let (.Some(x), .Some(y)) = (got.at_view(i), want.at_view(i)) else { return "/$i is missing" }
+            let d = differs(x, y)
+            if !d.is_empty() { return "/$i$d" }
+        }
+        return ""
+    }
+    if got.is_object() && want.is_object() && got.len() == want.len() {
+        if want is .Object { keys, .. } {
+            for k in keys.view_of() {
+                let (.Some(x), .Some(y)) = (got.get_view(k), want.get_view(k)) else { return "/$k is missing" }
+                let d = differs(x, y)
+                if !d.is_empty() { return "/$k$d" }
+            }
+        }
+        return ""
+    }
+    let same = if got.is_number() && want.is_number() { got.as_f64() == want.as_f64() } else { got.encode() == want.encode() }
+    if same { "" } else { ": got ${got.encode()}, want ${want.encode()}" }
+}
+
+priv fn same_json(what: str, got: std.json.Value, want: std.json.Value) needs { std.test.Asserts } {
+    let d = differs(got, want)
+    std.r#test.assert_msg(d.is_empty(), "$what$d")
+}
+
+priv fn same_numbers(got: Map<str, f64>, want: std.json.Value) -> bool {
+    if got.len() != want.len() { return false }
+    for k in got.keys_view() {
+        let .Some(w) = want.get_view(k) else { return false }
+        if w.as_f64() != got.get_cloned(k) { return false }
+    }
+    true
+}
+
+priv fn sha(text: str) -> str { std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(text))) }
+
+/// A clock at a time of day, in seconds.
+priv fn wait(seconds: f64) needs { std.sys.Clock.TestControl } {
+    std.sys.Clock.Test.advance(std.time.Duration { ns: (seconds * 1_000_000_000.0).to_i64() })
+}
+
+/// What the internet of a test says next, and what it was asked.
+priv shareable service Script {
+    fn says(reply: Reply)
+    fn asked() -> Vec<Request>
+}
+
+priv struct Talk { replies: Vec<Reply>, asked: Vec<Request> }
+
+priv layer FakeNet: Net, Script {
+    let talk: std.sync.Shared<std.sync.Mutex<Talk>> = std.sync.Shared.new_mutex<Talk>(Talk { replies: [], asked: [] })
+
+    fn send(request: Request) -> Reply fails { Offline } {
+        let r = std.sync.Shared.with_mutex<Talk, Option<Reply>>(talk, |mut t: Talk| -> Option<Reply> {
+            t.asked.push(request.clone())
+            .Some(t.replies.remove(0) catch { _ => return .None })
+        })
+        r ?? fail Offline { why: "no more answers" }
+    }
+    fn says(reply: Reply) { std.sync.Shared.with_mutex<Talk, ()>(talk, |mut t: Talk| { t.replies.push(reply.clone()) }) }
+    fn asked() -> Vec<Request> { std.sync.Shared.with_mutex<Talk, Vec<Request>>(talk, |mut t: Talk| -> Vec<Request> { t.asked.clone() }) }
+}
+
+priv fn reply(status: u32, move headers: Vec<(str, str)>, body: str) -> Reply { Reply { status, headers, body: std.bytes.of_str(body) } }

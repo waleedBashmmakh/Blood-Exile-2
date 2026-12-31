@@ -1,0 +1,352 @@
+/// Live prices from poe.ninja's currency exchange data. Read-only, no account, no key.
+namespace trade
+
+pub const BASE: str = "https://poe.ninja/poe2/api/"
+pub const KINDS: [str; 15] = ["Currency", "Fragments", "Essences", "Runes", "Expedition", "Verisium", "Ritual", "Breach",
+    "Delirium", "UncutGems", "SoulCores", "Idols", "LineageSupportGems", "Abyss", "Forgemarks"]
+pub const UNIQUES: [str; 8] = ["UniqueWeapons", "UniqueArmours", "UniqueAccessories", "UniqueFlasks", "UniqueCharms", "UniqueJewels",
+    "UniqueSanctumRelics", "UniqueTablets"]
+pub const UNITS: [str; 3] = ["divine", "exalted", "chaos"]
+/// Seconds; poe.ninja itself renews these pages every 10 minutes.
+pub const REFRESH: f64 = 600.0
+/// How many questions at once.
+priv const LANES: u64 = 4
+
+/// What the exchange items cost. A name that Python would keep with `None` is not in `images` or `trend`.
+pub struct Book {
+    pub league: str
+    /// seconds since 1970
+    pub when: f64
+    /// item name -> price in divines
+    pub divine: Map<str, f64> = Map.new()
+    /// unit -> how many make one divine
+    pub rates: Map<str, f64> = Map.new()
+    pub images: Map<str, str> = Map.new()
+    /// item name -> change in 7 days, in percent
+    pub trend: Map<str, f64> = Map.new()
+    /// item name -> (kind of page, name there, traded yesterday in divines)
+    pub more: Map<str, (str, str, f64)> = Map.new()
+}
+
+/// One page of poe.ninja. kind: which of `KINDS` or `UNIQUES`; empty: let the items say it.
+pub struct Page { pub kind: str, pub data: std.json.Value }
+
+pub fn Book.price(b: Book, name: str, unit: str) -> Option<f64> {
+    let .Some(d) = b.divine.get_cloned(name) else { return .None }
+    let .Some(r) = b.rates.get_cloned(unit) else { return .None }
+    .Some(d * r)
+}
+
+priv fn page_of(path: str, pairs: [(str, str)]) -> std.json.Value needs { Net } fails { Offline } {
+    Net.send(Request { url: "$BASE$path${asked(pairs)}" })?.json()?
+}
+
+pub fn leagues() -> Vec<str> needs { Net } fails { Offline } {
+    let d = page_of("data/index-state", [])?
+    let found: Vec<str> = []
+    for l in list(d, "economyLeagues") { found.push(word(l, "name").to_owned()) }
+    if found.is_empty() { fail Offline { why: "poe.ninja lists no leagues" } }
+    found
+}
+
+priv const OVERVIEW: str = "economy/exchange/current/overview"
+
+/// Every kind of page. Currency carries the exchange rates, so it has to work; the others may be missing.
+pub fn fetch(league: str) -> Book needs { Net, std.tasks.Tasks, std.sys.Clock } fails { Offline } {
+    let pages: Vec<Page> = [Page { kind: "Currency", data: page_of(OVERVIEW, [("league", league.clone()), ("type", "Currency")])? }]
+    pages.append_move(move pages_of(OVERVIEW, league, KINDS[1..]))
+    parse(league, pages)?
+}
+
+/// Those that answer, in the order of the kinds.
+priv fn pages_of(path: str, league: str, kinds: [str]) -> Vec<Page> needs { Net, std.tasks.Tasks } {
+    let got = std.tasks.for_n_bounded(kinds.len, LANES) { i =>
+        try page_of(path, [("league", league.clone()), ("type", kinds[i].clone())])
+    }
+    let out: Vec<Page> = []
+    let i: u64 = 0
+    for g in move got {
+        if move g is .Ok(data) { out.push(Page { kind: kinds[i].clone(), data }) }
+        i += 1
+    }
+    out
+}
+
+/// What one "primary" buys of a unit; the primary itself is 1.
+priv fn per_primary(core: std.json.Value, unit: str) -> Option<f64> {
+    if core.get_view("rates") is .Some(rates) {
+        if number(rates, unit) is .Some(r) { return .Some(r) }
+    }
+    if word(core, "primary") == unit { .Some(1.0) } else { .None }
+}
+
+pub fn parse(league: str, pages: [Page]) -> Book needs { std.sys.Clock } fails { Offline } {
+    if pages.len == 0 { fail Offline { why: "no page" } }
+    let core = need(pages[0].data, "core")?
+    let div = per_primary(core, "divine") ?? fail Offline { why: "no rate for divine" }
+    let book = Book { league: league.clone(), when: now() }
+    for u in UNITS {
+        book.rates.insert(u.clone(), (per_primary(core, u) ?? fail Offline { why: "no rate for $u" }) / div)
+    }
+    for page in pages {
+        let its = need(page.data, "core")?
+        let (shared, own) = (list(its, "items"), list(page.data, "items"))
+        let names: Map<str, u64> = Map.new()             // the place in one list, then in the other
+        for i in 0..shared.len() { names.insert(word(shared[i], "id").to_owned(), i) }
+        for i in 0..own.len() { names.insert(word(own[i], "id").to_owned(), shared.len() + i) }
+        for line in list(page.data, "lines") {
+            let .Some(at) = names.get_cloned_str(word(line, "id")) else { continue }
+            let item = if at < shared.len() { shared[at] } else { own[at - shared.len()] }
+            let value = number(line, "primaryValue") ?? 0.0
+            if value == 0.0 { continue }
+            let name = word(item, "name")
+            book.divine.insert(name.to_owned(), value * div)
+            let _ = book.images.remove(name)                 // the last page that has a name counts, also with what it lacks
+            let _ = book.trend.remove(name)
+            if item.get_view("image") is .Some(image) {
+                if image.as_str_view() is .Some(address) { book.images.insert(name.to_owned(), address.to_owned()) }
+            }
+            if line.get_view("sparkline") is .Some(spark) {
+                if number(spark, "totalChange") is .Some(change) { book.trend.insert(name.to_owned(), change) }
+            }
+            let details = word(item, "detailsId")
+            if !details.is_empty() {
+                let kind = if page.kind.is_empty() { word(item, "category").to_owned() } else { page.kind.clone() }
+                book.more.insert(name.to_owned(), (kind, details.to_owned(), (number(line, "volumePrimaryValue") ?? 0.0) * div))
+            }
+        }
+    }
+    book.divine.insert("Divine Orb", 1.0)
+    book
+}
+
+/// How the price of an exchange item moved: (unit, [(day, price, traded in divines)]), the oldest day first.
+pub fn history(league: str, kind: str, name: str, rates: Map<str, f64>) -> (str, Vec<(str, f64, f64)>) needs { Net } fails { Offline } {
+    let d = page_of("economy/exchange/current/details", [("league", league.clone()), ("type", kind.clone()), ("id", name.clone())])?
+    days_of(d, rates)?
+}
+
+/// The part of `history` that reads the answer.
+pub fn days_of(d: std.json.Value, rates: Map<str, f64>) -> (str, Vec<(str, f64, f64)>) fails { Offline } {
+    need(d, "pairs")?
+    let pairs: Map<str, Vec<view std.json.Value>> = Map.new()
+    for p in list(d, "pairs") {
+        let days = list(p, "history")
+        if days.len() > 0 { pairs.insert(word(p, "id").to_owned(), move days) }
+    }
+    // in Divine Orbs when it is worth one, else in Exalted Orbs
+    let unit = ""
+    for u in UNITS {
+        if pairs.contains(u) { unit = u.clone(); break }
+    }
+    if unit.is_empty() { return ("", []) }
+    if unit == "divine" && pairs.contains("exalted") {
+        if need_number((pairs.get_view("divine") ?? fail Offline { why: "no days" })[0], "rate")? < 0.9 { unit = "exalted" }
+    }
+    let days: Vec<(str, f64, f64)> = []
+    let kept = pairs.get_view(unit) ?? fail Offline { why: "no days" }
+    for h in kept {
+        let rate = number(h, "rate") ?? 0.0
+        if rate == 0.0 { continue }
+        let at = word(h, "timestamp")
+        days.push((at[0..at.floor_char_boundary(10)].clone(), rate, number(h, "volumePrimaryValue") ?? 0.0))
+    }
+    if unit == "divine" && !days.is_empty() {
+        let best = days[0].1
+        for x in days { best = std.f64.max(best, x.1) }
+        if best < 0.9 {
+            unit = "exalted"
+            let rate = rates.get_cloned("exalted") ?? fail Offline { why: "no rate for exalted" }
+            for x in mut days { x.1 = x.1 * rate }
+        }
+    }
+    days.sort_by { a, b => by_day(a, b) }
+    (unit, days)
+}
+
+priv fn by_day(a: (str, f64, f64), b: (str, f64, f64)) -> Ordering {
+    if a.0 != b.0 { return a.0.cmp(b.0) }
+    if a.1 != b.1 { return if a.1 < b.1 { .Less } else { .Greater } }
+    if a.2 == b.2 { .Equal } else if a.2 < b.2 { .Less } else { .Greater }
+}
+
+/// The file in which the picture of an item is kept.
+pub fn picture_file(name: str) -> str {
+    let out: str = ""
+    let gap = false
+    for c in std.text.lower(name).chars() {
+        if std.text.is_alphanumeric(c) || c == '_' {
+            if gap { out.push("-") }
+            gap = false
+            out.push_char(c)
+        } else {
+            gap = true
+        }
+    }
+    if gap { out.push("-") }
+    out.push(".webp")
+    out
+}
+
+/// name -> picture of these items. images: name -> address at poe.ninja. Each is fetched once and kept in a folder.
+pub fn drawings(images: Map<str, str>, folder: str) -> Map<str, Vec<u8>> needs { Net, std.tasks.Tasks, std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(folder)?
+    let names = images.keys_view()
+    let got = std.tasks.for_n_bounded(names.len, LANES) { i =>
+        drawing(folder, names[i], images.get_view(names[i]) ?? "")
+    }
+    let out: Map<str, Vec<u8>> = Map.new()
+    let i: u64 = 0
+    for g in move got {
+        if move g is .Some(picture) { out.insert(names[i].clone(), picture) }
+        i += 1
+    }
+    out
+}
+
+priv fn drawing(folder: str, name: str, address: str) -> Option<Vec<u8>> needs { Net, std.sys.Fs } {
+    let kept = joined(folder, picture_file(name))
+    if (try std.sys.Fs.read(kept)) is .Ok(there) { return .Some(there) }
+    if !address.starts_with("https://assets.poe.ninja/") { return .None }
+    let r = Net.send(Request { url: address.clone() }) catch { Offline { .. } => return .None }
+    if r.status >= 400 { return .None }
+    std.sys.Fs.write_atomic(kept, r.body) catch { std.sys.IoError { .. } => return .None }
+    let Reply { body, .. } = move r
+    .Some(body)
+}
+
+// ---------- uniques ----------
+/// Reworked copies, not what drops.
+priv fn special(base: str) -> bool { base.starts_with("Runeforged ") || base.starts_with("Runemastered ") }
+
+pub fn unique_pages(league: str) -> Vec<Page> needs { Net, std.tasks.Tasks } fails { Offline } {
+    let pages = pages_of("economy/stash/current/item/overview", league, UNIQUES)
+    if pages.is_empty() { fail Offline { why: "poe.ninja lists no uniques" } }
+    pages
+}
+
+/// name -> (lowest, highest price in divines, copies for sale). Corrupted copies are left out.
+/// The two prices differ when a unique comes in several versions.
+pub fn parse_uniques(pages: [Page]) -> Map<str, (f64, f64, i64)> fails { Offline } {
+    let found: Map<str, (f64, f64, i64)> = Map.new()
+    for page in pages {
+        let div = per_primary(need(page.data, "core")?, "divine") ?? fail Offline { why: "no rate for divine" }
+        for line in list(page.data, "lines") {
+            let value = (number(line, "primaryValue") ?? 0.0) * div
+            if truth(line, "corrupted") || value == 0.0 || special(word(line, "baseType")) { continue }
+            let copies = (number(line, "listingCount") ?? 0.0).to_i64()
+            let name = word(line, "name")
+            let (low, high, n) = found.get_cloned(name) ?? (value, value, 0i64)
+            found.insert(name.to_owned(), (std.f64.min(low, value), std.f64.max(high, value), n + copies))
+        }
+    }
+    found
+}
+
+/// name -> (base, its modifiers with their ranges, change in 7 days). The version most for sale.
+pub fn unique_facts(pages: [Page]) -> Map<str, (str, Vec<str>, Option<f64>)> {
+    let found: Map<str, (str, Vec<str>, Option<f64>)> = Map.new()
+    let most: Map<str, f64> = Map.new()
+    for page in pages {
+        for line in list(page.data, "lines") {
+            let (name, base) = (word(line, "name"), word(line, "baseType"))
+            let copies = number(line, "listingCount") ?? 0.0
+            if special(base) { continue }
+            if most.get_cloned(name) is .Some(before) { if before >= copies { continue } }
+            most.insert(name.to_owned(), copies)
+            let mods: Vec<str> = []
+            for m in list(line, "implicitModifiers") { mods.push(word(m, "text").to_owned()) }
+            for m in list(line, "explicitModifiers") { mods.push(word(m, "text").to_owned()) }
+            let change: Option<f64> = match line.get_view("sparkLine") { .Some(s) => number(s, "totalChange"), .None => .None }
+            found.insert(name.to_owned(), (base.to_owned(), mods, change))
+        }
+    }
+    found
+}
+
+// ---------- keeping them ----------
+/// Writes the file that both versions of the overlay read.
+pub fn save(book: Book, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let more = node()
+    for name in book.more.keys_view() {
+        if book.more.get_view(name) is .Some(m) {
+            put(mut more, name, rows([text(m.0), text(m.1), std.json.Value.from_f64(m.2)]))
+        }
+    }
+    let images = node()
+    for name in book.images.keys_view() { put(mut images, name, text(book.images.get_view(name) ?? "")) }
+    let d = node()
+    put(mut d, "league", text(book.league))
+    put(mut d, "when", std.json.Value.from_f64(book.when))
+    put(mut d, "divine", numbers_of(book.divine))
+    put(mut d, "rates", numbers_of(book.rates))
+    put(mut d, "trend", numbers_of(book.trend))
+    put(mut d, "more", done(move more))
+    put(mut d, "images", done(move images))
+    std.sys.Fs.write_atomic(path, done(move d).encode())?
+}
+
+/// The kept prices, or `.None` when there are none for this league.
+pub fn load(path: str, league: str) -> Option<Book> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return .None }
+    let d = std.json.Value.parse_bytes(text) catch { std.json.Bad { .. } => return .None }
+    if word(d, "league") != league { return .None }
+    let .Some(when) = number(d, "when") else { return .None }
+    if d.get_view("divine").is_none() || d.get_view("rates").is_none() { return .None }
+    let book = Book { league: league.clone(), when, divine: numbers_in(d, "divine"), rates: numbers_in(d, "rates"), trend: numbers_in(d, "trend") }
+    if d.get_view("images") is .Some(images) {
+        if images is .Object { keys, .. } {
+            for k in keys.view_of() {
+                if images.get_view(k) is .Some(v) {
+                    if v.as_str_view() is .Some(address) { book.images.insert(k.clone(), address.to_owned()) }
+                }
+            }
+        }
+    }
+    if d.get_view("more") is .Some(more) {
+        if more is .Object { keys, .. } {
+            for k in keys.view_of() {
+                let row = list(more, k)
+                if row.len() == 3 {
+                    book.more.insert(k.clone(), ((row[0].as_str_view() ?? "").to_owned(), (row[1].as_str_view() ?? "").to_owned(), row[2].as_f64() ?? 0.0))
+                }
+            }
+        }
+    }
+    .Some(book)
+}
+
+priv fn numbers_of(m: Map<str, f64>) -> std.json.Value {
+    let out = node()
+    for k in m.keys_view() { put(mut out, k, std.json.Value.from_f64(m.get_cloned(k) ?? 0.0)) }
+    done(move out)
+}
+
+priv fn numbers_in(v: std.json.Value, key: str) -> Map<str, f64> {
+    let out: Map<str, f64> = Map.new()
+    let .Some(its) = v.get_view(key) else { return out }
+    if its is .Object { keys, values } {
+        let i: u64 = 0
+        for k in keys.view_of() {
+            if values.view_of()[i].as_f64() is .Some(x) { out.insert(k.clone(), x) }
+            i += 1
+        }
+    }
+    out
+}
+
+// ---------- how they are shown ----------
+/// A price with one decimal; what is worth something but rounds to nothing says so.
+pub fn show(value: Option<f64>) -> str {
+    let .Some(x) = value else { return "–" }
+    let v = x.abs()
+    if v >= 1000.0 { return "${fixed(x / 1000.0, 1)}k" }
+    if v == 0.0 { "0" } else if v >= 0.05 { fixed(x, 1) } else { "<0.1" }
+}
+
+/// (price, unit) for one piece, in Exalted Orbs where the chosen unit would only say "<0.1".
+pub fn readable(divines: f64, unit: str, rates: Map<str, f64>) -> (f64, str) {
+    let (rate, exalted) = (rates.get_cloned(unit) ?? 0.0, rates.get_cloned("exalted") ?? 0.0)
+    let value = divines * rate
+    if value > 0.0 && value < 0.05 && exalted > rate { (divines * exalted, "exalted") } else { (value, "$unit") }
+}

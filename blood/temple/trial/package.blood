@@ -1,0 +1,12 @@
+/// Runs the planner on pictures, see trial.blood. It has to be named in `workspace.blood` ("temple/trial").
+Package {
+    name: "temple.trial"
+    entry: "temple.trial.main"
+    deps: [
+        Dep { name: "temple", allow_ffi: true }
+        Dep { name: "win", allow_ffi: true }
+        Dep { name: "image", source: .Blood }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+    ]
+}

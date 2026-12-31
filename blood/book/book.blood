@@ -1,0 +1,22 @@
+/// The cheat sheet (sheet.py), the game's log (history.py) and the stash tracker (tracker.py).
+///
+/// `sheet.blood`    the pages, the marks, the texts for the stash's search    (rows.blood fills them)
+/// `here.blood`     what helps where the player is: the first page
+/// `search.blood`   the search over everything, in groups
+/// `brief.blood`    texts of the game in few words
+/// `facts.blood`    data/sheet.json.gz, typed, only what the pages need
+/// `bonuses.blood`  data/bonuses.json, what the campaign gives for good
+/// `history.blood`  the area the player is in, the characters and their passive points
+/// `steam.blood`    where Steam is, for finding the log
+/// `tracker.blood`  what was in each stash tab, in the same tracker.json as the Python version
+///
+/// Where Python keeps one object in two places (a row on a page and in the window, the character
+/// in a list and as `now`), this hands out copies or asks for the owner again; each `///` says so.
+namespace book
+
+/// A file that is there but does not hold what it should.
+@derive(Eq, Show)
+pub struct Unreadable {
+    pub file: str
+    pub why: str
+}

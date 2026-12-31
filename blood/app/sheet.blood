@@ -1,0 +1,780 @@
+/// The cheat sheet over the game: what it shows and what a click does.
+///
+/// From the top: where the player is or what is shown, the search field, six tabs, the topics of the tab as chips, the
+/// contents, and one line for what the mouse points at. Things open where they stand and stay open; the window keeps its
+/// size and place, the words in the field stay until they are cleared, and nothing pulls a page away.
+///
+/// What it needs from outside is handed in: the moment in the game (`moment`, `here`), the prices (`shop`) and the line
+/// at the bottom (`foot`). sheet_view.blood draws it.
+namespace app.sheet
+
+pub const WIDE: f32 = 520.0
+pub const TALL: f32 = 760.0
+/// Room for this many parts (`capacity`).
+pub const NODES: u64 = 1536
+/// The contents: how far from the edge they begin and how wide they are; right of them is the bar.
+pub const SIDE: f32 = 12.0
+pub const ROOM: f32 = 493.0
+/// Pictures beside each other.
+pub const CELLS: u64 = 8
+/// "✓ Copied" stands for so long, in milliseconds.
+pub const CALM: u64 = 1700
+
+@derive(Eq) pub enum Msg {
+    Close, Back, Escape, Clear
+    /// Enter in the field: opens the best of what was found
+    First
+    /// the player wants to write: what is in the field is chosen, to be written over
+    Type
+    /// a click into the field
+    Press
+    /// "You are in … now: show"
+    Now
+    Help
+    Tab { name: str }
+    Go { to: str }
+    Part { at: u64 }
+    /// opens or closes a row, a picture, a chip or the rest under a heading
+    Open { key: str }
+    Mark { mod: str }
+    Copy { key: str, text: str }
+    Edit { e: Edit }
+    /// the bar beside the contents: where in it the mouse is, from 0 to 1; None: let go
+    Bar { at: Option<f32> }
+    /// the window is dragged: the main program moves it
+    Drag { phase: app.Phase }
+}
+
+/// What the main program has to do for it.
+@derive(Eq, Show) pub enum Wish {
+    Nothing
+    Copy { text: str }
+    /// the marks changed: `marks()` goes into the settings
+    Save
+    /// the field wants the keyboard: give it to this window, which is there by now
+    Type
+    Move { phase: app.Phase }
+}
+
+/// What was typed or chosen in the field, as `ui` tells it. Its own type cannot be compared, which messages have to be.
+@derive(Eq) pub struct Edit { pub what: u8, pub anchor: u64, pub caret: u64, pub text: str, pub when: u64, pub basis: Option<u64> }
+
+pub fn Edit.from_change(move c: ui.FieldChange) -> Edit {
+    let what: u8 = match c.operation { .Select => 0, .Type => 1, .Commit => 2, .Paste => 3, .Backspace => 4, .ForwardDelete => 5, .Cut => 6, .Undo => 7, .Redo => 8 }
+    Edit { what, anchor: c.selection.anchor, caret: c.selection.caret, text: c.text.clone(), when: c.time_ns, basis: c.basis }
+}
+
+priv fn Edit.change(e: Edit, field: ui.TextField) -> ui.FieldChange {
+    let operation: ui.FieldOperation = match e.what { 0 => .Select, 1 => .Type, 2 => .Commit, 3 => .Paste, 4 => .Backspace, 5 => .ForwardDelete, 6 => .Cut, 7 => .Undo, _ => .Redo }
+    let selection = field.selection                 // a type of `ui.doc`, which this package does not name
+    selection.anchor = e.anchor
+    selection.caret = e.caret
+    ui.FieldChange { operation, selection, text: e.text.clone(), time_ns: e.when, basis: e.basis }
+}
+
+/// One line of the contents, by the number of its block. Chips take several lines, and what is open takes its own room.
+@derive(Copy, Eq, Show) pub enum Line {
+    Heading { block: u64, first: bool }
+    Row { block: u64 }
+    /// what a heading keeps back until the player asks for it
+    More { block: u64, many: u64 }
+    Pics { block: u64, from_: u64, until: u64 }
+    /// what a picture opens under its line
+    Detail { block: u64, row: u64 }
+    Chips { block: u64 }
+    Topics { block: u64, from_: u64, until: u64 }
+    Card { block: u64 }
+}
+
+/// What was shown before: a tab, its page ("": the first page), or the search.
+@derive(Eq, Show) pub struct Seen { pub tab: str, pub page: str, pub searching: bool }
+
+pub struct Window {
+    pub open: bool = false
+    /// the facts, the pages and the player's marks
+    pub sheet: book.Sheet
+    // the moment in the game
+    pub code: Option<str> = .None
+    /// `panel` and `items` are those the first page is about: closing the stash takes nothing away
+    pub around: book.Around = book.Around {}
+    /// the stash tab or console that is open right now, and what it can hold
+    pub panel: Option<str> = .None
+    priv items: Vec<str> = []
+    /// more rows for the search: the uniques
+    pub extra: Vec<book.Row> = []
+    /// how fresh all this is; `foot_warn`: too old
+    pub foot: str = ""
+    pub foot_warn: bool = false
+    // what is shown
+    pub tab: str = "Now"
+    /// "": the first page
+    pub page: str = ""
+    /// the modifiers of one kind of base, made when they are opened
+    priv pool: Option<book.Page> = .None
+    /// page -> its part
+    pub parts: Map<str, u64> = Map.new()
+    /// tab -> its last page
+    pub last: Map<str, str> = Map.new()
+    pub searching: bool = false
+    pub back: Vec<Seen> = []
+    pub opened: Set<str> = Set.new()
+    /// the place the player went to while something else is read
+    pub strip: str = ""
+    pub title: str = "Now"
+    pub about: str = ""
+    pub blocks: Vec<book.Block> = []
+    /// the page whose parts can be chosen
+    pub partly: str = ""
+    pub lines: Vec<Line> = []
+    /// how much room each of them takes; false: a guess until `ui` has laid the words
+    pub talls: Vec<(f32, bool)> = []
+    pub field: ui.TextField = ui.TextField {}
+    /// the chip that was just copied, and since when
+    pub done: str = ""
+    priv done_at: u64 = 0
+    // where in the contents
+    /// how far they are scrolled now, for every view that was seen: `ui` keeps them too, but not when the window goes
+    priv tops: Map<str, f32> = Map.new()
+    /// a view that starts anew gets a new number, and with it a new place in `ui`
+    priv turns: Map<str, u64> = Map.new()
+    priv turn: u64 = 0
+    /// the number of the views that have none of their own: a new one each time the window opens
+    priv base: u64 = 0
+    /// how much there is to scroll and how much of it is seen, as `ui` laid it out
+    pub most: f32 = 0.0
+    pub seen: f32 = 540.0
+    /// the mouse holds the bar
+    pub hold: bool = false
+    // what `turn` has to do with the window
+    priv scroll_to: Option<f32> = .None
+    priv reveal: str = ""
+    priv reveal_at: u64 = 0
+    priv focus: bool = false
+    /// the button is held on the field
+    priv press: bool = false
+    /// `ui` has the window
+    priv live: bool = false
+    pub pics: Pictures = Pictures {}
+}
+
+pub fn Window.new(move sheet: book.Sheet) -> Window { Window { sheet: move sheet } }
+
+/// What the settings keep of the player's opinions.
+pub fn Window.marks(w: Window) -> Map<str, str> { w.sheet.marks.clone() }
+
+// ---------- from outside ----------
+/// Puts together what the first page needs to know. `me`: the character played last, if there is one; `seen`: what the
+/// campaign map showed of it; `held`: how many of each item are in the stash (`held_in`).
+pub fn moment(code: Option<str>, level: i64, panel: Option<str>, layouts: [eyes.Layout], table: [book.Bonus], me: Option<view book.Character>, seen: Map<str, Map<str, str>>, move held: Map<str, i64>, shop: app.shop.Shop, icons: app.icons.Icons) -> book.Around {
+    let out = book.Around { level, panel: panel.clone(), held }
+    if panel is .Some(tab) { for l in layouts { if l.tab == tab { for x in l.slots { if x.name is .Some(n) { if !n.is_empty() { out.items.push(n.clone()) } } } } } }
+    let here: str = code ?? ""
+    let state: Map<str, str> = Map.new()
+    if me is .Some(c) && !here.is_empty() && c.name.is_some() {
+        out.me = .Some(c.level)
+        let told = seen.get_cloned(c.name ?? "") ?? Map.new()
+        let have = book.points(table, c)
+        for b in table { state.insert(b.name.clone(), have.get_cloned(b.name) ?? (told.get_cloned(b.name) ?? "")) }
+        if book.safe(here) {
+            // in a town of the campaign only what is behind the player
+            let act: i64 = if here.len() > 2 && here.byte(0) == 'G' && here.byte(1) >= '0' && here.byte(1) <= '9' && here.byte(2) == '_' { (here.byte(1) - '0').to_i64() } else { 9 }
+            for b in book.missing(table, c, told).sure {
+                if b.act <= act { out.missing.push(book.Row { title: b.name.clone(), text: if b.act < 7 { "Act ${b.act}, ${b.area}" } else { b.area.clone() }, value: b.reward.clone(), sign: "plus" }) }
+            }
+        }
+    }
+    for b in table {
+        if b.zone is .Some(zone) && zone == here {
+            let s = state.get_cloned(b.name) ?? ""
+            out.bonuses.push((if s == "done" || s == "open" { move s } else { "" }, b.name.clone(), b.reward.clone()))
+        }
+    }
+    if shop.book is .Some(b) {
+        let names = b.divine.keys_view()
+        let prices = b.divine.values_view()
+        let order: Vec<u64> = [i for i in 0..names.len()]
+        order.sort_by { x, y => if prices[x] > prices[y] { .Less } else if prices[x] < prices[y] { .Greater } else { .Equal } }
+        for i in order { if out.dear.len() < 4 && icons.has(names[i]) { out.dear.push(names[i].clone()) } }
+    }
+    out
+}
+
+/// item -> how many are in all stash tabs that were opened.
+pub fn held_in(t: book.Tracker, league: str) -> Map<str, i64> {
+    let out: Map<str, i64> = Map.new()
+    for h in t.everything(league) { out.insert(h.item.clone(), h.amount) }
+    out
+}
+
+/// The uniques as rows for the search.
+pub fn unique_rows(shop: app.shop.Shop) -> Vec<book.Row> {
+    let names = shop.unique_facts.keys_view()
+    let facts = shop.unique_facts.values_view()
+    [book.Row { title: names[i].clone(), text: "${facts[i].0}. ${std.text.join([book.plain(m) for m in facts[i].1], ". ")}", item: names[i].clone(), kind: "Items" } for i in 0..names.len()]
+}
+
+/// The line at the bottom, and whether it is a warning. game: its version from the log, "" while it is not known;
+/// note: `app.hud.price_note`.
+pub fn Window.set_foot(mut w: Window, game: str, note: (str, bool)) {
+    let patch = w.sheet.facts.patch.clone()
+    let old = !game.is_empty() && game != patch
+    w.foot_warn = old || note.1
+    w.foot = if old { "The game is now $game; these facts are from $patch.\nLook for an update in the tray menu." } else { "Facts from $patch · ${note.0}" }
+}
+
+/// Opens it. find: with what was searched the last time, ready to be written over (Ctrl+Alt+F); else on the first page,
+/// for where the player is. A window that is open already stays as it is. Tell it the moment first (`here`).
+pub fn Window.show(mut w: Window, find: bool, shop: app.shop.Shop) {
+    if !w.open {
+        w.open = true
+        w.take_panel()
+        w.back = []
+        w.opened = Set.new()
+        w.tops = Map.new()
+        w.turns = Map.new()
+        w.parts = Map.new()
+        w.turn += 1
+        w.base = w.turn
+        w.tab = "Now"
+        w.page = ""
+        w.strip = ""
+        w.searching = find && !w.words().is_empty()
+        w.sheet.get_ready()
+        if w.searching { w.back.push(Seen { tab: "Now", page: "", searching: false }) } else { w.field.set("") }
+        w.fill(shop)
+    }
+    if find { let _ = w.on(.Type, shop) }
+}
+
+/// Where the window stands, in pixels: where the player put it (`at`, as parts of the game's picture), else at the left
+/// edge, beside the stash if that is open: the bag has the right side then.
+pub fn place(game: win.Rect, at: Option<(f64, f64)>, stash: bool, zoom: f64) -> (f64, f64) {
+    let (x, y, wide) = (game.x.to_f64(), game.y.to_f64(), game.w.to_f64())
+    let (left, top) = match at {
+        .Some(p) => (p.0 * wide, p.1 * game.h.to_f64())
+        .None => {
+            let panel = eyes.panel_size(game.h.to_u64()).0.to_f64()
+            (if stash { std.f64.max(24.0 * zoom, std.f64.min(panel + 8.0 * zoom, wide - panel - WIDE.to_f64() * zoom)) } else { 24.0 * zoom }, 140.0 * zoom)
+        }
+    }
+    let (right, low) = (std.f64.max(0.0, wide - WIDE.to_f64() * zoom), std.f64.max(4.0, game.h.to_f64() - TALL.to_f64() * zoom - 4.0))
+    ((x + std.f64.min(std.f64.max(left, 0.0), right)).round_ties_even(), (y + std.f64.min(std.f64.max(top, 4.0), low)).round_ties_even())
+}
+
+/// Something changed in the game: the first page follows, any other page stays. walked: the player is in another area.
+/// Call it for every change, also while the window is closed.
+pub fn Window.here(mut w: Window, code: Option<str>, move a: book.Around, walked: bool, shop: app.shop.Shop) {
+    let same = match a.panel { .Some(p) => w.around.panel == .Some(p.clone()), .None => true }
+    w.code = code.clone()
+    w.know(move a)
+    if !walked && same { return }                   // closing the stash takes nothing away
+    w.take_panel()
+    if !w.open { return }
+    let place = match w.sheet.area(code ?? "") { .Some(x) => x.name.clone(), .None => "a new area" }
+    w.went(place, !walked, shop)
+}
+
+/// What the stash holds changed, or the bonuses: seen the next time the page is put together.
+pub fn Window.know(mut w: Window, move a: book.Around) {
+    w.panel = std.mem.take(mut a.panel)
+    w.items = std.mem.take(mut a.items)
+    a.panel = std.mem.take(mut w.around.panel)
+    a.items = std.mem.take(mut w.around.items)
+    w.around = move a
+}
+
+priv fn Window.take_panel(mut w: Window) {
+    w.around.panel = w.panel.clone()
+    w.around.items = w.items.clone()
+}
+
+/// The player is somewhere else now. The first page follows; whatever else is read stays, and a strip offers the way.
+/// quiet: only something was opened in the game, no strip for that.
+priv fn Window.went(mut w: Window, place: str, quiet: bool, shop: app.shop.Shop) {
+    if w.page.is_empty() && !w.searching {
+        w.strip = ""
+        w.anew("now")
+        w.forget("now|")
+        w.fill(shop)
+    } else if !quiet { w.strip = place.clone() }
+}
+
+/// New prices, or the stash was read: the same view with what is known now.
+pub fn Window.refresh(mut w: Window, shop: app.shop.Shop) { if w.open { w.fill(shop) } }
+
+// ---------- what is shown ----------
+/// The name of what is shown, to find the place in it again.
+pub fn Window.view(w: Window) -> str {
+    if w.searching { return "search" }
+    if w.page.is_empty() { "now" } else { "${w.page}/${w.part_of(w.page)}" }
+}
+
+pub fn Window.part_of(w: Window, page: str) -> u64 { w.parts.get_cloned(page) ?? 0 }
+
+/// The page of this id, also one of modifiers that was made for this.
+pub fn Window.page_of(w: Window, id: str) -> Option<view book.Page> {
+    if w.pool is .Some(p) { if p.id == id { return .Some(p) } }
+    w.sheet.pages.get_view(id)
+}
+
+/// The view starts at its top again.
+priv fn Window.anew(mut w: Window, view: str) {
+    let _ = w.tops.remove(view)
+    w.turn += 1
+    w.turns.insert(view.clone(), w.turn)
+}
+
+priv fn Window.forget(mut w: Window, start: str) {
+    let keep: Set<str> = Set.new()
+    for k in w.opened.items_view() { if !k.starts_with(start) { let _ = keep.insert(k.clone()) } }
+    w.opened = keep
+}
+
+/// The name of the contents for `ui`, which keeps the place in each of them.
+pub fn Window.body(w: Window) -> str {
+    let v = w.view()
+    "$v#${w.turns.get_cloned(v) ?? w.base}"
+}
+
+/// How far the contents are scrolled.
+pub fn Window.top(w: Window) -> f32 { w.tops.get_cloned(w.view()) ?? 0.0 }
+
+priv fn Window.remember(mut w: Window) {
+    let now = Seen { tab: w.tab.clone(), page: w.page.clone(), searching: w.searching }
+    let same = !w.back.is_empty() && w.back[w.back.len() - 1] == now
+    if same { return }
+    w.back.push(now)
+    if w.back.len() > 30 { let _ = w.back.remove(0) ?? Seen { tab: "", page: "", searching: false } }
+}
+
+/// The player asks where they are: what is open in the game counts anew.
+priv fn Window.show_now(mut w: Window, shop: app.shop.Shop) {
+    w.remember()
+    w.tab = "Now"
+    w.page = ""
+    w.searching = false
+    w.strip = ""
+    w.take_panel()
+    w.fill(shop)
+}
+
+/// name: a page of the sheet, or "page/part".
+pub fn Window.show_page(mut w: Window, name: str, shop: app.shop.Shop) {
+    let id = name.split("/")[0].clone()
+    let group = match w.sheet.pages.get_view(id) {
+        .Some(p) => p.group.clone()
+        .None => {
+            let .Some(made) = w.sheet.page(name) else { return }
+            w.pool = .Some(move made)
+            "-"
+        }
+    }
+    w.remember()
+    if name.contains("/") || !w.parts.contains(id) { w.parts.insert(id.clone(), w.sheet.part(name)) }
+    w.page = id.clone()
+    w.searching = false
+    if group != "-" {
+        w.last.insert(group.clone(), id)
+        w.tab = move group
+    }
+    w.fill(shop)
+}
+
+pub fn Window.show_tab(mut w: Window, tab: str, shop: app.shop.Shop) {
+    if tab == "Now" { w.show_now(shop); return }
+    let first = w.sheet.topics(tab)
+    if first.is_empty() { return }
+    w.show_page(w.last.get_cloned(tab) ?? first[0].clone(), shop)
+}
+
+/// To what was shown before; the search is found again as it was.
+priv fn Window.go_back(mut w: Window, shop: app.shop.Shop) {
+    let now = Seen { tab: w.tab.clone(), page: w.page.clone(), searching: w.searching }
+    let words = !w.words().is_empty()
+    while !w.back.is_empty() && (w.back[w.back.len() - 1] == now || w.back[w.back.len() - 1].searching && !words) { w.back.truncate(w.back.len() - 1) }
+    let to = w.back.pop() catch { _ => return }
+    if to.page.starts_with("pool:") { w.pool = w.sheet.page(to.page) }
+    w.tab = to.tab.clone()
+    w.page = to.page.clone()
+    w.searching = to.searching
+    if w.page.is_empty() && !w.searching { w.strip = "" }
+    w.fill(shop)
+}
+
+/// What is searched: two letters at least.
+pub fn Window.words(w: Window) -> str {
+    let words = std.text.trim(w.field.value)
+    let n: u64 = 0
+    for _ in words.chars() { n += 1 }
+    if n > 1 { "$words" } else { "" }
+}
+
+/// The words in the field changed, or were asked for again.
+priv fn Window.typed(mut w: Window, shop: app.shop.Shop) {
+    if !w.words().is_empty() {
+        if !w.searching { w.remember() }
+        w.searching = true
+        w.forget("search|")
+        w.anew("search")
+        w.fill(shop)
+    } else if w.searching {
+        w.go_back(shop)
+        if w.searching { w.show_now(shop) }          // there was nothing before
+    }
+}
+
+priv fn text_only(text: str) -> book.Block { book.one(book.Row { title: "", text: "$text" }) }
+
+/// Puts together what is shown. The place in it stays, for `ui` keeps it.
+priv fn Window.fill(mut w: Window, shop: app.shop.Shop) {
+    w.partly = ""
+    if w.searching {
+        let found = w.sheet.groups(w.words(), w.extra)
+        let total: u64 = 0
+        w.blocks = []
+        for g in move found {
+            total += g.count
+            w.blocks.push(book.one(book.Row { title: g.name.clone(), head: true, few: 4, value: app.shop.grouped(g.count.to_i64()) }))
+            for r in move g.rows { w.blocks.push(book.one(move r)) }
+        }
+        w.title = "Search"
+        w.about = if total > 0 { "${app.shop.grouped(total.to_i64())} found" } else { "" }
+        if total == 0 { w.blocks.push(text_only("Nothing found. Try fewer or shorter words.")) }
+    } else if w.page.is_empty() {
+        let now = w.sheet.now(w.code.clone(), w.around)
+        w.title = now.title.clone()
+        w.about = now.about.clone()
+        w.partly = now.page.clone()
+        w.blocks = std.mem.take(mut now.blocks)
+        if !w.partly.is_empty() { let part = w.part_blocks(w.partly.clone()); for b in move part { w.blocks.push(move b) } }
+        for b in move std.mem.take(mut now.below) { w.blocks.push(move b) }
+    } else {
+        let id = w.page.clone()
+        w.partly = id.clone()
+        w.about = ""
+        let (title, about) = match w.page_of(id) { .Some(p) => (p.title.clone(), p.about.clone()), .None => ("", "") }
+        w.title = move title
+        if id == "worth" {
+            let rows = match shop.book { .Some(b) => book.worth_rows(w.sheet, b.divine), .None => [] }
+            w.blocks = if rows.is_empty() { [text_only("No prices yet.")] } else { [text_only(about), book.Block { kind: .Pics, rows }] }
+        } else { w.blocks = w.part_blocks(id) }
+    }
+    if !w.searching { w.by_price(shop) }
+    w.lay()
+}
+
+/// The part of a page that is chosen, its line about it first.
+priv fn Window.part_blocks(w: Window, id: str) -> Vec<book.Block> {
+    let .Some(p) = w.page_of(id) else { return [] }
+    if p.parts.is_empty() { return [] }
+    let part = p.parts[std.num.min(w.part_of(id), p.parts.len() - 1)]
+    let about = if part.about.is_empty() { p.about.clone() } else { part.about.clone() }
+    let same = part.blocks.any { b => b.kind is .Chips && !b.rows.is_empty() && w.sheet.texts.any({ t => t.title == b.rows[0].title }) }
+    let out: Vec<book.Block> = []
+    if !about.is_empty() && !same { out.push(text_only(about)) }
+    for b in part.blocks { out.push(b.clone()) }
+    out
+}
+
+/// What so many of an item are worth in Divine Orbs; 0 without a price.
+pub fn worth(shop: app.shop.Shop, name: str, times: i64 = 1) -> f64 {
+    let .Some(b) = shop.book else { return 0.0 }
+    let one = match b.divine.get_cloned(name) { .Some(x) => x, .None => match shop.uniques.get_view(name) { .Some(u) => u.0, .None => 0.0 } }
+    one * times.to_f64()
+}
+
+/// The price of an item as text in the chosen currency; "" without one.
+pub fn cost(shop: app.shop.Shop, name: str, times: i64 = 1) -> str {
+    let .Some(b) = shop.book else { return "" }
+    if name.is_empty() || !b.divine.contains(name) && !shop.uniques.contains(name) { return "" }
+    let (value, unit) = trade.readable(worth(shop, name, times), shop.unit, b.rates)
+    "${trade.show(.Some(value))} ${app.shop.short(unit)}"
+}
+
+/// The rows, the dearest first; what has no price stands last, as it was.
+pub fn dearest(move rows: Vec<book.Row>, shop: app.shop.Shop) -> Vec<book.Row> {
+    let order: Vec<(f64, u64)> = [(worth(shop, rows[i].item, rows[i].times), i) for i in 0..rows.len()]
+    order.sort_by { a, b => if a.0 > b.0 { .Less } else if a.0 < b.0 { .Greater } else { .Equal } }
+    let from_: Vec<Option<book.Row>> = [.Some(move r) for r in move rows]
+    let out: Vec<book.Row> = []
+    for o in order { if std.mem.take(mut from_[o.1]) is .Some(r) { out.push(move r) } }
+    out
+}
+
+/// The items under each heading in the order of their prices.
+priv fn Window.by_price(mut w: Window, shop: app.shop.Shop) {
+    let out: Vec<book.Block> = []
+    let run: Vec<book.Row> = []
+    for b in move std.mem.take(mut w.blocks) {
+        if b.kind is .Row && b.rows[0].priced {
+            for r in move b.rows { run.push(move r) }
+            continue
+        }
+        for r in move dearest(std.mem.take(mut run), shop) { out.push(book.one(move r)) }
+        if b.kind is .Pics { out.push(book.Block { kind: .Pics, rows: dearest(move b.rows, shop) }) } else { out.push(move b) }
+    }
+    for r in move dearest(move run, shop) { out.push(book.one(move r)) }
+    w.blocks = out
+}
+
+// ---------- the lines ----------
+/// What a row is called while this view is shown.
+pub fn Window.key(w: Window, r: book.Row) -> str {
+    let end = r.text.len()
+    if end > 60 {
+        let n: u64 = 0                              // letters, not bytes
+        for i in 0..r.text.len() {
+            if r.text.byte(i) & 0xC0 == 0x80 { continue }
+            if n == 60 { end = i; break }
+            n += 1
+        }
+    }
+    "${w.view()}|${r.title}|${r.text[0..end]}"
+}
+
+pub fn Window.is_open(w: Window, r: book.Row) -> bool { w.opened.len() > 0 && w.opened.contains(w.key(r)) }
+
+/// Whether what stands under a heading ends before block k.
+priv fn Window.ends(w: Window, k: u64) -> bool { k == w.blocks.len() || w.blocks[k].kind is .Row && w.blocks[k].rows[0].head }
+
+/// Which lines there are; what a heading keeps back is left out.
+priv fn Window.lay(mut w: Window) {
+    let out: Vec<Line> = []
+    let head: Option<u64> = .None
+    let few: u64 = 0                    // so many of its blocks are seen; 0: all
+    let count: u64 = 0
+    for k in 0..w.blocks.len() {
+        let b = w.blocks[k]
+        if b.kind is .Row && b.rows[0].head {
+            if head is .Some(h) && few > 0 && count > few + 1 { out.push(.More { block: h, many: count - few }) }
+            out.push(.Heading { block: k, first: out.is_empty() })
+            head = .Some(k)
+            few = if b.rows[0].few > 0 && !w.is_open(b.rows[0]) { b.rows[0].few } else { 0 }
+            count = 0
+            continue
+        }
+        count += 1
+        if few > 0 && count > few && !(count == few + 1 && w.ends(k + 1)) { continue }
+        match b.kind {
+            .Row => out.push(.Row { block: k })
+            .Chips => out.push(.Chips { block: k })
+            .Card => out.push(.Card { block: k })
+            .Topics => { for at in 0..(b.rows.len() + 1) / 2 { out.push(.Topics { block: k, from_: at * 2, until: std.num.min(at * 2 + 2, b.rows.len()) }) } }
+            .Pics => {
+                for at in 0..(b.rows.len() + CELLS - 1) / CELLS {
+                    let until = std.num.min((at + 1) * CELLS, b.rows.len())
+                    out.push(.Pics { block: k, from_: at * CELLS, until })
+                    for i in at * CELLS..until { if w.is_open(b.rows[i]) { out.push(.Detail { block: k, row: i }) } }
+                }
+            }
+        }
+    }
+    if head is .Some(h) && few > 0 && count > few + 1 { out.push(.More { block: h, many: count - few }) }
+    // what `ui` measured before is a better guess than ours
+    let talls: Vec<(f32, bool)> = []
+    for i in 0..out.len() {
+        let (tall, sure) = w.tall(out[i])
+        talls.push((if !sure && i < w.talls.len() && !w.talls[i].1 { w.talls[i].0 } else { tall }, sure))
+    }
+    w.talls = talls
+    w.lines = out
+}
+
+priv fn Window.tall(w: Window, l: Line) -> (f32, bool) {
+    match l {
+        .Heading { first, .. } => (if first { 28.0 } else { 34.0 }, true)
+        .More { .. } => (34.0, true)
+        .Pics { .. } => (73.0, true)
+        .Topics { .. } => (51.0, true)
+        .Row { block } => {
+            let r = w.blocks[block].rows[0]
+            if r.title.is_empty() { return (9.0 + lines_of(r.text) * 17.0, false) }
+            if w.is_open(r) { return (if r.is_boss() { 420.0 } else { 90.0 + lines_of(r.text) * 18.0 }, false) }
+            (if r.text.is_empty() && w.where_from(r).is_empty() { 41.0 } else { 49.0 }, true)
+        }
+        .Detail { block, row } => (90.0 + lines_of(w.blocks[block].rows[row].text) * 18.0, false)
+        .Chips { block } => (8.0 + (w.blocks[block].rows.len() / 3 + 1).to_f32() * 32.0, false)
+        .Card { .. } => (420.0, false)
+    }
+}
+
+priv fn lines_of(text: str) -> f32 { (text.len() / 75 + text.split("\n").len()).to_f32() }
+
+/// For what the search finds: the page it is from.
+priv fn Window.where_from(w: Window, r: book.Row) -> str {
+    if !w.searching || r.page.is_empty() || r.kind != "Mechanics" && r.kind != "Modifiers" { return "" }
+    match w.sheet.pages.get_view(r.page.split("/")[0]) { .Some(p) => p.title.clone(), .None => "" }
+}
+
+/// The line under the name: what it does in few words, or what this is about.
+pub fn Window.second(w: Window, r: book.Row) -> str {
+    if r.head || r.is_boss() { return r.text.clone() }
+    let text = book.brief(if !r.mark.is_empty() { r.title } else if !r.pics.is_empty() { r.text.split("\n")[0] } else { r.text })
+    let from_ = w.where_from(r)
+    if from_.is_empty() { text } else if text.is_empty() { from_ } else { "$from_ · $text" }
+}
+
+/// What stands in front of a row: its own item, one it speaks of, or a sign. "#3": the number of a step.
+pub fn Window.face(w: Window, r: book.Row) -> str {
+    let n: u64 = 0
+    while n < r.title.len() && r.title.byte(n) >= '0' && r.title.byte(n) <= '9' { n += 1 }
+    if n > 0 && r.title[n..r.title.len()].starts_with(". ") { return "#${r.title[0..n]}" }
+    if !r.pic.is_empty() { return r.pic.clone() }
+    if !r.item.is_empty() { return r.item.clone() }
+    if !r.sign.is_empty() { return if r.sign == "topic" { "compass" } else { r.sign.clone() } }
+    let said = book.items_in("${r.title} ${r.text}")
+    if !said.is_empty() { return said[0].name.clone() }
+    if w.sheet.facts.items.contains(r.text) { return r.text.clone() }
+    if r.tag == "careful" { "warn" } else { "dot" }
+}
+
+/// A row that only leads to a page.
+pub fn leads(r: book.Row) -> bool { !r.go.is_empty() && (r.text.is_empty() || r.sign == "topic" || r.page.is_empty()) }
+
+/// The row of an item that drops: what the game says about it, or what it is as a unique.
+pub fn Window.drop(w: Window, name: str) -> book.Row {
+    let out = book.Row { title: name.clone(), item: name.clone() }
+    if w.sheet.facts.items.get_view(name) is .Some(x) { out.text = x.text.clone(); return out }
+    for r in w.extra { if r.title == name { out.text = r.text.clone(); return out } }
+    out
+}
+
+/// What the guide says about the drops besides the items: "and a chance for a jewel".
+pub fn rest_of(drops: str) -> str {
+    let t = ""
+    let from_: u64 = 0
+    for n in book.items_in(drops) {
+        t.push(drops[from_..n.start])
+        from_ = n.end
+    }
+    t.push(drops[from_..drops.len()])
+    let a: u64 = 0
+    while a < t.len() && (t.byte(a) == ' ' || t.byte(a) == ',' || t.byte(a) == '.' || t.byte(a) == '\n') { a += 1 }
+    if t[a..t.len()].starts_with("and") { a += 3 }
+    while a < t.len() && (t.byte(a) == ' ' || t.byte(a) == '\n' || t.byte(a) == ',' || t.byte(a) == '.') { a += 1 }
+    let z = t.len()
+    while z > a && (t.byte(z - 1) == ' ' || t.byte(z - 1) == ',' || t.byte(z - 1) == '.') { z -= 1 }
+    if a == z { "" } else { "and ${t[a..z]}" }
+}
+
+/// The words beside a boss's key: how often it is enough. The bool: it is.
+pub fn Window.key_says(w: Window, key: book.Row) -> (str, bool) {
+    let (n, have, parts) = book.tries(key.need, w.around.held)
+    if n > 0 { return (if parts == 1 { "${key.title}: $n in your stash" } else { "${key.title}: enough for $n ${if n == 1 { "try" } else { "tries" }}" }, true) }
+    (if have > 0 { "${key.title}: $have of $parts in your stash" } else { key.title.clone() }, false)
+}
+
+/// How many keys for a boss are in the stash, for its row. The bool: enough for a try.
+pub fn Window.keys_on_row(w: Window, boss: book.Row) -> (str, bool) {
+    let (n, have, parts) = book.tries(boss.need, w.around.held)
+    if n > 1 { ("$n tries", true) } else if n == 1 { ("Key in the stash", true) } else if have > 0 { ("$have of $parts keys", false) } else { ("", false) }
+}
+
+/// Where a row that is open leads: (page, its name). "" if the player is there already.
+pub fn Window.home(w: Window, r: book.Row) -> (str, str) {
+    let to = if !r.go.is_empty() { r.go.clone() } else if w.searching || w.page.is_empty() { r.page.clone() } else { "" }
+    let id = to.split("/")[0].clone()
+    if id.is_empty() || id == w.page && r.go.is_empty() || id == w.partly { return ("", "") }
+    if to.starts_with("pool:") { return (to.clone(), w.sheet.pool_name(std.num.parse_u64(to[5..to.len()].clone()) ?? 0)) }
+    let .Some(p) = w.sheet.pages.get_view(id) else { return ("", "") }
+    let part = p.parts[w.sheet.part(to)].title.clone()
+    (to.clone(), if to.contains("/") && !part.is_empty() { "${p.title}: $part" } else { p.title.clone() })
+}
+
+// ---------- what the player does ----------
+/// What a click or a key does.
+pub fn Window.on(mut w: Window, move m: Msg, shop: app.shop.Shop) -> Wish {
+    match move m {
+        .Close => w.close()
+        .Back => w.go_back(shop)
+        .Now => w.show_now(shop)
+        .Help => w.show_page("keys", shop)
+        .Tab { name } => w.show_tab(name, shop)
+        .Go { to } => w.show_page(to, shop)
+        .Part { at } => {
+            w.parts.insert(w.partly.clone(), at)
+            if w.page.is_empty() { w.anew("now") }
+            w.fill(shop)
+        }
+        .Open { key } => {
+            if !w.opened.remove(key) {
+                let _ = w.opened.insert(key.clone())
+                w.reveal = key
+            }
+            w.lay()
+        }
+        .Mark { mod } => {
+            let _ = w.sheet.next_mark(mod)
+            w.fill(shop)
+            return .Save
+        }
+        .Copy { key, text } => {
+            if text.is_empty() { return .Nothing }
+            w.done = key
+            w.done_at = 0                               // `turn` has the clock
+            return .Copy { text }
+        }
+        .Clear => {
+            w.field.set("")
+            w.typed(shop)
+        }
+        .Escape => {
+            if w.field.value.is_empty() { w.close() } else {
+                w.field.set("")
+                w.typed(shop)
+            }
+        }
+        .Type => {
+            w.field.select_all()
+            w.focus = true
+            if !w.words().is_empty() && !w.searching { w.typed(shop) }
+        }
+        .Press => {
+            if !w.words().is_empty() && !w.searching { w.typed(shop) }       // it brings back what its words found
+            return .Type
+        }
+        .First => {
+            if !w.searching {
+                if !w.words().is_empty() { w.typed(shop) }
+                return .Nothing
+            }
+            let best = w.blocks.find_index({ b => b.kind is .Row && !b.rows[0].head && !b.rows[0].title.is_empty() }) ?? return .Nothing
+            let r = w.blocks[best].rows[0].clone()
+            if !r.go.is_empty() && r.text.is_empty() { return w.on(.Go { to: r.go.clone() }, shop) }
+            return w.on(.Open { key: w.key(r) }, shop)
+        }
+        .Edit { e } => {
+            let was = w.field.value.clone()
+            let change = e.change(w.field)
+            let _ = w.field.apply_change(change)
+            if w.field.value != was { w.typed(shop); return .Nothing }
+            if e.what == 0 { return w.on(.Press, shop) }
+        }
+        .Bar { at } => {
+            w.hold = at.is_some()
+            if at is .Some(part) { w.pull(part) }
+        }
+        .Drag { phase } => return .Move { phase }
+    }
+    .Nothing
+}
+
+priv fn Window.close(mut w: Window) {
+    w.open = false
+    w.hold = false
+}
+
+/// How long the bar is, and where it begins, for a track this high.
+pub fn Window.bar(w: Window, track: f32) -> (f32, f32) {
+    let long = std.num.max<f32>(34.0, track * w.seen / (w.seen + w.most))
+    ((track - long) * (if w.most > 0.0 { ui.clamp01(w.top() / w.most) } else { 0.0 }), long)
+}
+
+/// The mouse pulls the middle of the bar to this part of the track.
+priv fn Window.pull(mut w: Window, part: f32) {
+    let track = w.seen - 8.0
+    let (_, long) = w.bar(track)
+    let to = ui.clamp01((part * w.seen - 4.0 - long / 2.0) / std.num.max<f32>(1.0, track - long)) * w.most
+    w.scroll_to = .Some(to)
+    w.tops.insert(w.view(), to)
+}

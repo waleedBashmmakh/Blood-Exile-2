@@ -1,0 +1,871 @@
+namespace craft
+
+// What can happen: every use in every state with its odds. A state's own numbers come first (Now), then all uses are
+// written one after the other, so that the outcomes lie in memory in the order in which they are read.
+
+/// Prefix, suffix, or either.
+const EITHER: u64 = 2
+
+/// Something to try in every state. `s` is the strength: plain, Greater, Perfect.
+@derive(Copy)
+enum Job {
+    Flux { turned: u64 }
+    Blank { s: u64 }
+    Augment { s: u64 }
+    Regal { s: u64 }
+    Alchemy
+    Essence { sure: u64, k: i32 }
+    /// full: its own side has no place, so the one that goes is from there
+    Swap { sure: u64, k: i32, only: u64, full: bool }
+    Exalt { s: u64 }
+    ExaltSide { s: u64, side: u64 }
+    Chaos { s: u64, only: u64 }
+    Whittle { s: u64 }
+    Annul { only: u64 }
+    Light { side: u64 }
+    Bone { group: u64, only: u64 }
+    Fracture
+    Mark { mark: u64 }
+    Restart
+}
+
+/// Something that can come out: how likely, and the number of the state (-1: there is none).
+@derive(Copy)
+struct Out { p: f64, to: i64 }
+
+/// The odds of one kind of bone with one set of omens.
+struct Bones {
+    floor: u64
+    sure: bool
+    luck: f64
+    twice: bool
+    /// per side: whether a sure one can come at all
+    any: [bool; 2]
+    /// per wish: its share of the sure modifier, and of any from the Abyss
+    first: Vec<f64>
+    later: Vec<f64>
+}
+
+/// One way to use Forgemarks. A use for every number of them follows `use` in the list.
+@derive(Copy)
+struct Marking {
+    floor: u64
+    /// the wish a Bloodvial gives; how many of its modifiers do, of how many
+    blood: Option<(u64, f64, f64)>
+    lean: bool
+    /// whether there is a Forgemark, or only a Bloodvial
+    named: bool
+}
+
+/// The numbers of one state.
+struct Now {
+    i: i64
+    s: State
+    /// not all wishes are there
+    go: bool
+    junk: [i64; 2]
+    open: [bool; 2]
+    /// another modifier is locked there
+    stuck: [i64; 2]
+    /// wishes that cannot come, and those that cannot go, as bits
+    blocked: i32
+    locked: i32
+    crafted: bool
+    /// per wish: the chance that it is the desecrated one
+    dark: [f64; 8]
+    /// how many can be removed: prefixes, suffixes, both
+    loose: [f64; 3]
+}
+
+/// What is being written.
+struct Build {
+    first: Vec<u32> = [0]
+    pu: Vec<u16> = []
+    row: Vec<u32> = [0]
+    cost: Vec<f64> = []
+    stay: Vec<f64> = []
+    b: Vec<u32> = []
+    p: Vec<f64> = []
+    /// the pair at work
+    node: u64 = 0
+    total: f64 = 0.0
+    loop_: f64 = 0.0
+    /// the first thing that led nowhere
+    lost: bool = false
+    finished: Vec<bool> = []
+    done: u32 = 0
+}
+
+/// One outcome of the pair at work.
+@inline fn Build.put(mut w: Build, p: f64, to: i64) {
+    if p <= 0.000000000001 { return }
+    if to < 0 { w.lost = true; return }
+    let t = to.to_u64()
+    // leaving a finished state costs nothing
+    let b: u32 = if t < w.finished.len() && w.finished[t] { w.done } else { t.to_u32() }
+    if b.to_u64() == w.node { w.loop_ += p }
+    w.total += p
+    w.b.push(b)
+    w.p.push(p)
+}
+
+/// Ends the pair at work, if anything came of it.
+fn Build.end(mut w: Build, use: u64, cost: f64) {
+    if w.b.len().to_u32() > w.row[w.row.len() - 1] {
+        if std.f64.abs(w.total - 1.0) >= 0.000001 { w.lost = true }
+        w.pu.push(use.to_u16())
+        w.row.push(w.b.len().to_u32())
+        w.cost.push(cost)
+        w.stay.push(w.loop_)
+    }
+    w.total = 0.0
+    w.loop_ = 0.0
+}
+
+/// Takes the pair at work back.
+fn Build.undo(mut w: Build) {
+    let at = w.row[w.row.len() - 1].to_u64()
+    w.b.truncate(at)
+    w.p.truncate(at)
+    w.total = 0.0
+    w.loop_ = 0.0
+}
+
+/// The numbers of state i.
+fn Maker.now(m: Maker, i: u64) -> Now {
+    let s = m.states[i]
+    let n = m.goals.len()
+    let keys = m.lockable.len().to_i32()
+    let w = Now { i: i.to_i64(), s, go: s.m.to_u64() != m.full, junk: [s.jp.to_i64(), s.js.to_i64()], open: [false, false], stuck: [0, 0], blocked: m.never.to_i32(), locked: 0, crafted: s.c > 0 || m.has_crafted, dark: [0.0; 8], loose: [0.0, 0.0, 0.0] }
+    let there: [i64; 2] = [0, 0]
+    for g in 0..n { if has(s.m, g) { there[m.sides[g]] += 1 } }
+    for side in 0..2u64 {
+        let room = if s.r == 1 { std.num.min(1i64, m.room[side]) } else { m.room[side] }
+        w.open[side] = there[side] + w.junk[side] < room
+    }
+    if m.may_lock {
+        if s.f == keys + 1 { w.stuck[0] = 1 }
+        if s.f == keys + 2 { w.stuck[1] = 1 }
+        if s.f > 0 && s.f <= keys { w.locked |= 1i32 << m.lockable[(s.f - 1).to_u64()].to_i32() }
+    }
+    for g in m.start_locked { w.locked |= 1i32 << g.to_i32() }
+    // a wish that one of the special ones keeps out is free when that one is gone
+    let named: i32 = 0
+    let kept: i32 = 0
+    for k in 0..m.special.len() {
+        for g in m.special[k].stops {
+            named |= 1i32 << g.to_i32()
+            if has(s.u, k) { kept |= 1i32 << g.to_i32() }
+        }
+        if m.special[k].crafted && has(s.u, k) { w.crafted = true }
+    }
+    w.blocked = (w.blocked & ~named) | kept
+    for g in 0..n { if has(s.m, g) && !has(w.locked, g) { w.loose[m.sides[g]] += 1.0 } }
+    if s.d == 1 {
+        // which wish is the desecrated one: known when only the Abyss can give it, else any of them
+        let sure = false
+        for g in 0..n { if m.only_deep(g) && has(s.m, g) { sure = true } }
+        for g in 0..n {
+            w.dark[g] = if sure { if m.only_deep(g) && has(s.m, g) { 1.0 } else { 0.0 } } else { 1.0 / std.f64.max(w.loose[0] + w.loose[1], 1.0) }
+        }
+    }
+    for side in 0..2u64 { w.loose[side] += (w.junk[side] - w.stuck[side]).to_f64() }
+    w.loose[2] = w.loose[0] + w.loose[1]
+    w
+}
+
+fn Maker.only_deep(m: Maker, g: u64) -> bool { !m.rolls[g] && m.deep[g].contains(true) }
+
+fn Now.has(w: Now, g: u64) -> bool { has(w.s.m, g) }
+
+/// Whether this wish can still come.
+fn Now.can(w: Now, g: u64) -> bool { !has(w.s.m, g) && !has(w.blocked, g) }
+
+/// The weight of all that would fill a wish now.
+fn Maker.wished(m: Maker, w: Now, f: u64, g: u64) -> f64 {
+    let j = w.junk[m.sides[g]]
+    // the chance that nothing keeps it out
+    let clear: f64 = if j == 0 { 1.0 } else { std.f64.pow(1.0 - m.weak[g], j.to_f64()) }
+    let out = m.floors[f].w[g] * clear
+    if m.shared[g].len() > 0 {
+        // the first of them that is missing takes the roll; what is there already cannot come again
+        let there: f64 = 0.0
+        let first: f64 = 1.0
+        for t in m.shared[g] {
+            if w.has(t) { there += 1.0 } else if t < g { first = 0.0 }
+        }
+        out = out * std.f64.max(1.0 - there / m.goals[g].keys.len().to_f64(), 0.0) * first
+    }
+    out
+}
+
+/// What is left of the pool on one side. junk: whether the others there count.
+fn Maker.left(m: Maker, w: Now, f: u64, side: u64, junk: bool, without: i64) -> f64 {
+    let taken: f64 = 0.0
+    for g in 0..m.goals.len() { if m.sides[g] == side && g.to_i64() != without && w.has(g) { taken += m.floors[f].fam[g] } }
+    let all = m.floors[f].all[side]
+    let t = if junk { all - w.junk[side].to_f64() * m.floors[f].mean[side] - taken } else { all - taken }
+    std.f64.max(t, all * 0.05)
+}
+
+/// How many wrong elements could still become a wish, at least one.
+fn Maker.missing_turns(m: Maker, w: Now) -> f64 {
+    let k: f64 = 0.0
+    for t in m.turned { if !w.has(t) { k += 1.0 } }
+    std.f64.max(k, 1.0)
+}
+
+/// What comes of adding one random modifier.
+fn Maker.add(m: Maker, w: Now, f: u64, only: u64, mut out: Vec<Out>) {
+    out.clear()
+    let tot: f64 = 0.0
+    let left: [f64; 2] = [0.0, 0.0]
+    for side in 0..2u64 {
+        if only != EITHER && only != side { continue }
+        if w.open[side] { left[side] = m.left(w, f, side, true, -1) }
+        tot += left[side]
+    }
+    let safe: f64 = if tot > 0.0 { tot } else { 1.0 }
+    for side in 0..2u64 {
+        if only != EITHER && only != side || !w.open[side] { continue }
+        let hit: f64 = 0.0
+        let first = out.len()
+        for g in 0..m.goals.len() {
+            if m.sides[g] != side || !w.can(g) { continue }
+            let mask = w.s.m | 1i32 << g.to_i32()
+            let p = m.wished(w, f, g)
+            out.push(Out { p, to: m.index(State { m: mask, ..w.s }) })
+            hit += p
+            if m.floors[f].turn[g] != 0.0 && w.s.x == 0 {
+                let q = m.floors[f].turn[g] / m.missing_turns(w)         // it goes to one of those still missing
+                let .Some(k) = m.turned.find_index { t => t == g } else { continue }
+                out.push(Out { p: q, to: m.index(State { m: mask, x: k.to_i32() + 1, ..w.s }) })
+                hit += q
+            }
+        }
+        let fit: f64 = if hit > left[side] { left[side] / std.f64.max(hit, 0.000000000001) } else { 1.0 }      // what is left of a small pool is an estimate
+        for k in first..out.len() { out[k].p = out[k].p * fit / safe }
+        hit = hit * fit
+        out.push(Out { p: (left[side] - hit) / safe, to: m.index(w.junked(side, 1)) })
+    }
+}
+
+/// The state with one more or one less of the others on a side.
+fn Now.junked(w: Now, side: u64, by: i32) -> State {
+    if side == 0 { State { jp: w.s.jp + by, ..w.s } } else { State { js: w.s.js + by, ..w.s } }
+}
+
+/// The state without a wish.
+fn Maker.without(m: Maker, s: State, g: u64) -> State {
+    let c = if s.c > 0 && m.cand[(s.c - 1).to_u64()] == g { 0 } else { s.c }
+    let x = if s.x > 0 && m.turned[(s.x - 1).to_u64()] == g { 0 } else { s.x }
+    State { m: s.m & ~(1i32 << g.to_i32()), c, x, ..s }
+}
+
+/// What comes of removing one random modifier.
+fn Maker.remove(m: Maker, w: Now, only: u64, mut out: Vec<Out>) {
+    out.clear()
+    let n = w.loose[only]
+    let one: f64 = 1.0 / (if n > 0.0 { n } else { 1.0 })
+    let safe: f64 = if n > 0.0 { n } else { 1.0 }
+    for side in 0..2u64 {
+        if only != EITHER && only != side { continue }
+        for g in 0..m.goals.len() {
+            if m.sides[g] != side || !w.has(g) || has(w.locked, g) { continue }
+            let gone = m.without(w.s, g)
+            let was = if w.s.d == 1 && gone.m == 0 { 1.0 } else { w.dark[g] }        // it may have been the desecrated one
+            if was < 1.0 { out.push(Out { p: one * (1.0 - was), to: m.index(gone) }) }
+            if was > 0.0 { out.push(Out { p: one * was, to: m.index(State { d: 0, ..gone }) }) }
+        }
+        let rest = (w.junk[side] - w.stuck[side]).to_f64()
+        let down = w.junked(side, -1)
+        for k in 0..m.special.len() {
+            if m.special[k].side == side && has(w.s.u, k) {
+                out.push(Out { p: one, to: m.index(State { u: w.s.u & ~(1i32 << k.to_i32()), ..down }) })
+                rest -= 1.0
+            }
+        }
+        if w.s.d == side.to_i32() + 2 {
+            out.push(Out { p: one, to: m.index(State { d: 0, ..down }) })
+            rest -= 1.0
+        }
+        if rest > 0.0 { out.push(Out { p: rest / safe, to: m.index(down) }) }
+    }
+}
+
+/// The same for the Omen of Whittling: the modifier of the lowest level goes.
+fn Maker.weakest(m: Maker, w: Now, mut out: Vec<Out>) {
+    out.clear()
+    let low: i64 = 999
+    let which: Option<u64> = .None
+    for g in 0..m.goals.len() {
+        if w.has(g) && !has(w.locked, g) && m.levels[g] < low { low = m.levels[g]; which = .Some(g) }
+    }
+    let q: f64 = if which is .Some(g) { m.under[g] } else { 1.0 }
+    let j = (w.junk[0] + w.junk[1] - w.stuck[0] - w.stuck[1]).to_f64()
+    let first: f64 = if j > 0.0 { 1.0 - std.f64.pow(1.0 - q, j) } else { 0.0 }      // one of the others is lower than every wish
+    if which is .Some(g) {
+        let gone = m.without(w.s, g)
+        out.push(Out { p: 1.0 - first, to: m.index(State { d: if gone.d == 1 && gone.m == 0 { 0 } else { gone.d }, ..gone }) })
+    }
+    let share: f64 = if j > 0.0 { first / std.f64.max(j, 1.0) } else { 0.0 }
+    for side in 0..2u64 {
+        let rest = (w.junk[side] - w.stuck[side]).to_f64()
+        let down = w.junked(side, -1)
+        for k in 0..m.special.len() {
+            if m.special[k].side == side && has(w.s.u, k) {
+                out.push(Out { p: share, to: m.index(State { u: w.s.u & ~(1i32 << k.to_i32()), ..down }) })
+                rest -= 1.0
+            }
+        }
+        if w.s.d == side.to_i32() + 2 {
+            out.push(Out { p: share, to: m.index(State { d: 0, ..down }) })
+            rest -= 1.0
+        }
+        if rest > 0.0 { out.push(Out { p: rest * share, to: m.index(down) }) }
+    }
+}
+
+/// What the first modifier on an empty magic or rare item can be.
+fn Maker.blank(m: Maker, r: i32, f: u64) -> Vec<Out> {
+    let out: Vec<Out> = []
+    let tot = sum(m.floors[f].all)
+    let hit: [f64; 2] = [0.0, 0.0]
+    for g in 0..m.goals.len() {
+        let mask = 1i32 << g.to_i32()
+        let first = true
+        for t in m.shared[g] { if t < g { first = false } }
+        let a = if first { m.floors[f].w[g] } else { 0.0 }
+        if a != 0.0 {
+            out.push(Out { p: a / tot, to: m.index(State { r, m: mask }) })
+            hit[m.sides[g]] += a
+        }
+        let b = m.floors[f].turn[g] / std.f64.max(1.0, m.turned.len().to_f64())
+        if b != 0.0 {
+            if m.turned.find_index({ t => t == g }) is .Some(k) {
+                out.push(Out { p: b / tot, to: m.index(State { r, m: mask, x: k.to_i32() + 1 }) })
+                hit[m.sides[g]] += b
+            }
+        }
+    }
+    out.push(Out { p: std.f64.max(m.floors[f].all[0] - hit[0], 0.0) / tot, to: m.index(State { r, jp: 1 }) })
+    out.push(Out { p: std.f64.max(m.floors[f].all[1] - hit[1], 0.0) / tot, to: m.index(State { r, js: 1 }) })
+    out
+}
+
+/// Four random modifiers at once, as the Orb of Alchemy gives them.
+fn Maker.four(m: Maker) -> Vec<Out> {
+    let now: Vec<Out> = []
+    collect(mut now, m.blank(2, 0))
+    let step: Vec<Out> = []
+    for _ in 0..3 {
+        let next: Vec<Out> = []
+        let all: Vec<Out> = []
+        for x in now {
+            if x.to < 0 { all.push(x); continue }
+            m.add(m.now(x.to.to_u64()), 0, EITHER, mut step)
+            for y in step { if y.p > 0.0 { all.push(Out { p: x.p * y.p, to: y.to }) } }
+        }
+        collect(mut next, all)
+        now = move next
+    }
+    now
+}
+
+/// Adds up what leads to the same state, in the order in which the states come first.
+fn collect(mut into: Vec<Out>, from: [Out]) {
+    let at: Map<i64, u64> = Map.new()
+    for x in from {
+        let k = into.len()
+        let i = at.ensure(x.to, k)
+        let place = at.values_view()[i]
+        if place == k { into.push(x) } else { into[place].p += x.p }
+    }
+}
+
+const ERASURE: [str; 2] = ["Omen of Sinistral Erasure", "Omen of Dextral Erasure"]
+const ANNULMENT: [str; 2] = ["Omen of Sinistral Annulment", "Omen of Dextral Annulment"]
+const EXALTATION: [str; 2] = ["Omen of Sinistral Exaltation", "Omen of Dextral Exaltation"]
+const CRYSTALLISATION: [str; 2] = ["Omen of Sinistral Crystallisation", "Omen of Dextral Crystallisation"]
+const NECROMANCY: [str; 2] = ["Omen of Sinistral Necromancy", "Omen of Dextral Necromancy"]
+
+/// The uses there are, with the work each one means.
+struct Todo {
+    uses: Vec<Use> = []
+    jobs: Vec<(Job, u64)> = []
+    bones: Vec<Bones> = []
+    marks: Vec<Marking> = []
+}
+
+/// Notes a use if all it takes can be bought.
+fn Todo.add(mut t: Todo, price: Map<str, f64>, click: f64, kind: str, job: Job, move names: Vec<str>, goal: i64, side: str) {
+    if cost_of(price, click, names) is .Some(cost) {
+        t.jobs.push((job, t.uses.len()))
+        t.uses.push(Use { kind: kind.clone(), items: move names, cost, goal, side: side.clone() })
+    }
+}
+
+fn floor_at(m: Maker, level: i64) -> u64 {
+    m.floors.find_index({ f => f.level == level }) ?? 0
+}
+
+/// Everything there is to do with today's prices, in the order of the Python version.
+fn Maker.todo(m: Maker, pool: items.Pool, facts: items.Facts, price: Map<str, f64>) -> Todo {
+    let t = Todo {}
+    let click = m.click
+    for k in 0..m.turned.len() {
+        let g = m.turned[k]
+        if m.turn[g] is .Some(x) {
+            t.jobs.push((.Flux { turned: k }, t.uses.len()))
+            t.uses.push(Use { kind: "flux", items: [flux_of(x.element)], cost: x.price + click, goal: g.to_i64(), count: x.times })
+        }
+    }
+    for s in 0..3u64 {
+        let ok = m.ilvl >= MAGIC_FLOORS[s]
+        if ok && m.fresh.is_none() { t.add(price, click, "transmute", .Blank { s }, ["${STRONG[s]}Orb of Transmutation"], -1, "") }
+        if ok { t.add(price, click, "augment", .Augment { s }, ["${STRONG[s]}Orb of Augmentation"], -1, "") }
+        if m.ilvl >= RARE_FLOORS[s] { t.add(price, click, "regal", .Regal { s }, ["${STRONG[s]}Regal Orb"], -1, "") }
+    }
+    if m.dead == 0 { t.add(price, click, "alchemy", .Alchemy, ["Orb of Alchemy"], -1, "") }
+    for i in 0..m.sure.len() {
+        let g = m.sure[i].goal
+        let name = m.sure[i].name.clone()
+        let goal = g.to_i64()
+        let .Some(c) = m.cand.find_index { x => x == g } else { continue }
+        let k = c.to_i32() + 1
+        if !m.sure[i].swap { t.add(price, click, "essence", .Essence { sure: i, k }, [move name], goal, ""); continue }
+        t.add(price, click, "swap", .Swap { sure: i, k, only: EITHER, full: false }, [name.clone()], goal, "")
+        t.add(price, click, "swap", .Swap { sure: i, k, only: EITHER, full: true }, [name.clone()], goal, "")
+        for side in 0..2u64 { t.add(price, click, "swap", .Swap { sure: i, k, only: side, full: false }, [name.clone(), CRYSTALLISATION[side].clone()], goal, SIDES[side]) }
+    }
+    for s in 0..3u64 {
+        if m.ilvl < RARE_FLOORS[s] { continue }
+        let ex = "${STRONG[s]}Exalted Orb"
+        let ch = "${STRONG[s]}Chaos Orb"
+        t.add(price, click, "exalt", .Exalt { s }, [ex.clone()], -1, "")
+        for side in 0..2u64 { t.add(price, click, "exalt", .ExaltSide { s, side }, [ex.clone(), EXALTATION[side].clone()], -1, SIDES[side]) }
+        t.add(price, click, "chaos", .Chaos { s, only: EITHER }, [ch.clone()], -1, "")
+        for side in 0..2u64 { t.add(price, click, "chaos", .Chaos { s, only: side }, [ch.clone(), ERASURE[side].clone()], -1, SIDES[side]) }
+        t.add(price, click, "chaos", .Whittle { s }, [ch.clone(), "Omen of Whittling"], -1, "")
+    }
+    t.add(price, click, "annul", .Annul { only: EITHER }, ["Orb of Annulment"], -1, "")
+    for side in 0..2u64 { t.add(price, click, "annul", .Annul { only: side }, ["Orb of Annulment", ANNULMENT[side].clone()], -1, SIDES[side]) }
+    for side in 0..2u64 { t.add(price, click, "annul", .Light { side }, ["Orb of Annulment", "Omen of Light"], -1, "") }
+    m.bones(pool, facts, price, mut t)
+    if m.may_lock { t.add(price, click, "fracture", .Fracture, ["Fracturing Orb"], -1, "") }
+    m.marks(pool, facts, price, mut t)
+    t.jobs.push((.Restart, t.uses.len()))
+    t.uses.push(Use { kind: "restart" })
+    t
+}
+
+/// Desecration: one of three modifiers, the first sure to be from the Abyss (preserved and ancient bones).
+fn Maker.bones(m: Maker, pool: items.Pool, facts: items.Facts, price: Map<str, f64>, mut t: Todo) {
+    let n = m.goals.len()
+    for bone in facts.craft.bones {
+        if !bone.classes.contains(pool.cls) || bone.most != 0 && m.ilvl > bone.most || bone.floor != 0 && m.ilvl < bone.floor || bone.name.starts_with("Altered") { continue }
+        let lords: Vec<i64> = [-1]
+        if bone.lords {
+            for l in 0..3i64 {
+                let wanted = false
+                for g in 0..n {
+                    if m.rolls[g] { continue }
+                    for k in 0..pool.abyss.len() { if m.deep[g][k] && pool.abyss[k].lord == l { wanted = true } }
+                }
+                if wanted { lords.push(l) }
+            }
+        }
+        for twice in [false, true] {
+            for lord in lords {
+                let extra: Vec<str> = []
+                if lord >= 0 { extra.push(LORDS[lord.to_u64()].clone()) }
+                if twice { extra.push("Omen of Abyssal Echoes") }
+                let g = Bones { floor: floor_at(m, bone.floor), sure: bone.sure != 0, luck: bone.luck, twice, any: [false, false], first: [], later: [] }
+                for i in 0..n {
+                    let side = SIDES[m.sides[i]]
+                    let of: i64 = 0
+                    let deep: i64 = 0
+                    let hit: i64 = 0
+                    let hits: i64 = 0
+                    for k in 0..pool.abyss.len() {
+                        let x = pool.abyss[k]
+                        if x.side != side { continue }
+                        deep += 1
+                        if m.deep[i][k] { hits += 1 }
+                        if lord >= 0 && x.lord != lord { continue }
+                        of += 1
+                        if m.deep[i][k] { hit += 1 }
+                    }
+                    if of > 0 { g.any[m.sides[i]] = true }
+                    g.first.push(if of > 0 { hit.to_f64() / of.to_f64() } else { 0.0 })
+                    g.later.push(if deep > 0 { hits.to_f64() / deep.to_f64() } else { 0.0 })
+                }
+                let group = t.bones.len()
+                t.bones.push(move g)
+                for only in [EITHER, 0, 1] {
+                    let names: Vec<str> = [bone.name.clone()]
+                    if only != EITHER { names.push(NECROMANCY[only].clone()) }
+                    for x in extra { names.push(x.clone()) }
+                    t.add(price, m.click, "bone", .Bone { group, only }, move names, -1, if only == EITHER { "" } else { SIDES[only].clone() })
+                }
+            }
+        }
+    }
+}
+
+/// Forgemarks: modifiers in the way are swapped for new, locked ones. Once per item, so all that is missing has to come at once.
+fn Maker.marks(m: Maker, pool: items.Pool, facts: items.Facts, price: Map<str, f64>, mut t: Todo) {
+    let plain: Vec<(str, i64)> = [(x.name.clone(), x.floor) for x in facts.craft.marks if !x.blood && x.classes.contains(pool.cls) && (x.most == 0 || m.ilvl <= x.most) && m.ilvl >= x.floor]
+    for x in plain {
+        for lean in [false, true] {         // every modifier in the way, or only as many as are missing
+            m.mark(price, x.0, Marking { floor: floor_at(m, x.1), blood: .None, lean, named: true }, "", mut t)
+        }
+    }
+    for g in 0..m.goals.len() {
+        let vials: Vec<str> = []
+        for k in 0..pool.blood.len() { if m.vials[g][k] && !vials.contains(pool.blood[k].vial) { vials.push(pool.blood[k].vial.clone()) } }
+        for vial in vials {
+            let fits = false
+            for x in facts.craft.marks { if x.blood && x.name == vial && x.classes.contains(pool.cls) && m.ilvl >= x.floor { fits = true } }
+            if !fits { continue }
+            let all: i64 = 0
+            let good: i64 = 0
+            for k in 0..pool.blood.len() {
+                if pool.blood[k].vial != vial { continue }
+                all += 1
+                if m.vials[g][k] { good += 1 }
+            }
+            let blood = Option.Some((g, good.to_f64(), all.to_f64()))
+            for x in plain { m.mark(price, x.0, Marking { floor: floor_at(m, x.1), blood, lean: false, named: true }, vial, mut t) }
+            if plain.len() == 0 { m.mark(price, "", Marking { floor: 0, blood, lean: false, named: false }, vial, mut t) }
+        }
+    }
+}
+
+/// One way to use Forgemarks, with a use for every number of them.
+fn Maker.mark(m: Maker, price: Map<str, f64>, name: str, move way: Marking, vial: str, mut t: Todo) {
+    let one: f64 = 0.0
+    let blood: f64 = 0.0
+    if way.named { if price.get_cloned(name) is .Some(p) { one = p } else { return } }
+    if vial != "" { if price.get_cloned(vial) is .Some(p) { blood = p } else { return } }
+    t.jobs.push((.Mark { mark: t.marks.len() }, t.uses.len()))
+    let goal: i64 = if way.blood is .Some(b) { b.0.to_i64() } else { -1 }
+    for k in 0..2 * m.most + 1 {
+        let names: Vec<str> = []
+        if k > 0 { names.push(name.clone()) }
+        if vial != "" { names.push(vial.clone()) }
+        let cost = m.click * (k + 1).to_f64() + one * k.to_f64() + blood
+        t.uses.push(Use { kind: "mark", items: move names, cost, goal, count: std.num.max(k, 1) })
+    }
+    t.marks.push(move way)
+}
+
+/// Writes down all that can happen. Fails when something leads nowhere, which only an odd item could bring about.
+fn Maker.build(mut m: Maker, pool: items.Pool, facts: items.Facts, price: Map<str, f64>) fails { Lost } {
+    let n = m.count
+    let count = n.to_i64()
+    m.again = 4 * n
+    m.done = 4 * n + 1
+    m.nodes = 4 * n + 2
+    let again = m.again.to_i64()
+    let done = m.done.to_i64()
+    let t = m.todo(pool, facts, price)
+    let w = Build { done: m.done.to_u32() }
+    w.finished = [s.m.to_u64() == m.full && s.x == 0 for s in m.states]
+    m.mask.clear()
+    m.open.clear()
+    let blank: Vec<Vec<Out>> = []
+    for s in 0..3u64 { blank.push(m.blank(1, floor_at(m, MAGIC_FLOORS[s]))) }
+    let four: Vec<Out> = if m.dead == 0 { m.four() } else { [] }
+    let rare: Vec<u64> = [floor_at(m, x) for x in RARE_FLOORS]
+    let magic: Vec<u64> = [floor_at(m, x) for x in MAGIC_FLOORS]
+    let outs: Vec<Out> = []
+    let gone: Vec<Vec<Out>> = [[], [], []]       // what comes of removing one: a prefix, a suffix, any
+    for i in 0..n {
+        let x = m.now(i)
+        let s = x.s
+        w.node = i
+        m.mask.push(s.m.to_u8())
+        m.open.push((if x.open[0] { 1u8 } else { 0u8 }) | (if x.open[1] { 2u8 } else { 0u8 }))
+        let is_rare = s.r == 2 && x.go
+        let is_magic = s.r == 1 && x.go
+        let normal = s.r == 0 && m.fresh.is_none()
+        let room = x.open[0] || x.open[1]
+        if is_rare || is_magic { for only in 0..3u64 { m.remove(x, only, mut gone[only]) } }
+        let hits: [f64; 8] = [0.0; 8]
+        let hits_of: u64 = 99999
+        for job in t.jobs {
+            let use = job.1
+            let cost = t.uses[use].cost
+            match job.0 {
+                .Flux { turned } => {
+                    if !x.go && s.x == turned.to_i32() + 1 { w.put(1.0, done); w.end(use, cost) }
+                }
+                .Blank { s: k } => {
+                    if normal { for o in blank[k] { w.put(o.p, o.to) }; w.end(use, cost) }
+                }
+                .Augment { s: k } => {
+                    if is_magic && room { w.put(1.0, (1 + k.to_i64()) * count + x.i); w.end(use, cost) }
+                }
+                .Regal { s: k } => {
+                    if is_magic { w.put(1.0, virt(k, count, m.index(State { r: 2, ..s }))); w.end(use, cost) }
+                }
+                .Alchemy => {
+                    if normal || is_magic { for o in four { w.put(o.p, o.to) }; w.end(use, cost) }
+                }
+                .Essence { sure, k } => {
+                    let g = m.sure[sure].goal
+                    let p = m.sure[sure].chance
+                    if !is_magic || !x.can(g) || x.crafted { continue }
+                    let to = m.index(State { r: 2, m: s.m | 1i32 << g.to_i32(), c: k, ..s })
+                    if to >= 0 { w.put(p, to); w.put(1.0 - p, again); w.end(use, cost) }
+                }
+                .Swap { sure, k, only, full } => {
+                    let g = m.sure[sure].goal
+                    let p = m.sure[sure].chance
+                    let side = m.sides[g]
+                    if !is_rare || !x.can(g) || x.crafted || x.open[side] == full { continue }
+                    let from = if full { side } else { only }
+                    if x.loose[from] <= 0.0 { continue }
+                    for o in gone[from] { w.put(o.p * p, m.then(o.to, g, k)) }
+                    w.put(1.0 - p, again)
+                    w.end(use, cost)
+                }
+                .Exalt { s: k } => {
+                    if is_rare && room { w.put(1.0, (1 + k.to_i64()) * count + x.i); w.end(use, cost) }
+                }
+                .ExaltSide { s: k, side } => {
+                    if is_rare && x.open[0] && x.open[1] {
+                        m.add(x, rare[k], side, mut outs)
+                        for o in outs { w.put(o.p, o.to) }
+                        w.end(use, cost)
+                    }
+                }
+                .Chaos { s: k, only } => {
+                    if is_rare && x.loose[only] > 0.0 { for o in gone[only] { w.put(o.p, virt(k, count, o.to)) }; w.end(use, cost) }
+                }
+                .Whittle { s: k } => {
+                    if is_rare && x.loose[EITHER] > 0.0 {
+                        m.weakest(x, mut outs)
+                        for o in outs { w.put(o.p, virt(k, count, o.to)) }
+                        w.end(use, cost)
+                    }
+                }
+                .Annul { only } => {
+                    let all = s.jp + s.js + s.m.to_u32().popcount().to_i32()
+                    if (is_rare || is_magic && only == EITHER) && x.loose[only] > 0.0 && all > 1 { for o in gone[only] { w.put(o.p, o.to) }; w.end(use, cost) }
+                }
+                .Light { side } => {
+                    if is_rare && s.d == side.to_i32() + 2 { w.put(1.0, m.index(State { d: 0, ..x.junked(side, -1) })); w.end(use, cost) }
+                }
+                .Bone { group, only } => {
+                    if !is_rare || s.d != 0 { continue }
+                    if hits_of != group { hits = m.unearthed(x, t.bones[group]); hits_of = group }
+                    if m.bone(x, hits, only, gone, mut w) { w.end(use, cost) } else { w.undo() }
+                }
+                .Fracture => {
+                    if is_rare && s.f == 0 { m.fracture(x, mut w); w.end(use, cost) }
+                }
+                .Mark { mark } => {
+                    if !is_rare || s.f != 0 || m.dead != 0 || m.start_locked.len() > 0 { continue }
+                    let got = m.marked(x, t.marks[mark])
+                    if got.1 <= 0.0000001 || got.0 == 0 && t.marks[mark].blood.is_none() || got.0 > 0 && !t.marks[mark].named { continue }
+                    let u = use + got.0
+                    w.put(got.1, done)
+                    w.put(1.0 - got.1, again)
+                    w.end(u, t.uses[u].cost)
+                }
+                .Restart => {
+                    if !normal && x.go { w.put(1.0, again); w.end(use, 0.0) }
+                }
+            }
+        }
+        w.first.push(w.pu.len().to_u32())
+    }
+    // adding by floor: a place of its own, so that chaos and the like can lead there
+    for k in 0..3u64 {
+        let use = t.uses.len()
+        t.uses.push(Use { kind: "add" })
+        for i in 0..n {
+            let x = m.now(i)
+            w.node = (1 + k) * n + i
+            let low = if x.s.r == 2 { RARE_FLOORS[k] } else { MAGIC_FLOORS[k] }
+            if x.go && x.s.r > 0 && (x.open[0] || x.open[1]) && m.ilvl >= low {
+                m.add(x, if x.s.r == 2 { rare[k] } else { magic[k] }, EITHER, mut outs)
+                for o in outs { w.put(o.p, o.to) }
+                w.end(use, 0.0)
+            }
+            w.first.push(w.pu.len().to_u32())
+        }
+    }
+    w.first.push(w.pu.len().to_u32())
+    w.first.push(w.pu.len().to_u32())
+    if w.lost { fail Lost { why: "The odds of a step do not add up." } }
+    let Build { first, pu, row, cost, stay, b, p, .. } = move w
+    m.first = move first
+    m.pu = move pu
+    m.row = move row
+    m.cost = move cost
+    m.stay = move stay
+    m.b = move b
+    m.p = move p
+    let Todo { uses, .. } = move t
+    m.uses = move uses
+}
+
+/// The place in between behind a state, where a modifier is added.
+@inline fn virt(k: u64, count: i64, to: i64) -> i64 { if to < 0 { -1 } else { (1 + k.to_i64()) * count + to } }
+
+/// After a removal the sure modifier comes on: the state with wish g and the crafted mark.
+fn Maker.then(m: Maker, to: i64, g: u64, k: i32) -> i64 {
+    if to < 0 { return m.again.to_i64() }
+    let s = m.states[to.to_u64()]
+    let out = m.index(State { m: s.m | 1i32 << g.to_i32(), c: k, ..s })
+    if out < 0 { m.again.to_i64() } else { out }
+}
+
+/// Per wish: the chance that the Well of Souls offers it.
+fn Maker.unearthed(m: Maker, x: Now, b: Bones) -> [f64; 8] {
+    let out: [f64; 8] = [0.0; 8]
+    let one: [f64; 8] = [0.0; 8]
+    let two: [f64; 8] = [0.0; 8]
+    for side in 0..2u64 {
+        let left = m.left(x, b.floor, side, true, -1)
+        let sum1: f64 = 0.0
+        let sum2: f64 = 0.0
+        for g in 0..m.goals.len() {
+            if m.sides[g] != side || !x.can(g) { continue }
+            let w = m.wished(x, b.floor, g) / left
+            one[g] = if b.sure && b.any[side] { b.first[g] } else { w }
+            two[g] = b.luck * b.later[g] + (1.0 - b.luck) * w
+            sum1 += one[g]
+            sum2 += two[g]
+        }
+        let s1 = std.f64.min(sum1, 1.0)
+        let s2 = std.f64.min(sum2, 1.0)
+        let s3 = std.f64.min(s2 / std.f64.max(1.0 - m.floors[b.floor].mean[side] / left, 0.5), 1.0)      // the three never repeat
+        let miss = (1.0 - s1) * (1.0 - s2) * (1.0 - s3)
+        if b.twice { miss = miss * miss }
+        let whole = std.f64.max(sum1 + 2.0 * sum2, 0.000000000001)
+        for g in 0..m.goals.len() { if m.sides[g] == side { out[g] = (1.0 - miss) * (one[g] + 2.0 * two[g]) / whole } }
+    }
+    out
+}
+
+/// Writes what a bone does; false when it cannot be used here or brings nothing.
+fn Maker.bone(m: Maker, x: Now, hits: [f64; 8], only: u64, gone: [Vec<Out>], mut w: Build) -> bool {
+    let again = m.again.to_i64()
+    let chance: f64 = 0.0
+    if only != EITHER {
+        if !x.open[only] && x.loose[only] <= 0.0 { return false }
+    } else if !x.open[0] && !x.open[1] && x.loose[EITHER] <= 0.0 { return false }
+    for side in 0..2u64 {
+        if only != EITHER && only != side { continue }
+        let to_open: f64 = 0.0
+        let to_full: f64 = 0.0
+        if only != EITHER {
+            if x.open[side] { to_open = 1.0 } else { to_full = 1.0 }
+        } else if x.open[0] && x.open[1] { to_open = 0.5 } else if x.open[side] { to_open = 1.0 } else if !x.open[1 - side] { to_full = x.loose[side] / std.f64.max(x.loose[EITHER], 1.0) }
+        if to_open > 0.0 { chance += m.dig(to_open, x.i, side, hits, again, mut w) }
+        if to_full > 0.0 { for o in gone[side] { if o.to >= 0 { chance += m.dig(to_full * o.p, o.to, side, hits, again, mut w) } } }
+    }
+    chance > 0.000000001
+}
+
+/// One hidden modifier on this state, which is reached with chance q. Returns how likely it is a wished one.
+fn Maker.dig(m: Maker, q: f64, at: i64, side: u64, hits: [f64; 8], again: i64, mut w: Build) -> f64 {
+    let s = m.states[at.to_u64()]
+    let rest: f64 = 1.0
+    let chance: f64 = 0.0
+    for g in 0..m.goals.len() {
+        if m.sides[g] != side || hits[g] == 0.0 { continue }
+        let to = m.index(State { m: s.m | 1i32 << g.to_i32(), d: 1, ..s })
+        w.put(q * hits[g], if to < 0 { again } else { to })
+        rest -= hits[g]
+        chance += q * hits[g]
+    }
+    if rest > 0.0 {
+        let to = m.index(if side == 0 { State { jp: s.jp + 1, d: 2, ..s } } else { State { js: s.js + 1, d: 3, ..s } })
+        w.put(q * rest, if to < 0 { again } else { to })
+    }
+    chance
+}
+
+/// Locks one modifier at random. A miss: that place is lost.
+fn Maker.fracture(m: Maker, x: Now, mut w: Build) {
+    let s = x.s
+    let there = s.m.to_u32().popcount().to_i32()
+    let many = there + s.jp + s.js - (if s.d > 0 { 1 } else { 0 })
+    if many < 4 || there == 0 { return }
+    let of = many.to_f64()
+    let keys = m.lockable.len()
+    let hit: f64 = 0.0
+    for k in 0..keys {
+        let g = m.lockable[k]
+        if !x.has(g) || s.x > 0 && m.turned[(s.x - 1).to_u64()] == g { continue }        // a locked wrong element stays wrong
+        let p = 1.0 / of * (1.0 - x.dark[g])
+        w.put(p, m.index(State { f: k.to_i32() + 1, ..s }))
+        hit += p
+    }
+    for side in 0..2u64 {
+        let free = x.junk[side] - (if s.d == side.to_i32() + 2 { 1 } else { 0 })
+        for k in 0..m.special.len() { if m.special[k].side == side && has(s.u, k) { free -= 1 } }
+        let to = m.index(State { f: (keys + 1 + side).to_i32(), ..s })
+        if to < 0 || free <= 0 { continue }
+        let p = free.to_f64() / of
+        w.put(p, to)
+        hit += p
+    }
+    w.put(std.f64.max(1.0 - hit, 0.0), m.again.to_i64())
+}
+
+/// (how many Forgemarks it takes here, the chance that all that is missing comes at once); a chance of 0 where it cannot be done.
+fn Maker.marked(m: Maker, x: Now, way: Marking) -> (u64, f64) {
+    let win: f64 = 1.0
+    let marks: i64 = 0
+    let without: i64 = -1
+    if way.blood is .Some(b) {
+        if x.has(b.0) || x.s.js < 1 { return (0, 0.0) }
+        without = b.0.to_i64()
+    }
+    let odds: [f64; 8] = [0.0; 8]
+    let turns = m.missing_turns(x)
+    for side in 0..2u64 {
+        let j = x.junk[side] - (if way.blood.is_some() && side == 1 { 1 } else { 0 })
+        let need: i64 = 0
+        for g in 0..m.goals.len() { if m.sides[g] == side && g.to_i64() != without && !x.has(g) { need += 1 } }
+        if j < need || j < 0 { return (0, 0.0) }
+        if need == 0 { continue }
+        let use = if way.lean { need } else { j }
+        marks += use
+        let left = m.left(x, way.floor, side, false, without)
+        let k: u64 = 0
+        for g in 0..m.goals.len() {
+            if m.sides[g] != side || g.to_i64() == without || x.has(g) { continue }
+            let o = (m.floors[way.floor].w[g] + m.floors[way.floor].turn[g] / turns) / left
+            if m.shared[g].len() > 0 {        // two alike: each fills one wish only, and the second has fewer left
+                let there: f64 = 0.0
+                for t in m.shared[g] { if x.has(t) { there += 1.0 } }
+                let of = m.goals[g].keys.len().to_f64()
+                o = o * (if there > 0.0 { 1.0 - there / of } else { std.f64.sqrt((1.0 - 1.0 / of) / 2.0) })
+            }
+            odds[k] = o
+            k += 1
+        }
+        win = win * all_of(odds, k, use)
+    }
+    if way.blood is .Some(b) { win = win * b.1 / b.2 }
+    (marks.to_u64(), win)
+}
+
+/// The chance that every missing wish comes in so many draws.
+fn all_of(odds: [f64; 8], k: u64, use: i64) -> f64 {
+    let out: f64 = 0.0
+    for bits in 0..1u64 << k {              // inclusion and exclusion over the wishes that never come
+        let lack: f64 = 0.0
+        let sign: f64 = 1.0
+        for i in 0..k { if (bits >> i) & 1 == 1 { lack += odds[i]; sign = -sign } }
+        out += sign * std.f64.pow(std.f64.max(1.0 - lack, 0.0), use.to_f64())
+    }
+    std.f64.clamp(out, 0.0, 1.0)
+}

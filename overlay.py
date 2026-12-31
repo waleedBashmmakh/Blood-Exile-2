@@ -3,8 +3,10 @@
 Start it with Start.cmd (or: pythonw overlay.py). It sits in the tray and shows itself only
 while Path of Exile 2 is the active window.
 """
+import gc
 import json
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -12,31 +14,40 @@ import time
 from pathlib import Path
 
 os.environ.setdefault("QT_ENABLE_HIGHDPI_SCALING", "0")     # work in real screen pixels
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")          # numpy sets some 30 MB aside for each; nothing here needs more than one
 
+import numpy as np
 from PySide6.QtCore import (QAbstractNativeEventFilter, QBuffer, QIODevice, QLockFile, QObject, QPointF,
                             QRectF, Qt, QTimer, QUrl, Signal)
 from PySide6.QtGui import (QAction, QActionGroup, QColor, QCursor, QDesktopServices, QFont, QFontMetricsF, QIcon, QImage,
                            QKeySequence, QPainter, QPainterPath, QPen, QPixmap, QShortcut)
-from PySide6.QtWidgets import QApplication, QMainWindow, QMenu, QSystemTrayIcon, QWidget
+from PySide6.QtWidgets import QApplication, QMainWindow, QMenu, QSystemTrayIcon
 
+import board
+import craft_view
+import craft_worker
+import crafting
 import crystals
 import history
-import itemcheck
+import itemtext
 import mapreader
+import market
+import price_view
 import prices
 import reader
 import screen
 import sheet
 import sheet_view
+import spot
 import tracker
 import uniques
 import update
-from look import DIM, EDGE, GOLD, PANEL, SHORT, TAGS, TEXT, WARN, Glass, font
+from look import BLOOD, BRIGHT, DIM, EDGE, FAINT, HOT, LIVE, PANEL, PRESSED, SHORT, SOFT, TEXT, TILE, TILE_EDGE, WARN, Glass, font
 from watcher import Watcher
 
 HERE = Path(__file__).parent
 STORE = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "poe2-stash-overlay"
-UNIT_COLOR = {"divine": QColor("#f0d9a0"), "exalted": QColor("#e8bd62"), "chaos": QColor("#d9c08a")}
+UNIT_COLOR = {"divine": BRIGHT, "exalted": TEXT, "chaos": SOFT}
 
 
 def valued(state, book, unit):
@@ -99,6 +110,8 @@ class Tip:
             return [i for i, (a, b, w, h) in enumerate(rects) if i != self.slot
                     and a + w > left and a < right and b + h > top and b < bottom]
         may = inside()
+        if self.slot not in st["items"]:           # an empty slot opens no box: only what the picture shows to be covered
+            return frozenset(i for i in may if self.looks >= 2 and not st["clear"][i] and not st["slots"][i].get("opt"))
         if self.looks >= 2:         # seen twice with the box open: only what it really covers
             covered = [rects[i] for i in may if not st["clear"][i] and not st["slots"][i].get("opt")]
             if not covered:
@@ -155,7 +168,7 @@ class Labels(Glass):
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(QColor(8, 7, 9, 205))
             p.drawRoundedRect(box, 3 * s, 3 * s)
-            self._fit(p, box, prices.show(stack), big, GOLD)
+            self._fit(p, box, prices.show(stack), big, BRIGHT)
 
     @staticmethod
     def _fit(p, box, text, f, color):
@@ -208,11 +221,11 @@ class Bar(Glass):
         x = 14 * s
         x = self._text(p, x, h, "This tab" if self.overall is not None else "Total", font(18 * s), DIM) + 8 * s
         amount = ("≥ " if self.partial else "") + prices.show(self.total)
-        x = self._text(p, x, h, amount, font(26 * s, True), WARN if self.partial or self.stale else GOLD) + 5 * s
+        x = self._text(p, x, h, amount, font(26 * s, True), WARN if self.partial or self.stale else BRIGHT) + 5 * s
         x = self._text(p, x, h, SHORT[self.unit], font(18 * s), UNIT_COLOR[self.unit]) + 18 * s
         if self.overall is not None:
             x = self._text(p, x, h, "All tabs", font(18 * s), DIM) + 8 * s
-            x = self._text(p, x, h, prices.show(self.overall), font(26 * s, True), GOLD) + 5 * s
+            x = self._text(p, x, h, prices.show(self.overall), font(26 * s, True), BRIGHT) + 5 * s
             x = self._text(p, x, h, SHORT[self.unit], font(18 * s), UNIT_COLOR[self.unit]) + 18 * s
         if self.item:
             name, count, each, stack = self.item
@@ -242,11 +255,11 @@ class Bar(Glass):
     def _button(self, p, box, text, key, on):
         self.zones.append((box, key))
         if key != "menu":
-            p.setPen(QPen(GOLD if on else QColor(80, 68, 48), 1))
-            p.setBrush(QColor(92, 68, 28) if on else QColor(28, 24, 20))
+            p.setPen(QPen(LIVE if on else TILE_EDGE, 1))
+            p.setBrush(PRESSED if on else TILE)
             p.drawRoundedRect(box, 4 * self.s, 4 * self.s)
         p.setFont(font(17 * self.s, on))
-        p.setPen(QColor("#fff1cf") if on else TEXT)
+        p.setPen(BRIGHT if on else TEXT)
         p.drawText(box, Qt.AlignmentFlag.AlignCenter, text)
 
     def mousePressEvent(self, e):
@@ -303,7 +316,7 @@ class TempleView(Glass):
             return [("The planner is waiting for you", WARN), (m.get("note", ""), TEXT)]
         if kind != "plan":
             return [("Can't read the temple here", WARN), ("Keep the whole board in view.", DIM)]
-        out = [("Place now", GOLD)] if m["steps"] else []
+        out = [("Place now", LIVE)] if m["steps"] else []
         for st in m["steps"]:
             done = st["i"] in m["placed"]
             out.append((f"{'✓' if done else st['n']}  {CARD.get(st['name'], st['name'])}  →  {st['at']}", DIM if done else TEXT))
@@ -315,7 +328,7 @@ class TempleView(Glass):
             for st in m["later"]:
                 name = CARD.get(st["name"], st["name"])
                 need[name] = need.get(name, 0) + 1
-            out.append((f"Then {len(m['later'])} more, the small circles on the board", GOLD))
+            out.append((f"Then {len(m['later'])} more, the small circles on the board", BRIGHT))
             out.append((", ".join(f"{n} {name}" for name, n in sorted(need.items(), key=lambda x: -x[1])), TEXT))
             out.append(("Later steps depend on the cards you draw and the rooms you keep.", DIM))
         elif m.get("more"):
@@ -327,7 +340,7 @@ class TempleView(Glass):
     def _icon(self, p, st, c, size):
         """The room's own picture; a path is drawn with the exits it needs."""
         if not st["icon"]:
-            for width, color in ((size * .34, QColor("#e2c187")), (size * .18, QColor("#53442d"))):
+            for width, color in ((size * .34, BRIGHT), (size * .18, BLOOD)):
                 p.setPen(QPen(color, width, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
                 for arm in st["arms"]:
                     x, y = self.ARMS[arm]
@@ -340,7 +353,7 @@ class TempleView(Glass):
 
     def _circle(self, p, at, r, ring, width):
         p.setPen(QPen(ring, width))
-        p.setBrush(QColor(14, 12, 11, 225))
+        p.setBrush(QColor(11, 11, 13, 230))
         p.drawEllipse(at, r, r)
 
     def _mark(self, p, st, c, r, ring, width):
@@ -352,7 +365,7 @@ class TempleView(Glass):
         text = QPainterPath()
         text.addText(QPointF(at.x() + r * 1.2, at.y() + r * .36), f, str(st["n"]))
         p.setBrush(Qt.BrushStyle.NoBrush)
-        p.setPen(QPen(QColor(10, 8, 6), 3 * self.s))
+        p.setPen(QPen(QColor(6, 6, 8), 3 * self.s))
         p.drawPath(text)
         p.fillPath(text, ring)
 
@@ -369,10 +382,10 @@ class TempleView(Glass):
             if i not in now:
                 self._circle(p, spot(i), 6 * s, self.TEAL, 2.5 * s)
         for st in m["later"]:
-            self._mark(p, st, spot(st["i"]), 15.5 * s, QColor("#b9a27a"), 1.3 * s)
+            self._mark(p, st, spot(st["i"]), 15.5 * s, SOFT, 1.3 * s)
         for st in m["steps"]:
             if st["i"] in now:
-                self._mark(p, st, spot(st["i"]), 18 * s, GOLD, 2.6 * s)
+                self._mark(p, st, spot(st["i"]), 18 * s, LIVE, 2.6 * s)
         for i in m["upgrades"]:
             c = spot(i)
             at = QPointF(c.x(), c.y() - dy * .82)       # upper corner: a number may be below
@@ -395,7 +408,7 @@ class TempleView(Glass):
         p.setBrush(PANEL)
         p.drawRoundedRect(QRectF(x, y, wide, sum(tall) + 62 * s), 7 * s, 7 * s)
         p.setFont(head)
-        p.setPen(GOLD)
+        p.setPen(BRIGHT)
         title = "Temple proposal" + (f" · {self.plan['strategy']}" if self.plan and self.plan.get("strategy") else "")
         p.drawText(QRectF(x + 18 * s, y + 10 * s, inner, 30 * s), Qt.AlignmentFlag.AlignVCenter, title)
         p.setFont(f)
@@ -434,7 +447,7 @@ class TempleBar(Glass):
 
 class MapView(Glass):
     """On the campaign map: a ring around every bonus still to take, and the list of the act."""
-    LOOK = {"open": ("○", GOLD), "one": ("?", GOLD), "away": ("–", WARN), "ask": ("·", TEXT), "done": ("✓", DIM)}
+    LOOK = {"open": ("○", LIVE), "one": ("?", LIVE), "away": ("–", WARN), "ask": ("·", TEXT), "done": ("✓", DIM)}
 
     def __init__(self):
         super().__init__(False)
@@ -458,7 +471,7 @@ class MapView(Glass):
         for m in self.got["marks"]:
             if m["open"]:
                 at, r = QPointF(m["x"], m["y"]), m["r"] * 1.45
-                for color, wide in ((QColor(0, 0, 0, 190), 6), (GOLD, 3)):
+                for color, wide in ((QColor(0, 0, 0, 190), 6), (LIVE, 3)):
                     p.setPen(QPen(color, wide * s))
                     p.drawEllipse(at, r, r)
         title, rows, notes = self.text
@@ -479,7 +492,7 @@ class MapView(Glass):
             p.setFont(f)
             p.setPen(color)
             p.drawText(QRectF(at, y, box.right() - at, row), Qt.AlignmentFlag.AlignVCenter, text)
-        write(x, title, big, GOLD)
+        write(x, title, big, BRIGHT)
         y += 34 * s
         for sign, color, name, rest in lines:
             write(x, sign, small, color)
@@ -531,7 +544,7 @@ class VaultView(Glass):
             f = font(20 * s, True)
             wide = QFontMetricsF(f).horizontalAdvance(price)
             p.setFont(f)
-            p.setPen(GOLD)
+            p.setPen(BRIGHT)
             p.drawText(QRectF(box.right() - wide - 14 * s, box.y(), wide + 2, box.height()), Qt.AlignmentFlag.AlignVCenter, price)
             room = box.right() - wide - 26 * s - left
             for y, text, f, color in ((6, name or "Reliquary Vault", font(18 * s, True), TEXT), (30, note, font(14 * s), DIM)):
@@ -542,23 +555,29 @@ class VaultView(Glass):
 
 
 class CrystalView(Glass):
-    """How many Energised Crystals are left, in one small line at the bottom of the screen."""
+    """The temple runs that are left: Atziri's Soul Core with their number, beside the minimap. The ring around it fills
+    with every crystal for the next one. Without a run the core is dark."""
+    SIZE, LEAST = 82, 58            # across, in the units of reader.py; and in pixels, so that it can always be read
 
     def __init__(self):
         super().__init__(False)
-        self.text, self.s = ("", ""), 0.9
+        self.tries = self.filled = 0
+        self.full, self.known = False, None
+        self.core = QPixmap(str(HERE / "data" / "core.png"))
 
-    def set(self, count, limit, s):
-        runs, over = divmod(count, crystals.PER_RUN)
-        left = f"{runs} temple run{'s' if runs != 1 else ''} left"
-        need = "full, run a temple" if count >= limit > crystals.PER_RUN else f"{crystals.PER_RUN - over} more for the next"
-        if (((f"{count} crystals", f"{left} · {need}")), s) != (self.text, self.s):
-            self.text, self.s = (f"{count} crystals", f"{left} · {need}"), s
+    def set(self, count, limit, paid=False):
+        """count: the crystals in stock. paid: a run is paid for already and waits at the console."""
+        if (count, limit, paid) != self.known:
+            self.known = count, limit, paid
+            self.tries, self.filled = divmod(count, crystals.PER_RUN)
+            self.tries += paid
+            self.full = count >= limit      # no room for more: the ring is closed
+            if self.full:
+                self.filled = crystals.PER_RUN
             self.update()
 
-    def width_for(self, s):
-        return (QFontMetricsF(font(17 * s, True)).horizontalAdvance(self.text[0])
-                + QFontMetricsF(font(15 * s)).horizontalAdvance(self.text[1]) + 36 * s)
+    def across(self, s):
+        return max(self.SIZE * s, self.LEAST)
 
     def paintEvent(self, _):
         p = QPainter(self)
@@ -566,16 +585,33 @@ class CrystalView(Glass):
         self.draw(p)
 
     def draw(self, p):
-        s, h, x = self.s, 28 * self.s, 12 * self.s
-        p.setPen(QPen(EDGE, 1))
-        p.setBrush(PANEL)
-        p.drawRoundedRect(QRectF(.5, .5, self.width_for(s) - 1, h - 1), 5 * s, 5 * s)
-        for text, f, color in zip(self.text, (font(17 * s, True), font(15 * s)), (GOLD, TEXT)):
-            p.setFont(f)
-            p.setPen(color)
-            wide = QFontMetricsF(f).horizontalAdvance(text)
-            p.drawText(QRectF(x, 0, wide + 2, h), Qt.AlignmentFlag.AlignVCenter, text)
-            x += wide + 12 * s
+        d = self.width()
+        color = QColor("#8fc98a") if self.full else LIVE
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(11, 11, 13, 230))
+        p.drawEllipse(QRectF(0, 0, d, d))
+        thick, gap = d * .072, 12                                       # one piece for each crystal, with a gap between them
+        ring, step = QRectF(0, 0, d, d).adjusted(thick * .9, thick * .9, -thick * .9, -thick * .9), 360 / crystals.PER_RUN
+        for k in range(crystals.PER_RUN):
+            pen = QPen(color if k < self.filled else QColor(255, 255, 255, 38), thick)
+            pen.setCapStyle(Qt.PenCapStyle.FlatCap)
+            p.setPen(pen)
+            start = 90 - k * step - gap / 2                             # from the top, clockwise
+            p.drawArc(ring, round(start * 16), round(-(step - gap) * 16))
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        p.setOpacity(1 if self.tries else .38)
+        p.drawPixmap(QRectF(d * .13, d * .11, d * .74, d * .74), self.core, QRectF(self.core.rect()))
+        p.setOpacity(1)
+        letters = QPainterPath()                                        # the number, with a dark edge so that it can be read on the core
+        f = font(d * .46, True)
+        f.setWeight(QFont.Weight.Bold)
+        text = str(self.tries)
+        letters.addText(QPointF((d - QFontMetricsF(f).horizontalAdvance(text)) / 2, d * .83), f, text)
+        p.setPen(QPen(QColor(6, 6, 8, 235), d * .085, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+        p.drawPath(letters)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(color if self.full else BRIGHT if self.tries else SOFT)
+        p.drawPath(letters)
 
 
 class ItemView(Glass):
@@ -593,7 +629,7 @@ class ItemView(Glass):
     def set(self, name, count, each, stack, unit, owned, s):
         """each: (price of one, its unit) or None. Returns how high the box has to be."""
         short = SHORT[unit]
-        parts = [(name, font(20 * s, True), GOLD),
+        parts = [(name, font(20 * s, True), BRIGHT),
                  (f"1 = {prices.show(each[0])} {SHORT[each[1]]}" if each else "No price on poe.ninja", font(24 * s, True), TEXT if each else DIM)]
         if not owned:
             parts.append(("You don't own this", font(16 * s), Labels.MISSING))
@@ -663,11 +699,11 @@ class StashesButton(Glass):
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         d = min(self.width(), self.height())
         lit = self.on or self.over
-        p.setPen(QPen(GOLD if lit else EDGE, d * .07))
-        p.setBrush(QColor(110, 80, 28) if self.on else QColor(28, 22, 16))
+        p.setPen(QPen(LIVE if lit else EDGE, d * .07))
+        p.setBrush(PRESSED if self.on else QColor(16, 16, 19))
         p.drawEllipse(QRectF(d * .06, d * .06, d * .88, d * .88))
         p.setFont(font(d * .58, True))
-        p.setPen(QColor("#fff1cf") if lit else GOLD)
+        p.setPen(BRIGHT if lit else BRIGHT)
         p.drawText(QRectF(0, 0, d, d * .97), Qt.AlignmentFlag.AlignCenter, "$")
 
 
@@ -706,20 +742,20 @@ class StashesView(Glass):
                 p.setPen(c)
                 p.drawText(QRectF(16 * s, y, w - 32 * s, tall), side | Qt.AlignmentFlag.AlignVCenter, text)
 
-        line(4 * s, 38 * s, "All stash tabs", SHORT[self.unit], font(18 * s, True), GOLD, DIM)
+        line(4 * s, 38 * s, "All stash tabs", SHORT[self.unit], font(18 * s, True), BRIGHT, DIM)
         y = self.HEAD * s
         for tab, worth in self.rows:
             if tab == self.open:
                 p.setPen(Qt.PenStyle.NoPen)
-                p.setBrush(QColor(92, 68, 28, 170))
+                p.setBrush(QColor(108, 18, 29, 175))
                 p.drawRoundedRect(QRectF(7 * s, y, w - 14 * s, self.ROW * s), 4 * s, 4 * s)
             seen = worth is not None
             line(y, self.ROW * s, tab, prices.show(worth) if seen else "not opened yet",
-                 font((17 if seen else 15) * s, seen and tab == self.open), TEXT if seen else DIM, GOLD if seen else DIM)
+                 font((17 if seen else 15) * s, seen and tab == self.open), TEXT if seen else DIM, BRIGHT if seen else DIM)
             y += self.ROW * s
-        p.setPen(QPen(QColor(80, 68, 48), 1))
+        p.setPen(QPen(TILE_EDGE, 1))
         p.drawLine(QPointF(16 * s, y + 5 * s), QPointF(w - 16 * s, y + 5 * s))
-        line(y + 6 * s, 42 * s, "Total", f"{prices.show(self.total)} {SHORT[self.unit]}", font(22 * s, True), TEXT, GOLD)
+        line(y + 6 * s, 42 * s, "Total", f"{prices.show(self.total)} {SHORT[self.unit]}", font(22 * s, True), TEXT, BRIGHT)
 
 
 class Planner(QMainWindow):
@@ -741,14 +777,24 @@ class Planner(QMainWindow):
 class HotKeys(QObject, QAbstractNativeEventFilter):
     """Ctrl+Alt shortcuts, claimed only while the game is in front."""
     hit = Signal(str)
+    SHEET = (7, 8)  # these two open the cheat sheet
     KEYS = {1: ("U", "unit"), 2: ("H", "labels"), 3: ("T", "planner"), 4: ("S", "tracker"), 5: ("M", "missing"), 6: ("R", "refresh"),
-            7: ("G", "sheet"), 8: ("F", "find")}
+            7: ("G", "sheet"), 8: ("F", "find"), 10: ("A", "adviser"), 11: ("P", "prices")}
+    ASK = 12        # the number of Alt+E, which asks what the item under the mouse costs
+    CRAFT = 13      # the number of Alt+C, which opens the crafting adviser for it
     ONE = 9         # the number of the single key for the sheet, if the player picked one
 
     def __init__(self):
         QObject.__init__(self)
         QAbstractNativeEventFilter.__init__(self)
-        self.on, self.single = False, None
+        self.on, self.single, self.asking, self.crafting, self.sheet = False, None, False, False, False     # sheet: whether there is one
+
+    def with_sheet(self, on):
+        """Without the cheat sheet its shortcuts are left to others."""
+        was = self.on
+        self.claim(False)
+        self.sheet = on
+        self.claim(was)
 
     def pick(self, key):
         """One key, F1 to F11, that opens the sheet as well (Windows keeps F12). None: only Ctrl+Alt+G."""
@@ -756,15 +802,40 @@ class HotKeys(QObject, QAbstractNativeEventFilter):
         self.claim(False)
         self.claim(was)
 
+    def ask(self, on):
+        """Alt+E is taken from the game only while it can mean an item: E is a skill as well."""
+        on = on and self.on
+        if on != self.asking:
+            self.asking = on
+            if on:
+                screen.user.RegisterHotKey(None, self.ASK, 0x4001, ord("E"))
+            else:
+                screen.user.UnregisterHotKey(None, self.ASK)
+
+    def craft(self, on):
+        """Alt+C: only where the adviser works, in friendly places."""
+        on = on and self.on
+        if on != self.crafting:
+            self.crafting = on
+            if on:
+                screen.user.RegisterHotKey(None, self.CRAFT, 0x4001, ord("C"))
+            else:
+                screen.user.UnregisterHotKey(None, self.CRAFT)
+
     def claim(self, on):
         if on == self.on:
             return
         self.on = on
         if not on:
+            self.ask(False)
+            self.craft(False)
+        if not on:
             screen.user.UnregisterHotKey(None, self.ONE)
-        elif self.single:
+        elif self.single and self.sheet:
             screen.user.RegisterHotKey(None, self.ONE, 0x4000, 0x6F + int(self.single[1:]))
         for n, (key, _) in self.KEYS.items():
+            if n in self.SHEET and not self.sheet:
+                continue
             if on:
                 screen.user.RegisterHotKey(None, n, 0x0001 | 0x0002 | 0x4000, ord(key))
             else:
@@ -773,8 +844,8 @@ class HotKeys(QObject, QAbstractNativeEventFilter):
     def nativeEventFilter(self, kind, message):
         if kind == b"windows_generic_MSG":
             msg = screen.W.MSG.from_address(int(message))
-            if msg.message == 0x0312 and not msg.hWnd and (msg.wParam in self.KEYS or msg.wParam == self.ONE):
-                self.hit.emit("sheet" if msg.wParam == self.ONE else self.KEYS[msg.wParam][1])
+            if msg.message == 0x0312 and not msg.hWnd and (msg.wParam in self.KEYS or msg.wParam in (self.ONE, self.ASK, self.CRAFT)):
+                self.hit.emit({self.ONE: "sheet", self.ASK: "ask", self.CRAFT: "craft"}.get(msg.wParam) or self.KEYS[msg.wParam][1])
                 return True, 0
         return False, 0
 
@@ -783,6 +854,10 @@ class App(QObject):
     book_ready = Signal(object)
     leagues_ready = Signal(object)
     uniques_ready = Signal(object)
+    plan_ready = Signal(int, object, bool)  # which question, the way to the wished item, and whether that is all
+    price_ready = Signal(object, str)       # a price check that has an answer, or what went wrong
+    drawings_ready = Signal(object)         # {item: its picture}
+    picture_ready = Signal(object)          # the lines read from a picture, None: could not be read
     log_ready = Signal(object)              # the game's log, read once in the background
     update_seen = Signal(object, str)       # the newer version or None, what went wrong
     update_loaded = Signal(object, str)     # True: ready, False: needs the full package
@@ -791,8 +866,9 @@ class App(QObject):
         super().__init__()
         self.qt = qt
         STORE.mkdir(parents=True, exist_ok=True)
-        self.cfg = {"unit": "divine", "labels": True, "league": None, "temple": True, "map": True, "crystals": None, "show_crystals": True, "share": False, "updates": True, "track": True, "overall": False, "missing": True,
-                    "sheet_tab": True, "sheet_key": None, "sheet_at": None, "marks": {}, "copied": True, "areas": True}
+        self.cfg = {"unit": "divine", "labels": True, "league": None, "temple": True, "map": True, "crystals": None, "run_paid": False, "temple_seed": 0, "show_crystals": True, "share": False, "updates": True, "track": True, "overall": False, "missing": True,
+                    "sheet": True, "sheet_key": None, "sheet_at": None, "marks": {},
+                    "craft_at": None, "wishes": {}, "base_ex": crafting.BASE, "craft_frame": True, "craft_several": False, "craft_more": False, "ask_prices": True, "alt_e": True, "price_at": None}
         try:
             self.cfg.update(json.loads((STORE / "settings.json").read_text(encoding="utf-8")))
         except (OSError, ValueError):
@@ -816,7 +892,9 @@ class App(QObject):
         self.map_view = MapView()
         self.vault_view, self.vaults, self.unique_prices = VaultView(), [], None
         self.asking = False
-        self.crystal_view = CrystalView()
+        self.crystal_view, self.stash_open, self.bag, self.covered = CrystalView(), False, False, False
+        self.crystal_look = QTimer(self, interval=90)
+        self.crystal_look.timeout.connect(self.make_way)
         self.stashes_view, self.stashes_button = StashesView(), StashesButton()
         self.item_view = ItemView()
         self.tip = Tip()
@@ -825,18 +903,41 @@ class App(QObject):
         self.stashes_button.pressed.connect(self.toggle_stashes)
         self.history, self.listed = history.History(), False
         self.sheet = sheet.Sheet(self.cfg["marks"])
-        self.sheet_window, self.sheet_back, self.judge = None, False, itemcheck.Judge(self.sheet)
-        self.sheet_button, self.card, self.notice = sheet_view.SheetButton(), sheet_view.ItemCard(), sheet_view.Notice()
-        self.sheet_button.pressed.connect(self.toggle_sheet)
-        self.card.asked.connect(self.card_button)
-        self.checked, self.unique_facts = None, {}
+        gc.freeze()                         # its facts never change: looking through them again and again would make everything stutter
+        self.sheet_window, self.sheet_back, self.sheet_panel = None, False, None        # the stash tab or console its first page is about
+        self.adviser, self.craft_window, self.craft_back = None, None, False
+        self.price_asked = self.e_down = 0.0        # when Alt+E was pressed here; when it was seen held, perhaps for another program
+        self.last_copy = (0.0, "")
+        self.ask_look = QTimer(self, interval=500)
+        self.ask_look.timeout.connect(self.mind_alt_e)
+        self.craft_book = 0                 # the age of the prices the adviser works with
+        self.keys_down = 0.0                # when Ctrl and Alt were last held together: a quick tap is over before the copy arrives
+        self.keys_look = QTimer(self, interval=40)
+        self.keys_look.timeout.connect(self.look_at_keys)
+        self.craft_over, self.craft_kept = False, None      # the item, while the adviser is switched off
+        self.price_back = False
+        self.asked = None                                   # the item the newest question is about
+        self.frame_look = QTimer(self, interval=300)
+        self.frame_look.timeout.connect(self.watch_frames)
+        self.craft_turn, self.want_picture, self.helper = 0, 0.0, craft_worker.Helper(self.plan_ready.emit)
+        self.apart = QTimer(self, interval=400)     # while something else has the keyboard: whether the game can still be seen
+        self.apart.timeout.connect(self.leave_sheet)
+        self.strange = 0.0                          # when something was copied that has no price
+        self.plan_ready.connect(self.got_plan)
+        self.price_window, self.asker, self.site, self.shelf = None, None, market.Site(), market.Shelf(STORE / "items.json")
+        self.icons, self.drawn = board.Icons(), set()
+        self.price_ready.connect(self.got_offers)
+        self.drawings_ready.connect(self.got_drawings)
+
+        self.picture_ready.connect(self.got_picture)
+        qt.clipboard().dataChanged.connect(self.on_clipboard)
+        self.unique_facts = {}
         self.place = history.Place()        # the area the player is in, from the game's log
         self.unique_rows, self.over_game = [], False
         self.log_ready.connect(self.got_log)
         threading.Thread(target=self._read_log, daemon=True).start()
         self.steps = QTimer(self, interval=1500)
         self.steps.timeout.connect(self.follow_player)
-        qt.clipboard().dataChanged.connect(self.on_copied)
         self.slow = QTimer(self, singleShot=True, interval=900)
         self.slow.timeout.connect(self.on_slow)
         self.console_open = False
@@ -852,7 +953,7 @@ class App(QObject):
         self.update_loaded.connect(self.on_update_loaded)
 
         self.keys = HotKeys()
-        self.keys.single = self.cfg["sheet_key"]
+        self.keys.single, self.keys.sheet = self.cfg["sheet_key"], self.cfg["sheet"]
         qt.installNativeEventFilter(self.keys)
         self.keys.hit.connect(self.hotkey)
 
@@ -880,6 +981,9 @@ class App(QObject):
         self.watch.console.connect(self.on_console)
         self.watch.vault.connect(self.on_vault)
         self.watch.crystals.connect(self.on_crystals)
+        self.watch.crystal_won.connect(self.on_crystal_won)
+        self.watch.panel.connect(self.on_panel)
+        self.watch.stash_open.connect(self.on_stash_open)
         self.uniques_ready.connect(self.got_uniques)
         self.watch.want_map = self.cfg["map"]
         self.watch.campaign.connect(self.on_map)
@@ -895,11 +999,11 @@ class App(QObject):
         pm.fill(Qt.GlobalColor.transparent)
         p = QPainter(pm)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        p.setBrush(QColor("#2a2016"))
-        p.setPen(QPen(GOLD, 5))
+        p.setBrush(QColor("#0c0c0e"))
+        p.setPen(QPen(LIVE, 5))
         p.drawEllipse(5, 5, 54, 54)
         p.setFont(font(34, True))
-        p.setPen(GOLD)
+        p.setPen(BRIGHT)
         p.drawText(QRectF(0, 0, 64, 62), Qt.AlignmentFlag.AlignCenter, "D")
         p.end()
         return QIcon(pm)
@@ -922,21 +1026,26 @@ class App(QObject):
         for u in prices.UNITS:
             add(f"Show in {u.capitalize()} Orbs", lambda _=0, u=u: self.set_unit(u), u == self.cfg["unit"], units)
         m.addSeparator()
-        add("Cheat sheet\tCtrl+Alt+G", self.toggle_sheet)
-        add("Search the cheat sheet\tCtrl+Alt+F", self.find_in_sheet)
-        one = m.addMenu("One key for the cheat sheet")
-        keys = QActionGroup(one)
-        for k in (None, *(f"F{n}" for n in range(1, 12))):
-            add(k or "None", lambda _=0, k=k: self.set_sheet_key(k), k == self.cfg["sheet_key"], keys, one)
-        add("The ? at the edge of the game", lambda: self.flip("sheet_tab"), self.cfg["sheet_tab"])
-        add("Explain items I copy (Ctrl+C)", lambda: self.flip("copied"), self.cfg["copied"])
-        add("Tell me about each new area", lambda: self.flip("areas"), self.cfg["areas"])
+        add("Crafting adviser\tCtrl+Alt+A", self.toggle_adviser)
+        add("Frame on the item I craft", self.toggle_frame, self.cfg["craft_frame"])
+        add("Prices and my items\tCtrl+Alt+P", self.toggle_prices)
+        add("Price of the item under the mouse\tAlt+E", self.toggle_alt_e, self.cfg["alt_e"])
+        add("Prices of what I copy with Ctrl+C", self.toggle_ask_prices, self.cfg["ask_prices"])
+        book = m.addMenu("Cheat sheet")
+        add("Use the cheat sheet", self.use_sheet, self.cfg["sheet"], None, book)
+        if self.cfg["sheet"]:
+            add("Open it\tCtrl+Alt+G", self.toggle_sheet, None, None, book)
+            add("Search it\tCtrl+Alt+F", self.find_in_sheet, None, None, book)
+            one = book.addMenu("One key for it")
+            keys = QActionGroup(one)
+            for k in (None, *(f"F{n}" for n in range(1, 12))):
+                add(k or "None", lambda _=0, k=k: self.set_sheet_key(k), k == self.cfg["sheet_key"], keys, one)
         m.addSeparator()
         add("Worth on the slots\tCtrl+Alt+H", lambda: self.hotkey("labels"), self.cfg["labels"])
         add("Mark items I don't own", self.toggle_missing, self.cfg["missing"])
         add("Temple proposals", self.toggle_temple, self.cfg["temple"])
         add("Visible in screen share", self.toggle_share, self.cfg["share"])
-        add("Temple crystals on the screen", self.toggle_crystals, self.cfg["show_crystals"])
+        add("Temple tries in the ring by the minimap", self.toggle_crystals, self.cfg["show_crystals"])
         add("Missing bonuses on the campaign map", self.toggle_map, self.cfg["map"])
         add("What am I missing\tCtrl+Alt+M", self.show_missing)
         add("Read the temple again\tCtrl+Alt+R", self.refresh_temple)
@@ -982,12 +1091,41 @@ class App(QObject):
             self.refresh_temple()
         elif what == "missing":
             self.show_missing()
+        elif what in ("sheet", "find") and not self.cfg["sheet"]:
+            pass
         elif what == "sheet":
             self.toggle_sheet()
         elif what == "find":
             self.find_in_sheet()
+        elif what == "adviser":
+            self.toggle_adviser()
+        elif what == "prices":
+            self.toggle_prices()
+        elif what == "ask":
+            self.price_asked = asked = time.monotonic()
+            wait = self.copy_item()     # the game copies the item, and on_clipboard asks for its price
+            QTimer.singleShot(600 + wait, lambda: self.nothing_there(asked))
+        elif what == "craft":
+            self.price_asked, self.keys_down = 0.0, time.monotonic() + .7
+            self.keys_down += self.copy_item() / 1000       # with Alt held the game names every modifier, and on_clipboard opens the adviser
         else:
             self.open_planner()
+
+    def copy_item(self):
+        """Has the game copy the item under the mouse, also when the player typed in one of our windows just before.
+        Returns how long that waits, in milliseconds."""
+        if not screen.to_game():
+            screen.copy_item()
+            return 0
+        QTimer.singleShot(120, self.copy_now)
+        return 120
+
+    def copy_now(self):
+        rect = screen.game_rect()
+        if rect:                        # else the game did not come to the front, and the keys would go elsewhere
+            if not self.rect:
+                self.on_game(rect)      # the watcher finds it only half a second later
+            screen.copy_item()
 
     def set_unit(self, unit):
         self.cfg["unit"] = unit
@@ -997,6 +1135,9 @@ class App(QObject):
         self.draw_tracker()
         self.draw_vaults()
         self.draw_sheet()
+        for w in (self.craft_window, self.price_window):
+            if w and w.isVisible():
+                w.fit()
 
     def set_league(self, name):
         if name not in self.leagues or name == self.cfg["league"]:
@@ -1113,6 +1254,13 @@ class App(QObject):
             self.draw_tracker()
         self.draw_stash()
         self.draw_sheet()
+        if self.price_window and self.price_window.isVisible():
+            self.price_window.fit()
+        w = self.craft_window
+        if w and w.isVisible() and self.book and self.book.when != self.craft_book:
+            for job in w.jobs:
+                job.whole = False
+            self.advise()
         if self.sheet_window and self.sheet_window.isVisible():
             self.refresh_uniques()
         if book and book.league != self.cfg["league"]:
@@ -1130,19 +1278,33 @@ class App(QObject):
     # ---------- the stash ----------
     def on_game(self, rect):
         self.rect = rect
-        self.keys.claim(rect is not None)
-        self.draw_sheet_button()
+        self.keys.claim(rect is not None or self.keys.on and screen.ours_in_front())       # after typing a wish Alt+C goes on
         if rect is None:
+            self.ask_look.stop()
             self.steps.stop()
-            for w in (self.labels, self.bar, self.view, self.view_bar, self.map_view, self.vault_view, self.crystal_view, self.stashes_view, self.stashes_button, self.item_view, self.notice):
+            self.crystal_look.stop()
+            for w in (self.labels, self.bar, self.view, self.view_bar, self.map_view, self.vault_view, self.crystal_view, self.stashes_view, self.stashes_button, self.item_view):
                 w.hide()
+            for job in self.craft_window.jobs if self.craft_window else ():
+                if job.frame:
+                    job.frame.hide()
+            self.keys_look.stop()
             QTimer.singleShot(300, self.leave_sheet)
         else:
             self.steps.start()
             self.follow_player()
+            self.mind_alt_e()
+            self.ask_look.start()
+            if self.may_craft():
+                self.keys_look.start()
+            self.want_picture = min(self.want_picture, time.monotonic() + 3)        # back from the cutting tool
             if self.sheet_back and self.sheet_window:
                 self.sheet_window.show()
-            self.sheet_back = False
+            if self.craft_back and self.craft_window:
+                self.craft_window.show()
+            if self.price_back and self.price_window:
+                self.price_window.show()
+            self.sheet_back = self.craft_back = self.price_back = False
             self.draw_crystals()
             self.refresh_prices()
 
@@ -1150,6 +1312,7 @@ class App(QObject):
         self.state = state
         self.draw_stash()
         self.track(state)
+        self.sheet_here()
 
     # ---------- the tracker ----------
     def track(self, state):
@@ -1393,6 +1556,7 @@ class App(QObject):
             self.refresh_uniques()
             self.idle.stop()
             self.view.set({"state": "looking"}, reader.scale_for(self.rect[3]) if self.rect else 0.9)
+            self.sheet_here()
         else:
             self.idle.start()
             self.slow.stop()
@@ -1414,30 +1578,78 @@ class App(QObject):
         self.slow.start()
 
     # the crystals that power the temple
-    def on_crystals(self, count, limit):
+    def on_crystals(self, count, limit, paid=None):
+        """Read at the console."""
+        had = self.cfg["crystals"]
+        if had and had[0] != count:             # to see afterwards how good the counting in the maps was
+            print(time.strftime("%Y-%m-%d %H:%M:%S"), f"crystals: {had[0]} counted, {count} at the console", file=sys.stderr, flush=True)
         self.cfg["crystals"] = [count, limit]
+        if paid is not None:
+            self.cfg["run_paid"] = paid
         self.save()
         self.draw_crystals()
+
+    def on_crystal_won(self):
+        got = self.cfg["crystals"]
+        if got and got[0] < got[1]:
+            self.cfg["crystals"] = [got[0] + 1, got[1]]
+            print(time.strftime("%Y-%m-%d %H:%M:%S"), f"crystals: {got[0] + 1}, one from a beacon", file=sys.stderr, flush=True)
+            self.save()
+            self.draw_crystals()
+
+    def on_panel(self, covered):
+        self.covered = covered
+        self.draw_crystals()
+
+    def crystals_by_log(self):
+        """The player went somewhere: a new temple uses up the run that was paid for, and in a map there may be beacons."""
+        code = self.place.code or ""
+        if code.startswith("IncursionTemple") and self.place.seed != self.cfg["temple_seed"]:
+            self.cfg.update(temple_seed=self.place.seed, run_paid=False)        # coming back through a portal is no new run
+            self.save()
+        self.mind_beacons()
+        self.draw_crystals()
+
+    def mind_beacons(self):
+        here = bool(self.cfg["crystals"]) and self.cfg["show_crystals"] and not self.may_craft() and not (self.place.code or "").startswith("Incursion")
+        self.watch.beacons = crystals.Beacons() if here else None
 
     def toggle_crystals(self):
         self.cfg["show_crystals"] = not self.cfg["show_crystals"]
         self.save()
         self.build_menu()
+        self.mind_beacons()
         self.draw_crystals()
 
     def draw_crystals(self):
         got, v = self.cfg["crystals"], self.crystal_view
-        if not (got and self.rect and self.cfg["show_crystals"]):
+        # the console has a counter of its own; the world map, the stash and the bag cover the place
+        if not (got and self.rect and self.cfg["show_crystals"]) or self.covered or self.stash_open or self.bag or self.console_open:
+            self.crystal_look.stop()
             v.hide()
             return
         gx, gy, gw, gh = self.rect
         s = reader.scale_for(gh)
-        v.set(*got, s)
-        w = v.width_for(s)
-        # beside the console's own counter; while playing, low in the middle above the experience bar
-        x = gx + gw / 2 + (.10 * gh if self.console_open else -w / 2)
-        v.place(x, gy + (.948 if self.console_open else .958) * gh, w + 1, 28 * s + 1)
-        v.show()
+        v.set(*got, self.cfg["run_paid"])
+        d = v.across(s)
+        # beside the minimap, which is some 402 units wide; below 310 begin the quests and the bonuses of the area, which are wider
+        v.place(gx + gw - 414 * s - d, gy + 304 * s - d, d, d)
+        self.crystal_look.start()
+        self.make_way()
+
+    def make_way(self):
+        """The ring steps aside while the mouse is near, so that nothing of the game is ever hidden behind it."""
+        v = self.crystal_view
+        x, y = screen.cursor()
+        g = v.geometry()
+        near = g.width() * .6
+        v.setVisible(not g.adjusted(round(-near), round(-near), round(near), round(near)).contains(x, y))
+
+    def on_stash_open(self, is_open):
+        self.stash_open = is_open
+        self.draw_crystals()
+        if is_open:
+            self.sheet_aside()
 
     # the unique in a Reliquary Vault
     def on_vault(self, name):
@@ -1469,10 +1681,9 @@ class App(QObject):
         if got["prices"] or not old or old["league"] != got["league"]:
             self.unique_prices = got if got["prices"] else {**got, "when": 0}
             self.unique_facts = got.get("facts") or {}
-            self.unique_rows = [sheet.Row(n, f"{base}. " + ". ".join(sheet.plain(t) for t in mods), item=n) for n, (base, mods, _) in self.unique_facts.items()]
+            self.unique_rows = [sheet.Row(n, f"{base}. " + ". ".join(sheet.plain(t) for t in mods), item=n, kind="Items") for n, (base, mods, _) in self.unique_facts.items()]
         self.draw_vaults()
         self.draw_sheet()
-        self.draw_card()
 
     def vault_row(self, name):
         if not name:
@@ -1603,7 +1814,13 @@ class App(QObject):
         self.cfg[what] = not self.cfg[what]
         self.save()
         self.build_menu()
-        self.draw_sheet_button()
+
+    def use_sheet(self):
+        """Switched off there is no window and there are no shortcuts."""
+        self.keys.with_sheet(not self.cfg["sheet"])
+        self.flip("sheet")
+        if not self.cfg["sheet"] and self.sheet_window:
+            self.sheet_window.close()
 
     def set_sheet_key(self, key):
         self.cfg["sheet_key"] = key
@@ -1611,50 +1828,51 @@ class App(QObject):
         self.build_menu()
         self.keys.pick(key)
 
-    def draw_sheet_button(self):
-        b = self.sheet_button
-        if not self.rect or not self.cfg["sheet_tab"]:
-            b.hide()
-            return
-        gx, gy, _, gh = self.rect
-        s = sheet_view.scale(gh)
-        b.place(gx, gy + gh * .42, b.WIDE * s, b.TALL * s)
-        b.show()
-
-    def open_sheet(self):
-        """Makes the window the first time; later it only comes back."""
+    def open_sheet(self, find=False):
+        """Makes the window the first time; later it only comes back. It opens on what helps right here; find: with
+        what was searched the last time."""
         w = self.sheet_window
         if not w:
-            self.sheet_window = w = sheet_view.SheetWindow(self.sheet)
+            self.sheet_window = w = sheet_view.SheetWindow(self.sheet, self.icons)
             w.setWindowTitle("Cheat sheet")
-            w.price, w.live, w.extra = self.cost, self.live_rows, lambda: self.unique_rows
+            w.price, w.quote, w.stock, w.here, w.live, w.extra = self.cost, self.quote, self.in_stash, self.sheet_now, self.live_rows, lambda: self.unique_rows
             w.copied.connect(self.copy)
             w.marked.connect(self.change_mark)
             w.moved.connect(self.sheet_moved)
+            w.wanted.connect(self.sheet_drawings)
             w.left.connect(lambda: QTimer.singleShot(300, self.leave_sheet))
             QShortcut(QKeySequence("Ctrl+Alt+G"), w, w.close)
             QShortcut(QKeySequence("Ctrl+Alt+F"), w, w.type)
         self.refresh_uniques()
         if w.isVisible():
             return w
-        self.over_game = self.rect is not None
+        self.over_game, self.sheet_panel = self.rect is not None, self.panel()
         area = self.rect or self.qt.primaryScreen().availableGeometry().getRect()
-        x, y, gw, gh = area
-        s = sheet_view.scale(gh)
-        w.style(s)
-        at = self.cfg["sheet_at"]           # where the player left it, as parts of the game's picture
-        wide, tall = w.SIZE[0] * s, w.SIZE[1] * s
-        if at:
-            wide, tall = max(w.minimumWidth(), min(at[2], 1) * gw), max(w.minimumHeight(), min(at[3], 1) * gh)
-            w.place(x + min(max(at[0], 0), 1 - wide / gw) * gw, y + min(max(at[1], 0), 1 - tall / gh) * gh, wide, tall)
-        else:
-            w.place(x + (gw - wide) / 2, y + (gh - tall) * .4, wide, tall)
-        w.go(self.sheet.page_for(self.place.code, self.panel()), remember=False)
-        w.back = []
+        w.style(sheet_view.scale(area[3]), area)
+        w.move(*self.sheet_place())
         self.sheet_foot()
+        w.open_now(find)
         w.show()
         w.raise_()
         return w
+
+    def sheet_place(self):
+        """Where the sheet stands: where the player put it, else at the left edge, beside the stash if that is open."""
+        x, y, gw, gh = self.rect or self.qt.primaryScreen().availableGeometry().getRect()
+        s, at = sheet_view.scale(gh), self.cfg["sheet_at"]
+        if at and len(at) == 2:                                     # four numbers are from the sheet before
+            return round(x + at[0] * gw), round(y + at[1] * gh)
+        left, panel = 24 * s, reader.panel_size(gh)[0]
+        if self.stash_open or self.state:                           # the bag has the right side then
+            left = max(24 * s, min(panel + 8 * s, gw - panel - sheet_view.SheetWindow.WIDE * s))
+        return round(x + left), round(y + 140 * s)
+
+    def sheet_aside(self):
+        """The stash was opened under the sheet: it moves beside, unless the player chose its place."""
+        w = self.sheet_window
+        if w and w.isVisible() and self.rect and not (self.cfg["sheet_at"] and len(self.cfg["sheet_at"]) == 2):
+            w.move(*self.sheet_place())
+            w.fit()
 
     def panel(self):
         """What is open in the game right now, for picking the page."""
@@ -1667,23 +1885,41 @@ class App(QObject):
             self.open_sheet()
 
     def find_in_sheet(self):
-        self.open_sheet().type()
+        self.open_sheet(True).type()
 
     def leave_sheet(self):
-        """The game is not in front any more. Reading the sheet is fine; another program is not."""
+        """Something else has the keyboard. Our windows stay as long as the game can be seen: another overlay or a program
+        on the other screen is no reason to go. They step aside only for a program that covers the game, and come back."""
+        if self.rect is not None:
+            self.apart.stop()
+            return
+        self.keys.claim(self.keys.on and screen.ours_in_front())
+        self.apart.start()                  # what lies over the game can change without a word to us
+        if screen.game_seen():
+            for back, w in (("sheet_back", self.sheet_window), ("price_back", self.price_window), ("craft_back", self.craft_window)):
+                if getattr(self, back) and w:
+                    setattr(self, back, False)
+                    w.show()
+            return
         w = self.sheet_window
         if self.rect is None and self.over_game and w and w.isVisible() and not w.isActiveWindow():
             self.sheet_back = True
             w.hide()
-        if self.rect is None and not (w and w.isActiveWindow()):
-            self.card.hide()
+        v = self.price_window
+        if self.rect is None and v and v.isVisible() and not v.isActiveWindow():
+            self.price_back = True
+            v.hide()
+        c = self.craft_window
+        if self.rect is None and self.craft_over and c and c.isVisible() and not c.isActiveWindow() and time.monotonic() > self.want_picture:
+            self.craft_back = True
+            c.hide()
 
     def sheet_moved(self, g):
         if self.rect:
             x, y, w, h = self.rect
         else:
             x, y, w, h = self.qt.primaryScreen().availableGeometry().getRect()
-        self.cfg["sheet_at"] = [(g.x() - x) / w, (g.y() - y) / h, g.width() / w, g.height() / h]
+        self.cfg["sheet_at"] = [(g.x() - x) / w, (g.y() - y) / h]
         self.save()
 
     def draw_sheet(self):
@@ -1697,17 +1933,56 @@ class App(QObject):
         old = bool(game) and game != facts["patch"]
         note, stale = self.price_note(0)
         w.foot_warn = old or stale
-        w.foot = (f"The game is now {game}; these facts are from {facts['patch']}. Look for an update in the tray menu." if old
-                  else f"Facts from Path of Exile 2 {facts['patch']} · {note}")
+        w.foot = (f"The game is now {game}; these facts are from {facts['patch']}.\nLook for an update in the tray menu." if old
+                  else f"Facts from {facts['patch']} · {note}")
 
     def live_rows(self, page):
-        """The rows of the pages that depend on the moment, or None for the others."""
-        if page.id == "start":
-            me = self.character() if self.place.code else None
-            return sheet.start_rows(self.sheet, self.place.code, self.place.level, me, self.bonuses_here(me))
+        """The rows of a page that depends on the prices, or None for the others."""
         if page.id == "worth":
-            return sheet.worth_rows(self.sheet, self.book) if self.book else [sheet.Row("No prices yet", self.price_note(0)[0])]
-        return self.sheet.search_rows() if page.id == "search" else None
+            return sheet.worth_rows(self.sheet, self.book) if self.book else []
+
+    def sheet_now(self, fresh=False):
+        """What helps where the player is: the first page of the sheet. fresh: the player asked for it, so a closed stash is closed."""
+        if fresh:
+            self.sheet_panel = self.panel()
+        code, me = self.place.code, self.character() if self.place.code else None
+        items = next(([s["name"] for s in lay["slots"] if s.get("name")] for lay in reader.LAYOUTS if lay["tab"] == self.sheet_panel), ())
+        home, missing = sheet.safe(code), []
+        if me and home and not self.sheet_panel:
+            act = int(re.match(r"G(\d)_", code)[1]) if re.match(r"G\d_", code) else 9        # in a town of the campaign only what is behind the player
+            missing = [sheet.Row(name, f"Act {a}, {area}" if a < 7 else area, value=reward, sign="plus")
+                       for a, name, area, reward in history.missing(me, self.cfg.get("seen", {}).get(me.name, {}))[0] if a <= act]
+        dear = []
+        for name, _ in sorted(self.book.divine.items(), key=lambda x: -x[1]) if self.book else ():
+            if len(dear) < 4 and not self.icons.get(name).isNull():
+                dear.append(name)
+        return self.sheet.now(code, self.place.level, self.sheet_panel, items, me, self.bonuses_here(me), missing, self.in_stash(), dear)
+
+    def in_stash(self):
+        """{item: how many} over all stash tabs that were opened."""
+        return {n: many for n, many, *_ in self.tracker.everything(self.cfg["league"] or "")}
+
+    def sheet_here(self, walked=False):
+        """Something changed in the game: the sheet's first page follows, any other page stays."""
+        w, panel = self.sheet_window, self.panel()
+        if walked:
+            self.sheet_panel = panel
+        elif not panel or panel == self.sheet_panel:                # closing the stash takes nothing away
+            return
+        else:
+            self.sheet_panel = panel
+        if w and w.isVisible():
+            area = self.sheet.area(self.place.code)
+            w.went(area[0] if area else "a new area", not walked)
+
+    def sheet_drawings(self, names):
+        """Sharp pictures for what the sheet shows, from where the prices come, a few at a time; they are kept."""
+        names = [n for n in names if self.book and self.book.images.get(n) and n not in self.drawn][:12]
+        if not names:
+            return
+        self.drawn.update(names)
+        images = {n: self.book.images[n] for n in names}
+        threading.Thread(target=lambda: self.drawings_ready.emit(prices.drawings(images, STORE / "pictures")), daemon=True).start()
 
     def bonuses_here(self, me):
         """[(state, name, reward)] of the permanent bonuses in this area."""
@@ -1725,86 +2000,593 @@ class App(QObject):
     def copy(self, text):
         self.qt.clipboard().setText(text)
 
+    # ---------- the crafting adviser ----------
+    def may_craft(self):
+        """Only where nothing attacks: hideouts, towns, the Well of Souls and the like."""
+        code, facts = self.place.code, self.sheet.facts
+        return code is None or code in facts["friendly"] or code not in facts["areas"] and bool(re.search("hideout|town", code, re.I))
+
+    def rest_adviser(self):
+        """Switches the adviser off and gives its memory back. The items and the wishes are remembered."""
+        w = self.craft_window
+        self.craft_back = False
+        if not w:
+            return
+        self.craft_kept = [(j.item, j.goals, j.spare, j.work) for j in w.jobs if j.item]
+        w.close()
+        for j in w.jobs:
+            if j.frame:
+                j.frame.deleteLater()
+        w.deleteLater()
+        self.craft_window = self.adviser = self.asked = None
+        gc.collect()
+
+    def close_adviser(self):
+        """The window was closed: nothing goes on behind it."""
+        self.craft_turn += 1
+        self.want_picture = 0.0
+        self.helper.stop()              # and with it goes all the memory it took
+        self.drop_frames()
+
+    def open_adviser(self):
+        """Makes the window the first time; later it only comes back."""
+        w = self.craft_window
+        if not w:
+            self.adviser = crafting.Adviser(self.sheet.facts)
+            self.craft_window = w = craft_view.CraftWindow(self.sheet.facts, self.adviser)
+            w.icons = self.icons
+            w.setWindowTitle("Crafting adviser")
+            w.price, w.total, w.worth = self.cost_of, self.in_unit, lambda name: self.book.divine.get(name, 0) if self.book else crafting.USUAL.get(name, 0)
+            w.several, w.more = self.cfg["craft_several"], self.cfg["craft_more"]
+            w.more_changed.connect(self.set_more)
+            w.asked.connect(self.advise)
+            w.chosen.connect(self.job_chosen)
+            w.several_changed.connect(self.set_several)
+            w.named.connect(self.craft_base)
+            w.picture.connect(self.take_picture)
+            w.dropped.connect(self.read_picture)
+            w.copied.connect(self.copy)
+            w.moved.connect(self.craft_moved)
+            w.base_price.connect(self.next_base_price)
+            w.left.connect(lambda: QTimer.singleShot(300, self.leave_sheet))
+            w.closed.connect(self.close_adviser)
+            QShortcut(QKeySequence("Ctrl+Alt+A"), w, w.close)
+            for item, goals, spare, work in self.craft_kept or ():
+                job = w.job if not w.job.item else w.add_job()
+                job.item, job.goals, job.spare, job.work = item, goals, spare, work
+            self.craft_kept = None
+        if w.isVisible():
+            return w
+        self.craft_over = self.rect is not None
+        x, y, gw, gh = self.rect or self.qt.primaryScreen().availableGeometry().getRect()
+        s = sheet_view.scale(gh)
+        w.style(s, (x, y, gw, gh))
+        at = self.cfg["craft_at"]
+        wide = w.WIDE * s
+        left, top = (at[0] * gw, at[1] * gh) if at else ((gw - wide) / 2, gh * .12)
+        w.move(round(x + left), round(y + top))
+        w.fit()                             # which also keeps it on the screen
+        w.show()
+        w.raise_()
+        return w
+
+    def toggle_adviser(self):
+        if self.craft_window and self.craft_window.isVisible():
+            self.craft_window.close()
+        elif not self.may_craft():
+            self.tray.showMessage("PoE2 Stash Overlay", "The crafting adviser works in your hideout, in towns and in other friendly places.", self.icon())
+        else:
+            self.open_adviser()
+            self.advise()           # the prices may have changed
+
+    def craft_moved(self, g):
+        x, y, w, h = self.rect or self.qt.primaryScreen().availableGeometry().getRect()
+        self.cfg["craft_at"] = [(g.x() - x) / w, (g.y() - y) / h]
+        self.save()
+
+    def in_unit(self, exalted):
+        """An amount in Exalted Orbs as text in the chosen currency."""
+        rates = self.book.rates if self.book else {"divine": 1, "exalted": crafting.USUAL["Divine Orb"], "chaos": 15}
+        small = self.cfg["unit"] == "divine" and exalted < .95 * rates["exalted"]       # "23 ex" says more than "0.1 div"
+        value, unit = prices.readable(exalted / rates["exalted"], "exalted" if small else self.cfg["unit"], rates)
+        return f"{prices.show(value)} {SHORT[unit]}"
+
+    def cost_of(self, name, times=1):
+        if not self.book:
+            return self.in_unit(crafting.USUAL[name] * times) if name in crafting.USUAL else None
+        worth = self.book.divine.get(name)
+        return None if worth is None else self.in_unit(worth * times * self.book.rates["exalted"])
+
+    def look_at_keys(self):
+        if screen.held(0x12, 0x45) or screen.held(0x11, 0x45):      # Ctrl+E is PoE Overlay II's key for the same question
+            self.e_down = time.monotonic()
+        elif screen.held(0x11, 0x12):
+            self.keys_down = time.monotonic()
+
+    def on_clipboard(self):
+        """Something was copied while the game is in front. The game itself copies the item under the mouse: with
+        Ctrl+C for its price, with Ctrl+Alt+C, which names every modifier, for the crafting adviser."""
+        clip, w = self.qt.clipboard(), self.craft_window
+        if time.monotonic() < self.want_picture and w and w.isVisible() and clip.mimeData() and clip.mimeData().hasImage():
+            self.want_picture = 0.0
+            self.read_picture(clip.image())
+            return
+        if not self.rect:
+            return
+        now = time.monotonic()
+        # Alt+E asks for a price, also when another program with the same key did the copying
+        cost = now - self.price_asked < 1.2 or self.cfg["alt_e"] and (now - self.e_down < .7 or screen.held(0x12, 0x45) or screen.held(0x11, 0x45))
+        advice = not cost and (now - self.keys_down < .5 or screen.held(0x11, 0x12))
+        if not (cost or advice and self.may_craft() or self.cfg["ask_prices"]):
+            return
+        text = clip.text()
+        if cost and text and text == self.last_copy[1] and now - self.last_copy[0] < 1.5 and self.price_window and self.price_window.isVisible():
+            self.last_copy = (now, text)
+            return                      # both programs copied it
+        item = itemtext.parse(text, self.sheet.facts)
+        if not item:
+            if cost and text.strip():
+                self.no_price()
+            return
+        self.last_copy = (now, text)
+        if not cost and self.may_craft() and (advice or "\n{ " in text):     # only Ctrl+Alt+C names the modifiers
+            self.craft_item(item, self.place_of(item, screen.cursor()))
+        else:
+            self.ask_price(item, text)
+
+    def set_several(self, on):
+        self.cfg["craft_several"] = on
+        self.save()
+
+    def set_more(self, on):
+        self.cfg["craft_more"] = on
+        self.save()
+
+    def job_chosen(self):
+        """Another item is open in the window: its frame is the bright one."""
+        self.watch_frames()
+        w = self.craft_window
+        if w.item and w.pool() and w.goals and not w.job.whole and self.asked is not w.job:
+            self.advise()               # the open one first
+
+    # the frames on the items in the game
+    def toggle_frame(self):
+        self.cfg["craft_frame"] = not self.cfg["craft_frame"]
+        self.save()
+        self.build_menu()
+        if not self.cfg["craft_frame"]:
+            self.drop_frames()
+
+    def place_of(self, item, where):
+        """(the game's place, the item's place on the screen, what it looks like there), or None."""
+        size = self.sheet.facts["craft"]["sizes"].get(item.base)
+        picture = screen.grab(*self.rect) if size else None
+        if picture is None:
+            return None
+        gx, gy, _, _ = self.rect
+        st, slots = self.state, []
+        if st:                          # the place for crafting in the Currency tab
+            slots = [reader.slot_rect(sl, st["origin"], st["scale"]) for sl in st["slots"] if not sl["name"] and sl["w"] > 90]
+        found = spot.find(picture, (where[0] - gx, where[1] - gy), size, slots)
+        if not found:
+            return None
+        x, y, w, h = found
+        return self.rect, (gx + x, gy + y, w, h), self.glance(picture[round(y):round(y + h), round(x):round(x + w)])
+
+    def frame_job(self, job, place):
+        if job.frame:
+            job.frame.hide()
+        job.frame_at = place
+        if not place or not self.cfg["craft_frame"]:
+            return
+        if not job.frame:
+            job.frame = craft_view.ItemFrame(self.craft_window.icons)
+        job.frame.put(place[1], sheet_view.scale(place[0][3]), place[0])
+        job.frame.tell(job.plan(), job.goals)
+        job.frame.hush(True)
+        job.frame.show()
+        self.frame_look.start()
+
+    def drop_frames(self):
+        self.frame_look.stop()
+        for job in self.craft_window.jobs if self.craft_window else ():
+            job.frame_at = None
+            if job.frame:
+                job.frame.hide()
+
+    @staticmethod
+    def glance(rgb):
+        """What an item looks like, small and without its edge and the corner that the frame uses."""
+        h, w = rgb.shape[:2]
+        ys, xs = (np.linspace(n * .12, n * .88, 24).astype(int) for n in (h, w))
+        g = rgb.max(axis=2)[np.ix_(ys, xs)].astype(np.float32)
+        g[15:, 13:] = 0
+        g -= g.mean()
+        return g / (np.sqrt((g * g).sum()) or 1)
+
+    def in_place(self, job):
+        """Whether an item can still be seen where it was."""
+        if not job.frame_at or self.rect != job.frame_at[0]:
+            return False
+        now = screen.peek(*job.frame_at[1])
+        return now is not None and float((self.glance(now) * job.frame_at[2]).sum()) > .7
+
+    def watch_frames(self):
+        """A frame stays while its item is there to be seen, and only then."""
+        w = self.craft_window
+        if not w:
+            return
+        mx, my = screen.cursor()
+        for job in w.jobs:
+            f = job.frame
+            if not f or not job.frame_at:
+                continue
+            x, y, wide, tall = job.frame_at[1]
+            over = x <= mx < x + wide and y <= my < y + tall
+            f.hush(over, job is not w.job and not w.all)
+            if not over or not f.isVisible() or not self.rect:      # an orb in the hand covers the item under the mouse
+                there = self.in_place(job)
+                if there != f.isVisible():
+                    f.setVisible(there)
+
+    def craft_item(self, item, place=None):
+        """An item was copied: a new one, or one that is on the bench already, after a step."""
+        w = self.open_adviser()
+        known = self.known_job(item, place) if w.job.item else None
+        if not known and not w.several and w.job.item and w.job.item.base == item.base and (step := w.job.step()) and step.kind == "restart":
+            known = w.job               # the new base that was asked for
+        if w.several and w.job.item:
+            w.job = known or w.add_job()
+            w.all = False
+        w.job.note(item, w.wished(), lambda n: self.book.divine.get(n, 0) * self.book.rates["exalted"] if self.book else crafting.USUAL.get(n, 0)) if known is w.job else w.job.work.clear()
+        goals = w.goals if w.item and w.item.cls == item.cls else self.wishes_for(item)
+        pool = self.adviser.pool(item.base) if item.base in self.sheet.facts["affixes"]["bases"] else None
+        w.show_item(item, [g for g in goals if pool and all(k in pool.ladders for k in g.keys)])
+        self.frame_job(w.job, place if pool else None)
+        self.advise()
+
+    def known_job(self, item, place):
+        """The item on the bench that this is: at the same place, of the same name, or the one that left its place."""
+        jobs = [j for j in self.craft_window.jobs if j.item and j.item.base == item.base]
+        if place:
+            x, y, wide, tall = place[1]
+            for j in jobs:
+                if j.frame_at and abs(j.frame_at[1][0] - x) + abs(j.frame_at[1][1] - y) < min(wide, tall) / 2:
+                    return j
+        same = [j for j in jobs if j.item.rarity == item.rarity == "Rare" and j.item.name == item.name or not self.craft_window.several and j.item.level == item.level and j.item.same_as(item)]
+        moved = [j for j in jobs if place and j.frame_at and not self.in_place(j)]
+        return (same or moved or [None])[0]
+
+    def wishes_for(self, item):
+        return [itemtext.Goal(tuple(k), t, l, x) for k, t, l, x in self.cfg["wishes"].get(item.cls, [])]
+
+    def white(self, base, level=82):
+        cls = self.sheet.facts["affixes"]["groups"][self.sheet.facts["affixes"]["bases"][base][0]][0]
+        return itemtext.Item(cls, "Normal", base, base, level)
+
+    def craft_base(self, base):
+        self.craft_item(self.white(base))
+
+    def next_base_price(self):
+        """What a new white base is counted as: the next of a few usual prices."""
+        steps = (1, 5, 20, 100, 400, 2000)
+        self.cfg["base_ex"] = next((s for s in steps if s > self.cfg["base_ex"]), steps[0])
+        self.advise()
+
+    def advise(self):
+        """Asks for the way of the open item; only the answer to the newest question counts."""
+        w = self.craft_window
+        self.craft_turn += 1
+        if not w or not w.item or not w.pool():
+            return
+        kept = [g.save() for g in w.goals]
+        if self.cfg["wishes"].get(w.item.cls, []) != kept:
+            self.cfg["wishes"][w.item.cls] = kept
+        self.save()
+        self.ask_about(w.job)
+
+    def ask_about(self, job):
+        if job.frame:
+            job.frame.tell(None, job.goals)
+        if not job.goals:
+            job.busy = False
+            return self.ask_next()
+        job.busy, job.whole, self.asked = True, False, job
+        self.craft_window.update()
+        book = self.book
+        self.craft_book = book.when if book else 0
+        now = {n: d * book.rates["exalted"] for n, d in book.divine.items()} if book else crafting.USUAL
+        self.helper.ask(self.craft_turn, job.item, [itemtext.Goal(g.keys, g.tier, g.least, g.text) for g in job.goals], now, book.when if book else 0, self.cfg["base_ex"])
+
+    def ask_next(self):
+        """An item that was interrupted, or whose prices are old, gets its turn when nothing else is asked."""
+        job = next((j for j in self.craft_window.jobs if j.item and j.goals and (j.busy or not j.whole)), None)
+        if job:
+            self.craft_turn += 1
+            self.ask_about(job)
+
+    def got_plan(self, turn, plan, last):
+        w, job = self.craft_window, self.asked
+        if turn != self.craft_turn or not w or job not in w.jobs:
+            return
+        plan = plan.unpacked(job.item) if plan else crafting.Plan(job.item, job.goals, trouble="The calculation broke off. Copy the item again to repeat it.")
+        w.show_plan(plan, job)
+        if job.frame:
+            job.frame.tell(job.plan(), job.goals)
+        if last:
+            job.whole = True
+            self.ask_next()
+
+    def take_picture(self):
+        """Windows' own cutting tool; what it cuts out comes back through the clipboard."""
+        self.want_picture = time.monotonic() + 60
+        self.craft_window.tell("Draw a box around the item you want.")
+        QDesktopServices.openUrl(QUrl("ms-screenclip:"))
+
+    def read_picture(self, image):
+        if image.isNull() or not image.width() or not image.height():
+            self.craft_window.tell("That is not a picture I can open.", True)
+            return
+        self.craft_window.tell("Reading the picture …")
+        image = image.convertToFormat(QImage.Format.Format_RGB888)
+        w, h, line = image.width(), image.height(), image.bytesPerLine()
+        rgb = np.frombuffer(image.constBits(), np.uint8, line * h).reshape(h, line)[:, :w * 3].reshape(h, w, 3).copy()
+
+        def work():
+            try:
+                lines = itemtext.read_picture(rgb)
+            except Exception as e:
+                print("picture:", type(e).__name__, e, file=sys.stderr)
+                lines = None
+            self.picture_ready.emit(lines)
+        threading.Thread(target=work, daemon=True).start()
+
+    def got_picture(self, lines):
+        if not self.may_craft():
+            return
+        w = self.open_adviser()
+        if not lines:
+            w.tell("I found no text in that picture.", True)
+            return
+        facts = self.sheet.facts
+        base = itemtext.class_in(lines, facts)
+        cls = base and facts["affixes"]["groups"][facts["affixes"]["bases"][base][0]][0]
+        item = w.item
+        if not w.pool() or cls and cls != w.item.cls:        # the picture shows another kind of item than the one at hand
+            base = base or itemtext.kind_of(lines, facts)
+            if not base:
+                w.tell("I found nothing in the picture that can be on an item. Draw the box around the modifiers.", True)
+                return
+            item = self.white(base)
+        own = [itemtext.key(t) for t in facts["craft"]["implicits"].get(item.base, ())]
+        found, lost = itemtext.goals_from_lines(lines, self.adviser.pool(item.base), own)
+        if not found:
+            w.tell("I found nothing in the picture that can be on this base.", True)
+            return
+        w.item = item
+        goals, spare = itemtext.main_ones(found, w.pool())
+        w.show_item(w.item, goals, spare)
+        w.tell(f"Read {len(found)} modifier{'s' if len(found) > 1 else ''} from the picture. Take away what you don't need with ×" + (", add a grey one with a click." if spare else ".")
+               + (f" {lost} more I could not read." if lost else ""), bool(lost))
+        self.advise()
+
+    # ---------- prices of single items ----------
+    def open_prices(self):
+        """Makes the window the first time; it opens beside the mouse, or where the player put it."""
+        w = self.price_window
+        if not w:
+            self.asker = market.Asker(self.sheet.facts)
+            self.price_window = w = price_view.PriceWindow(self.icons, self.shelf)
+            w.setWindowTitle("Prices")
+            w.total, w.quote = self.in_unit, self.quote
+            w.volume = lambda name: self.book.more[name][2] * self.book.rates["exalted"] if self.book and name in self.book.more else None
+            w.names = lambda: [*(self.book.divine if self.book else ()), *((self.unique_prices or {}).get("prices") or ())]
+            w.wanted.connect(self.ask_offers)
+            w.chosen.connect(self.price_of)
+            w.starred.connect(self.star_item)
+            w.browser.connect(self.open_site)
+            w.listed.connect(self.need_drawings)
+            w.moved.connect(self.prices_moved)
+            w.left.connect(lambda: QTimer.singleShot(300, self.leave_sheet))
+            w.copied.connect(self.copy)
+            QShortcut(QKeySequence("Ctrl+Alt+P"), w, w.close)
+        self.refresh_uniques()
+        if not w.isVisible():
+            x, y, gw, gh = self.rect or self.qt.primaryScreen().availableGeometry().getRect()
+            s = sheet_view.scale(gh)
+            w.style(s, (x, y, gw, gh))
+            wide, at, (mx, my) = w.WIDE * s, self.cfg["price_at"], screen.cursor()
+            if at:
+                w.move(round(x + at[0] * gw), round(y + at[1] * gh))
+            else:                               # on the other side of the item, so that both can be seen
+                w.move(round(mx - wide - 60 * s if mx > x + gw / 2 else mx + 60 * s), round(my - 160 * s))
+            w.fit()
+            w.show()
+            w.raise_()
+        return w
+
+    def nothing_there(self, asked):
+        """Alt+E, but no item came: the window says so. It never goes by itself."""
+        w = self.price_window
+        if w and w.isVisible() and self.price_asked == asked and self.last_copy[0] < asked and self.strange < asked:
+            w.tell("No item under the mouse. Point at one and press Alt+E again.")
+
+    def toggle_prices(self):
+        w = self.price_window
+        if w and w.isVisible():
+            w.close()
+        else:
+            self.open_prices().show_list()
+
+    def mind_alt_e(self):
+        """In friendly places Alt+E is always ours; where there is fighting only while the bag is open."""
+        bag = False
+        if self.rect:
+            gx, gy, gw, gh = self.rect
+            bag = spot.bag_open(lambda x, y, w, h: screen.peek(gx + x, gy + y, w, h), gw, gh) or self.bag and self.bag_hidden()
+        if bag != self.bag:
+            self.bag = bag
+            self.draw_crystals()
+        self.keys.ask(bool(self.rect) and self.cfg["alt_e"] and (bag or self.may_craft()))
+        self.keys.craft(bool(self.rect) and self.may_craft())
+
+    def bag_hidden(self):
+        """The bag was open and can't be seen now: the mouse is on it, so the game's own box about an item covers it, or
+        one of our windows does. Then it still counts as open."""
+        gx, gy, gw, gh = self.rect
+        left, top, cols, rows, c = spot.grids(gw, gh)[0]
+        bag = QRectF(gx + left, gy + top, cols * c, rows * c)
+        return bag.contains(QPointF(*screen.cursor())) or any(w and w.isVisible() and bag.intersects(QRectF(w.geometry())) for w in (self.price_window, self.sheet_window, self.craft_window))
+
+    def toggle_alt_e(self):
+        self.cfg["alt_e"] = not self.cfg["alt_e"]
+        self.save()
+        self.build_menu()
+        self.mind_alt_e()
+
+    def toggle_ask_prices(self):
+        self.cfg["ask_prices"] = not self.cfg["ask_prices"]
+        self.save()
+        self.build_menu()
+
+    def prices_moved(self, g):
+        x, y, w, h = self.rect or self.qt.primaryScreen().availableGeometry().getRect()
+        self.cfg["price_at"] = [(g.x() - x) / w, (g.y() - y) / h]
+        self.save()
+
+    def quote(self, name):
+        """(price in Exalted Orbs, change in 7 days in percent) of what has a price of its own."""
+        b = self.book
+        if b and name == "Divine Orb":              # everything is counted in it, so its own change is that of the Exalted Orb, turned round
+            t = b.trend.get("Exalted Orb")
+            return b.rates["exalted"], None if t is None or t <= -99 else (100 / (100 + t) - 1) * 100
+        if b and name in b.divine:
+            return b.divine[name] * b.rates["exalted"], b.trend.get(name)
+        u = self.unique_prices
+        got = ((u or {}).get("prices") or {}).get(name) if u and u["league"] == self.cfg["league"] else None
+        return (got[0] * b.rates["exalted"], (self.unique_facts.get(name) or (0, 0, None))[2]) if got and b else (None, None)
+
+    def ask_price(self, item, text):
+        self.asker = self.asker or market.Asker(self.sheet.facts)
+        check = self.asker.check(item, text, lambda n: bool(self.book and n in self.book.divine))
+        if check:
+            self.show_price(check)
+        else:
+            self.no_price()
+
+    def no_price(self):
+        self.strange = time.monotonic()
+        if self.price_window and self.price_window.isVisible():
+            self.price_window.tell("I can't find a price for that one.", True)
+
+    def show_price(self, check):
+        w = self.open_prices()
+        w.show_check(check)
+        self.need_drawings()
+        if check.kind == "exchange":
+            self.shelf.note(check)
+        self.ask_offers(check)
+
+    def check_of(self, key):
+        """What a row of the list stands for, or something that was searched by name."""
+        row = self.shelf.find(key)
+        if row and row["text"]:
+            item = itemtext.parse(row["text"], self.sheet.facts)
+            check = item and self.asker.check(item, row["text"], lambda n: bool(self.book and n in self.book.divine))
+            if check:
+                return check
+        name = row["name"] if row else key
+        if self.book and name in self.book.divine:
+            return market.Check("exchange", name)
+        base = (self.unique_facts.get(name) or (row or {}).get("base") and [row["base"]] or [""])[0]
+        return market.Check("unique", name, base, itemtext.Item("", "Unique", name, base))
+
+    def price_of(self, key):
+        self.show_price(self.check_of(key))
+
+    def open_site(self, what):
+        """To the official trade site, in the player's own browser."""
+        check = self.check_of(what) if isinstance(what, str) else what
+        QDesktopServices.openUrl(QUrl.fromEncoded(market.page(self.cfg["league"], check, self.asker.exchange).encode()))
+
+    def star_item(self, what):
+        if isinstance(what, str):
+            if not self.shelf.find(what):
+                self.shelf.note(market.Check("exchange" if self.book and what in self.book.divine else "unique", what))
+            self.shelf.star(what)
+        else:
+            if not self.shelf.find(what.key):
+                self.shelf.note(what, what.worth())
+            self.shelf.star(what.key)
+
+    def ask_offers(self, check):
+        """In the background: the offers of the trade site, or the days before of an exchange item."""
+        if check.busy:
+            return
+        check.busy, check.note = True, ""
+        league, book = self.cfg["league"], self.book
+
+        def work():
+            wrong = ""
+            try:
+                if check.kind == "exchange":
+                    page = book.more.get(check.name) if book else None
+                    if page:
+                        check.unit, check.history = prices.history(league, page[0], page[1], book.rates)
+                else:
+                    market.look(self.site, check, league, book.rates if book else {"exalted": crafting.USUAL["Divine Orb"]},
+                                book.divine if book else {n: v / crafting.USUAL["Divine Orb"] for n, v in crafting.USUAL.items()})
+            except (market.Pause, ValueError) as e:
+                wrong = str(e)
+            except Exception as e:
+                print("prices of an item:", type(e).__name__, e, file=sys.stderr)
+                wrong = "poe.ninja can't be reached" if check.kind == "exchange" else "The trade site can't be reached"
+            self.price_ready.emit(check, wrong)
+        threading.Thread(target=work, daemon=True).start()
+
+    def got_offers(self, check, wrong):
+        check.busy, check.note = False, wrong
+        w = self.price_window
+        if not w or w.check is not check:
+            return
+        if not wrong and check.kind != "exchange" and check.total >= 0:
+            self.shelf.note(check, check.worth())
+        w.fit()
+
+    def need_drawings(self):
+        """Pictures of exchange items that are not in the package come from poe.ninja, once, and are kept."""
+        w = self.price_window
+        names = [n for n in w.shown_names() if self.book and self.book.images.get(n) and n not in self.drawn and self.icons.get(n).isNull()][:12]
+        if not names:
+            return
+        self.drawn.update(names)
+        images = {n: self.book.images[n] for n in names}
+
+        def work():
+            self.drawings_ready.emit(prices.drawings(images, STORE / "pictures"))
+        threading.Thread(target=work, daemon=True).start()
+
+    def got_drawings(self, found):
+        for name, data in found.items():
+            pm = QPixmap()
+            if pm.loadFromData(data):
+                self.icons.made[name] = pm
+        if self.price_window and found:
+            self.price_window.update()
+        if self.sheet_window:
+            self.sheet_window.pictures_came()
+
     # ---------- the area the player walks into ----------
     def follow_player(self):
-        if not self.place.read() or not self.rect:
-            return
-        if self.sheet_window and self.sheet_window.isVisible() and self.sheet_window.page.id == "start" and not self.sheet_window.find.text():
-            self.sheet_window.fill()
-        text = self.area_notice() if self.cfg["areas"] else None
-        if text:
-            gx, gy, gw, gh = self.rect
-            w, h = self.notice.tell(*text, sheet_view.scale(gh))
-            self.notice.place(gx + (gw - w) / 2, gy + gh * .12, w, h)
-            self.notice.show()
-
-    def area_notice(self):
-        """(title, text) worth telling about this area, or None."""
-        code = self.place.code
-        area = self.sheet.area(code)
-        if not area or history.SAFE.search(code) or code.startswith("MapHideout"):
-            return None
-        name, _, act, bosses = area
-        told = [f"{n}: {reward}" for state, n, reward in self.bonuses_here(self.character()) if state != "done"]
-        if act < 7:
-            told += [f"{r.title.lower()}: {r.text.split(': ')[-1]}" for r in sheet.start_rows(self.sheet, code, self.place.level) if r.title == "Supplies"]
-        elif bosses:
-            told.append(("Boss: " if len(bosses) == 1 else "Bosses: ") + " and ".join(bosses[:2]))
-        return (f"{name} · level {self.place.level}", " · ".join(told)) if told else None
-
-    # ---------- an item copied with Ctrl+C ----------
-    def on_copied(self):
-        """Looks only while the game is in front, and only at a text that begins like an item."""
-        if self.rect and self.cfg["copied"] and not self.qt.clipboard().ownsClipboard():
-            QTimer.singleShot(40, self.check_copied)
-
-    def check_copied(self):
-        text = self.qt.clipboard().text() if self.rect else ""
-        if not itemcheck.START.match(text):
-            return
-        try:
-            self.checked = self.judge.item(text)
-        except Exception as e:      # a kind of item nobody has seen yet must not stop the overlay
-            print("copied item:", type(e).__name__, e, file=sys.stderr)
-            self.checked = None
-        if self.checked:
-            self.refresh_uniques()
-            self.card.hide()
-            self.draw_card(True)
-
-    def draw_card(self, new=False):
-        it, c = self.checked, self.card
-        if not it or not self.rect or not (new or c.isVisible()):
-            return
-        (title, below, big, tag), lines = self.judge.card(it, lambda n, times=1: self.cost(n, times=times), self.unique_facts.get(it.name),
-                                                        sorted((n for n, f in self.unique_facts.items() if f[0] == it.base), key=lambda n: -(self.cost(n, True) or 0)))
-        if it.rarity == "Unique" and self.asking and not self.unique_prices:
-            big = "Loading the price…"
-        s = sheet_view.scale(self.rect[3])
-        tall = c.set((title, below, big, TAGS.get(tag, GOLD)), lines, [("Similar on the trade site", "trade"), ("Open the cheat sheet", "sheet")], s)
-        gx, gy, gw, gh = self.rect
-        # in the middle, between the panels on both sides, away from the mouse and the game's own box
-        x = screen.cursor()[0] - gx
-        left = gw * .5 - c.WIDE * s / 2 if gw > gh * 1.7 else 14 * s if x > gw / 2 else gw - c.WIDE * s - 14 * s
-        c.place(gx + left, gy + 70 * s, c.WIDE * s, min(tall, gh - 90 * s))
-        c.show()
-
-    def card_button(self, what):
-        it = self.checked
-        self.card.hide()
-        if what == "trade" and it:
-            QDesktopServices.openUrl(QUrl.fromEncoded(self.judge.trade_link(it, self.cfg["league"]).encode()))
-        elif what == "sheet" and it:
-            w = self.open_sheet()
-            if it.cls == "Waystones":
-                w.go("waystones")
-            elif it.cls == "Tablet":
-                w.go("tablets")
-            elif it.base in self.sheet.facts["affixes"]["bases"] and it.rarity != "Unique":
-                w.go(f"pool:{self.sheet.facts['affixes']['bases'][it.base][0]}")
-            else:
-                w.find.setText(it.name if it.rarity == "Unique" else it.base)
-                w.fill()
+        went = self.place.read()
+        if went:
+            self.crystals_by_log()
+        if went and self.rect:
+            self.keys_look.start() if self.may_craft() else self.keys_look.stop()
+        if self.craft_window and not self.may_craft():
+            self.rest_adviser()
+        if went and self.rect:
+            self.sheet_here(True)
 
     def beside_game(self, window, w, h):
         """A second screen keeps a window off the game."""
@@ -1832,6 +2614,7 @@ class App(QObject):
             self.temple = None
 
     def quit(self):
+        self.helper.stop()
         self.track_flush()
         self.keys.claim(False)
         self.watch.stop()

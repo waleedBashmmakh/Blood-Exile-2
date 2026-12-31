@@ -1,0 +1,188 @@
+/// What the Python version draws and does (cases/*.json, written by cases.py) against ours.
+namespace temple
+
+priv fn case_file(name: str) -> std.json.Value needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
+    std.json.Value.parse_bytes(std.sys.Fs.read("temple/cases/$name.json")?)?
+}
+
+priv fn at(v: std.json.Value, i: u64) -> view std.json.Value fails { NotFound } { v.at_view(i) ?? fail NotFound {} }
+priv fn part(v: std.json.Value, key: str) -> view std.json.Value fails { NotFound } { v.get_view(key) ?? fail NotFound {} }
+priv fn real(v: std.json.Value, i: u64) -> f64 fails { NotFound } { at(v, i)?.as_f64() ?? fail NotFound {} }
+priv fn whole(v: std.json.Value, i: u64) -> i64 fails { NotFound } { at(v, i)?.as_i64() ?? fail NotFound {} }
+priv fn text(v: std.json.Value, i: u64) -> str fails { NotFound } { at(v, i)?.as_str() ?? fail NotFound {} }
+priv fn yes(v: std.json.Value, i: u64) -> bool fails { NotFound } { at(v, i)?.as_bool() ?? fail NotFound {} }
+priv fn number(v: std.json.Value, key: str) -> f64 fails { NotFound } { part(v, key)?.as_f64() ?? fail NotFound {} }
+
+priv fn near(a: f64, b: f64) -> bool { std.f64.abs(a - b) < 0.001 }
+priv fn all_near(v: std.json.Value, from_: u64, want: [f64]) -> bool fails { NotFound } {
+    for k in 0..want.len() { if !near(real(v, from_ + k)?, want[k]) { return false } }
+    true
+}
+priv fn answer_of(m: std.json.Value) -> Answer fails { NotFound } {
+    if part(m, "state")?.as_str() == .Some("looking") { return Answer.of(.Looking) }       // the overlay's own, the page never says it
+    match read_line(m.encode()) { .Some(.Answer { answer, .. }) => answer, _ => fail NotFound {} }
+}
+
+/// Whether circle c is what Python drew, with all that is in it and beside it.
+priv fn same_circle(c: temple.view.Circle, m: std.json.Value) -> bool fails { NotFound } {
+    if !all_near(part(m, "at")?, 0, [c.x, c.y, c.r, c.ring])? || "Tone.${part(m, "tone")?.as_str() ?? ""}" != "${c.tone}" { return false }
+    let n = part(m, "n")?
+    match c.number() {
+        .None => if !n.is_null() { return false }
+        .Some((k, spot)) => if n.is_null() || !all_near(n, 0, [spot.x, spot.y, spot.px])? || text(n, 3)? != "$k" { return false }
+    }
+    let inner = part(m, "in")?
+    let size = c.inner()
+    match c.inside {
+        .Nothing => inner.len() == 0
+        .Up => inner.len() == 1 && text(at(inner, 0)?, 8)? == "↑"
+            && near(real(at(inner, 0)?, 1)? + real(at(inner, 0)?, 3)? / 2.0, c.x) && near(real(at(inner, 0)?, 2)? + real(at(inner, 0)?, 4)? / 2.0, c.y)
+        .Room { .. } => inner.len() == 1 && text(at(inner, 0)?, 0)? == "picture" && all_near(at(inner, 0)?, 1, [c.x - size / 2.0, c.y - size / 2.0, size])?
+        .Path { arms, .. } => {
+            if inner.len() != arms.len() * 2 { return false }
+            for k in 0..inner.len() {
+                let l = at(inner, k)?
+                let .Some((x, y)) = temple.view.arm(arms[k % arms.len()], size) else { return false }
+                if !all_near(l, 1, [c.x, c.y, c.x + x, c.y + y, size * (if k < arms.len() { 0.34 } else { 0.18 })])? { return false }
+            }
+            true
+        }
+    }
+}
+
+test "the board and the list are what Python draws" {
+    provide { std.sys.Host } {
+        let file = case_file("view")?
+        let cases = part(file, "views")?
+        assert cases.len() > 40
+        let circles_seen: u64 = 0
+        for i in 0..cases.len() {
+            let c = at(cases, i)?
+            let a = answer_of(part(c, "msg")?)?
+            let wide = number(c, "wide")?
+            let s = number(c, "high")? / 1600.0
+            assert part(c, "title")?.as_str() == .Some(temple.view.title(a))
+            let lines = temple.view.lines(a)
+            let want = part(c, "lines")?
+            assert lines.len() == want.len()
+            for k in 0..lines.len() {
+                assert lines[k].words == text(at(want, k)?, 0)?
+                assert "${lines[k].tone}" == "Tone.${text(at(want, k)?, 1)?}"
+            }
+            let p = temple.view.panel(wide, s)
+            assert all_near(part(c, "panel")?, 0, [p.x, p.y, p.w, p.h])?
+            assert all_near(part(c, "head")?, 0, [p.x + 18.0 * s, p.y + 10.0 * s, p.w - 36.0 * s, 30.0 * s, temple.view.letters(19.0 * s)])?
+            assert near(number(c, "px")?, temple.view.letters(20.0 * s))
+            let marks = part(c, "marks")?
+            let circles = temple.view.circles(a, wide, s)
+            assert circles.len() == marks.len()
+            for k in 0..circles.len() { assert same_circle(circles[k], at(marks, k)?)? }
+            circles_seen += circles.len()
+        }
+        assert circles_seen > 400
+    }
+}
+
+test "the buttons, and where they and the planner go" {
+    provide { std.sys.Host } {
+        let file = case_file("view")?
+        let bars = part(file, "bars")?
+        for i in 0..bars.len() {
+            let c = at(bars, i)?
+            let s = number(c, "high")? / 1600.0
+            let w = real(part(c, "size")?, 0)?
+            let all = temple.view.buttons(temple.view.Place { x: 0.0, y: 0.0, w, h: real(part(c, "size")?, 1)? }, part(c, "shown")?.as_bool() ?? false)
+            assert all.len() == 3 && near(number(c, "px")?, temple.view.letters(18.0 * s))
+            for k in 0..all.len() {
+                assert all[k].words == text(part(c, "words")?, k)?
+                assert all_near(at(part(c, "boxes")?, k)?, 0, [all[k].at.x, all[k].at.y, all[k].at.w, all[k].at.h])?
+            }
+            let clicks = part(c, "clicks")?
+            assert clicks.len() > 10
+            for k in 0..clicks.len() {
+                let want: temple.view.Press = match text(at(clicks, k)?, 1)? { "refresh" => .Refresh, "planner" => .Planner, _ => .Toggle }
+                assert temple.view.button_at(real(at(clicks, k)?, 0)?, w) == want
+            }
+        }
+        let places = part(file, "places")?
+        for i in 0..places.len() {
+            let c = at(places, i)?
+            let r = part(c, "rect")?
+            let over = win.Rect { x: whole(r, 0)?, y: whole(r, 1)?, w: whole(r, 2)?, h: whole(r, 3)? }
+            let s = over.h.to_f64() / 1600.0
+            let b = temple.view.bar(over.w.to_f64(), s)
+            assert all_near(part(c, "bar")?, 0, [over.x.to_f64() + b.x, over.y.to_f64() + b.y, b.w, b.h])?
+            let p = part(c, "planner")?
+            assert temple.view.planner(over) == win.Rect { x: whole(p, 0)?, y: whole(p, 1)?, w: whole(p, 2)?, h: whole(p, 3)? }
+        }
+    }
+}
+
+priv fn name_of(s: State) -> str { match s { .Looking => "looking", .Plan => "plan", .Unclear => "unclear", .Cards => "cards", .Busy => "busy", .None => "none", .Changed => "changed", .Error => "error" } }
+
+test "what is done around the planner is what Python does" {
+    provide { std.sys.Host } {
+        let stories = case_file("keeper")?
+        let steps: u64 = 0
+        for i in 0..stories.len() {
+            let story = at(stories, i)?
+            let k = Keeper {}
+            let now: u64 = 5000
+            for j in 0..story.len() {
+                let e = at(story, j)?
+                let arg = at(e, 1)?
+                let got: Vec<Task> = []
+                match text(e, 0)? {
+                    "open" => got = k.on_console_open(true, now)
+                    "shut" => got = k.on_console_open(false, now)
+                    "look" => got = k.on_console(now)
+                    "answer" => {
+                        let a = Answer.of(match part(arg, "state")?.as_str() ?? "" { "plan" => State.Plan, "unclear" => State.Unclear, "cards" => State.Cards, "busy" => State.Busy, "none" => State.None, "changed" => State.Changed, _ => State.Error })
+                        a.old = arg.get_view("old") is .Some(_)
+                        got = k.on_event(if a.state is .Plan { Event.Plan { answer: move a } } else { Event.Problem { answer: move a } }, now)
+                    }
+                    "wait" => {
+                        // the way a program does it: sleep until something is due
+                        let end = now + (arg.as_u64() ?? 0)
+                        while k.due() is .Some(t) && t <= end {
+                            now = t
+                            got.append_move(k.tick(now))
+                        }
+                        now = end
+                    }
+                    "refresh" => got = k.press(.Refresh, now)
+                    "planner" => got = k.press(.Planner, now)
+                    "toggle" => got = k.press(.Toggle, now)
+                    "closed" => got = k.on_event(.PlannerClosed, now)
+                    "want" => got = k.want(!k.wanted)
+                    _ => assert false
+                }
+                // the page is there at once in this story
+                if got.contains(.Open) { assert k.on_event(.Ready, now).is_empty() }
+                let did: Vec<str> = []
+                for t in got { if t != .Draw { did.push("$t") } }
+                let want = at(e, 2)?
+                assert did.len() == want.len()
+                for n in 0..did.len() { assert did[n] == "Task.${text(want, n)?}" }
+                assert k.view_visible() == yes(e, 3)? && k.bar_visible() == yes(e, 4)?
+                assert (if k.view is .Some(a) { Option<str>.Some(name_of(a.state)) } else { Option<str>.None }) == at(e, 5)?.as_str()
+                assert k.running == yes(e, 6)? && k.planner == yes(e, 7)?
+                steps += 1
+            }
+        }
+        assert steps > 1500
+    }
+}
+
+test "a page that never came is replaced by a new one, and a broken one with the next picture" {
+    let k = Keeper {}
+    let _ = k.on_console_open(true, 0)
+    assert k.on_console(10) == [Task.Open, .Look]
+    assert k.refresh(5000) == [Task.Refresh, .ReadAnew, .Draw]
+    assert k.refresh(DEAD_MS + 10) == [Task.Close, .Open, .ReadAnew, .Draw]
+    assert k.on_event(.Ready, DEAD_MS + 500).is_empty()
+    assert k.refresh(DEAD_MS * 4) == [Task.Refresh, .ReadAnew, .Draw]
+    assert k.on_event(.Failed { why: "gone", code: 1 }, DEAD_MS * 5) == [Task.Close, .Draw]
+    assert !k.running && k.on_console(DEAD_MS * 5 + 1) == [Task.Open, .Look]
+    assert k.failed("no web view") == [Task.Close, .Draw]
+}

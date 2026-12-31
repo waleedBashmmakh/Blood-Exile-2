@@ -1,0 +1,128 @@
+/// Numbers and JSON the way Python writes and reads them, so that both versions say the same.
+namespace trade
+
+/// `f"{x:.1f}"`: rounds the exact value, a tie to the even digit.
+priv fn fixed(x: f64, places: u64) -> str { std.text.fmt_f64_fixed_ties_even(x, places) }
+
+/// `round(x, places)`
+priv fn rounded(x: f64, places: u64) -> f64 { std.num.parse_f64(fixed(x, places)) ?? x }
+
+/// `f"{x:g}"`: six digits, no zeros behind.
+priv fn short(x: f64) -> str {
+    if x == 0.0 { return "0" }
+    let far = std.text.fmt_f64_sci(x, 5)
+    let e = far.find("e") ?? return far
+    let power = std.num.parse_i64(if far.byte(e + 1) == '+' { far[e + 2..far.len()] } else { far[e + 1..far.len()] }) ?? 0
+    if power < -4 || power >= 6 {
+        let out = bare(far[0..e])
+        out.push(far[e..far.len()])
+        return out
+    }
+    bare(fixed(x, (5 - power).to_u64()))
+}
+
+/// Without the zeros at the end of a fraction.
+priv fn bare(digits: str) -> str {
+    let n = digits.len()
+    let out: str = ""
+    if !digits.contains(".") { out.push(digits); return out }
+    while digits.byte(n - 1) == '0' { n -= 1 }
+    if digits.byte(n - 1) == '.' { n -= 1 }
+    out.push(digits[0..n])
+    out
+}
+
+/// `sum()` of Python 3.12 and later keeps what a plain sum loses.
+priv fn total(xs: [f64]) -> f64 {
+    let sum: f64 = 0.0
+    let lost: f64 = 0.0
+    for x in xs {
+        let t = sum + x
+        lost += if sum.abs() >= x.abs() { (sum - t) + x } else { (x - t) + sum }
+        sum = t
+    }
+    if std.f64.is_finite(lost) { sum + lost } else { sum }
+}
+
+/// `sum(map(abs, v)) / len(v)`; `.None` without numbers.
+priv fn middle(v: [f64]) -> Option<f64> {
+    if v.len == 0 { return .None }
+    let sizes: Vec<f64> = []
+    for x in v { sizes.push(x.abs()) }
+    .Some(total(sizes) / v.len.to_f64())
+}
+
+// ---------- writing JSON ----------
+/// An object of JSON that is being filled, in this order.
+priv struct Node { keys: buf<str>, values: buf<std.json.Value> }
+
+priv fn node() -> Node { Node { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() } }
+
+priv fn put(mut n: Node, key: str, move value: std.json.Value) {
+    std.buf.push(mut n.keys, key.clone())
+    std.buf.push(mut n.values, move value)
+}
+
+priv fn done(move n: Node) -> std.json.Value {
+    let Node { keys, values } = move n
+    std.json.Value.Object { keys, values }
+}
+
+priv fn rows(move values: Vec<std.json.Value>) -> std.json.Value {
+    let items = std.buf.new<std.json.Value>()
+    for v in move values { std.buf.push(mut items, move v) }
+    std.json.Value.List { items }
+}
+
+priv fn text(s: str) -> std.json.Value {
+    let value: str = ""
+    value.push(s)
+    .Str { value }
+}
+
+// ---------- reading JSON ----------
+priv fn number(v: std.json.Value, key: str) -> Option<f64> {
+    let .Some(x) = v.get_view(key) else { return .None }
+    x.as_f64()
+}
+
+/// The text under a key; empty when there is none.
+priv fn word(v: std.json.Value, key: str) -> view str {
+    let .Some(x) = v.get_view(key) else { return "" }
+    x.as_str_view() ?? ""
+}
+
+priv fn truth(v: std.json.Value, key: str) -> bool {
+    let .Some(x) = v.get_view(key) else { return false }
+    x.as_bool() ?? false
+}
+
+/// The list under a key; empty when there is none.
+priv fn list(v: std.json.Value, key: str) -> Vec<view std.json.Value> {
+    let out: Vec<view std.json.Value> = []
+    if v.get_view(key) is .Some(x) {
+        if x.is_array() {
+            for i in 0..x.len() {
+                if x.at_view(i) is .Some(one) { out.push(move one) }
+            }
+        }
+    }
+    out
+}
+
+/// What has to be there for the rest to make sense.
+priv fn need(v: std.json.Value, key: str) -> view std.json.Value fails { Offline } {
+    v.get_view(key) ?? fail Offline { why: "no $key in the answer" }
+}
+
+priv fn need_number(v: std.json.Value, key: str) -> f64 fails { Offline } {
+    number(v, key) ?? fail Offline { why: "no $key in the answer" }
+}
+
+/// Seconds since 1970, as `time.time()`.
+priv fn now() -> f64 needs { std.sys.Clock } { std.sys.Clock.wall().ns.to_f64() / 1_000_000_000.0 }
+
+// ---------- paths as Windows writes them ----------
+priv fn joined(folder: str, name: str) -> str { std.path.join_in(std.path.host_flavor(), folder, name) }
+priv fn above(path: str) -> str fails { NotFound } { std.path.parent_in(std.path.host_flavor(), path)? }
+priv fn last_part(path: str) -> str { std.path.file_name_in(std.path.host_flavor(), path) ?? "" }

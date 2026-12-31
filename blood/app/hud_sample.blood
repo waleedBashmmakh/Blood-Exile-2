@@ -1,0 +1,158 @@
+/// The windows over the game and the stash tracker with made-up contents, to look at. PICTURE: a picture of the stash to be
+/// read. In the drawing the ground is dark and not see-through as it is over the game.
+/// blood build app.hud_sample.main -o s.exe && ./s.exe DATA stash PICTURE --headless-render s.png --frames 4
+namespace app.hud_sample
+
+pub struct State {
+    hud: app.hud.Hud
+    pics: app.icons.Shown = app.icons.Shown {}
+    icons: app.icons.Icons
+    tracker: app.tracker.Window = app.tracker.Window {}
+}
+
+fn quiet(_m: app.hud.Msg) -> app.Msg { .Tick }
+fn still(_m: app.tracker.Msg) -> app.Msg { .Tick }
+
+/// The same prices as in the Python drawings: made up from the place in the lists.
+pub fn prices(layouts: [eyes.Layout]) -> trade.Book {
+    let b = trade.Book { league: "Runes of Aldur", when: 999700.0 }
+    b.rates.insert("divine", 1.0)
+    b.rates.insert("exalted", 380.0)
+    b.rates.insert("chaos", 12.5)
+    let n: u64 = 0
+    for l in layouts {
+        for s in l.slots {
+            n += 1
+            if s.name is .Some(name) { if n % 13 != 0 { b.divine.insert(name.clone(), ((n * 37) % 101 + 1).to_f64() / 5000.0) } }
+        }
+    }
+    b.divine.insert("Divine Orb", 1.0)
+    b
+}
+
+pub fn tracker(layouts: [eyes.Layout], b: trade.Book) -> book.Tracker {
+    let t = book.Tracker { path: "", leagues: Map.new(), price: Map.new(), rates: .None, price_league: .None }
+    t.set_book(b.league, b.divine, book.Rates { exalted: 380.0, chaos: 12.5 })
+    let l = book.League { since: .Some(990000.0) }
+    for i in 0..9u64 {
+        let held: Map<str, i64> = Map.new()
+        let n: i64 = 0
+        for s in layouts[i].slots { n += 1; if s.name is .Some(name) { held.insert(name.clone(), (n * 31) % 60) } }
+        l.tabs.insert(layouts[i].tab.clone(), book.Tab { items: held.clone(), when: 1000000.0 - (i * i * 2500).to_f64() })
+        if held.len() > 3 { held.insert(held.keys_view()[2].clone(), 1) }
+        l.base.insert(layouts[i].tab.clone(), move held)
+    }
+    for i in 0..60u64 {
+        let values: Map<str, f64> = Map.new()
+        values.insert("Currency", 14.0 + (i.to_f64() / 6.0) + ((i * i) % 7).to_f64() / 3.0)
+        l.points.push(book.Point { when: 1000000.0 - (60 - i).to_f64() * 3900.0, values, exalted: 380.0, chaos: 12.5 })
+    }
+    t.leagues.insert(b.league.clone(), move l)
+    t
+}
+
+/// What Python's Image.open(…).convert("RGB") gives.
+fn picture(file: str) -> eyes.Shot needs { std.sys.Fs } {
+    let img = image.decode((std.sys.Fs.read(file) catch { _ => [] }).view_of(), image.Caps.default()) catch { _ => image.Image { w: 1, h: 1, pixels: [0, 0, 0, 0] } }
+    let out = eyes.Shot.new(img.w.to_u64(), img.h.to_u64(), .Rgb)
+    for i in 0..(img.w * img.h).to_u64() { for c in 0..3u64 { out.bytes[i * 3 + c] = img.pixels[i * 4 + c] } }
+    out
+}
+
+/// Everything a window can show, put together by the same functions that the program uses.
+fn fill(mut s: State, folder: str, what: str, file: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, eyes.BadData, book.Unreadable } {
+    let eye = eyes.Eyes.load(folder)?
+    let layouts = eyes.layouts_from(std.sys.Fs.read_text("$folder/layouts.json")?)?
+    let b = prices(layouts)
+    let kept = tracker(layouts, b)
+    let shop = app.shop.Shop { shelf: trade.Shelf { path: "", rows: [] }, now: 1000000.0 }
+    shop.uniques.insert("Atziri's Acuity", (12.0, 12.0, 25))
+    shop.uniques.insert("Mageblood", (310.0, 420.0, 1204))
+    shop.book = .Some(b)
+    let about = std.json.decode<Map<str, str>>(std.sys.Fs.read_text("$folder/about.json")?) catch { _ => Map.new() }
+    let known = app.hud.Known { layouts: layouts.view_of(), shop, tracker: kept, about, zone: 3600 }
+    if what.starts_with("tracker") {
+        let _ = s.tracker.on(.Range { at: if what == "tracker" { 3 } else { 0 } })
+        let _ = s.tracker.on(.List { changed: what != "tracker" })
+        if what == "tracker" { let _ = s.tracker.on(.Point { x: .Some(400.0) }) }
+        if what == "tracker3" { let _ = s.tracker.on(.Clear) }
+        if what == "tracker4" { kept.leagues.insert("Runes of Aldur", book.League {}) }
+        s.tracker.show_now(kept, "Runes of Aldur", "exalted", 1000000.0, layouts)
+        return
+    }
+    let shot = picture(file)
+    let game = win.Rect { x: 0, y: 0, w: 1920, h: 1080 }
+    s.hud.choice.league = "Runes of Aldur"
+    s.hud.choice.unit = if what == "chaos" { "chaos" } else { "exalted" }
+    s.hud.choice.overall = what != "bare"
+    s.hud.rect = .Some(game)
+    match what {
+        "core" | "dark" | "full" => {
+            s.hud.choice.run_paid = what == "core"
+            s.hud.on_crystals(eyes.Stock { crystals: match what { "core" => 15, "dark" => 2, _ => 60 }, limit: 60, paid: .None })
+        }
+        "vault" => {
+            s.hud.on_console_open(true)
+            for n in ["", "Mageblood", "Unknown Thing", "Atziri's Acuity"] { s.hud.on_vault(n, shop) }
+        }
+        "map" => {
+            let table = eyes.table(folder)?
+            let marks: Vec<eyes.Mark> = [eyes.Mark { kind: "boss", open: true, x: 900.0, y: 500.0, r: 14.0 }, eyes.Mark { kind: "boss", open: true, x: 1200.0, y: 640.0, r: 14.0 }, eyes.Mark { kind: "boss", open: false, x: 700.0, y: 640.0, r: 14.0 }]
+            let _ = s.hud.on_map(.Some(eyes.Found { act: .Some(3), marks }), table, book.bonuses(folder)?, .None)
+        }
+        "items" => {
+            let all: Vec<app.frame.Drawn> = []
+            let step = craft.Step { kind: "chaos", title: "Use a Chaos Orb", items: ["Chaos Orb"], chance: 0.087 }
+            for i in 0..4u64 {
+                let f = app.frame.Frame.new()
+                let places: Vec<(f64, f64, f64, f64)> = [(1300.0, 620.0, 52.65, 105.3), (1420.0, 700.0, 105.3, 105.3), (1600.0, 640.0, 52.65, 52.65), (1740.0, 620.0, 105.3, 157.95)]
+                let p = places[i]
+                let plan = craft.Plan { item: items.Item { cls: "Rings", rarity: "Rare", name: "x", base: "y" }, steps: [step.clone()], done: i == 1, trouble: if i == 3 { "no" } else { "" } }
+                f.put(.Some(app.frame.Spot { game, at: eyes.Rect { x: p.0, y: p.1, w: p.2, h: p.3 }, look: [] }), true, .Some(plan), true)
+                f.quiet = false
+                f.faint = i == 2
+                f.add(mut all)
+            }
+            s.hud.items = app.frame.window(move all)
+        }
+        _ => {
+            let r = eyes.StashReader.new()
+            let hover: Option<(f64, f64)> = if what == "plain" || what == "bare" { .None } else { .Some((264.0, 240.0)) }
+            let state = r.look(mut eye, shot.picture(), eyes.scale_for(1080), hover)
+            state = r.look(mut eye, shot.picture(), eyes.scale_for(1080), hover)
+            s.hud.on_stash(move state, known)
+        }
+    }
+    s.icons.drawn.insert(app.hud.CORE_PICTURE.clone(), app.hud.squared(std.sys.Fs.read("$folder/core.png")?.view_of(), 88) ?? [])
+    for n in ["Mageblood", "Atziri's Acuity"] { if (trade.picture(folder, n) catch { _ => Option<Vec<u8>>.None }) is .Some(bytes) { s.icons.drawn.insert(n.clone(), app.hud.squared(bytes.view_of(), 68) ?? []) } }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost } {
+        let args = std.os.args()
+        let what = if args.len() > 1 { args[1].clone() } else { "stash" }
+        let s = State { hud: app.hud.Hud.new(), icons: app.icons.Icons.open(args[0]) }
+        fill(mut s, args[0], what, if args.len() > 2 { args[2] } else { "" }) catch { _ => { std.sys.Stdio.eprintln("the data could not be read"); return 1 } }
+        let seen = s.hud.panes()
+        for w in seen { std.sys.Stdio.eprintln("$w") }
+        let pane = match what { "bar" | "bare" | "chaos" => app.hud.Pane.Bar, "button" => app.hud.Pane.Stashes, "core" | "dark" | "full" | "vault" => app.hud.Pane.Aside, "map" => app.hud.Pane.Map, "items" => app.hud.Pane.Items, _ => app.hud.Pane.Stash }
+        let at = win.Rect { x: 0, y: 0, w: 10, h: 10 }
+        for w in seen { if w.pane == pane { at = w.at } }
+        let tracks = what.starts_with("tracker")
+        let r = ui.app.Runner.open<app.Win, app.Msg>()
+        defer r.close()
+        let turns: u64 = 0
+        let size = ui.Size.new(at.w.to_f32(), at.h.to_f32())
+        while r.next(mut s, { _s, mut sh =>
+            if tracks { sh.window_with(.Hud, "Stash tracker", ui.app.WindowSpec { kind: .FloatingPanel { size: ui.Size.new(app.tracker.WIDE, app.tracker.TALL) }, capacity: app.tracker.NODES }) }
+            else { sh.window_with(.Hud, "Overlay", ui.app.WindowSpec { kind: .OverlayHud { size }, capacity: 512 }) }
+        }, { _w, s, mut v =>
+            if tracks { s.tracker.draw(still, mut v) } else { app.hud.draw(s.hud, pane, 1.0, s.pics, quiet, mut v) }
+        }, { mut _s, move _m, mut _c => () }) {
+            app.icons.give(mut r, .Hud, s.hud.pictures(pane), s.icons, mut s.pics)
+            turns += 1
+            if turns > 12 { r.request_quit() }
+        }
+        0
+    }
+}

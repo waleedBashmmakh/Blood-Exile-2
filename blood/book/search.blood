@@ -1,0 +1,258 @@
+/// The search over everything on the sheet: about 5,000 rows, topics and items.
+///
+/// All texts stand in small letters behind each other in one long text. A search runs through it once for
+/// the longest word and looks at the other words only where that one is.
+namespace book
+
+const EXTRA: u32 = 0xFFFF_FFFF          // the hit is one of the rows that were handed in
+
+/// What an entry stands for: an item itself, a topic (a part of a page), or a row on a page.
+@derive(Copy)
+priv enum Where { Item { at: u32 }, Topic { page: u32, part: u32 }, Row { page: u32, part: u32, block: u32, row: u32 } }
+
+@derive(Copy)
+priv struct Entry {
+    at: Where
+    /// its place in `GROUPS`
+    group: u32
+    title: u64              // where its title starts in `titles`,
+    title_end: u64
+    text: u64               // and all its words in `texts`
+    text_end: u64
+    /// The first entry with the same title and text; only one of them is found.
+    same: u32
+}
+
+priv struct Index {
+    titles: std.bytes.Bytes
+    texts: std.bytes.Bytes
+    entries: Vec<Entry>
+    /// title in small letters -> the first entries with it, one for each text
+    by_title: Map<str, Vec<u32>>
+}
+
+@derive(Copy)
+priv struct Hit { rank: u64, long: u64, entry: u32, extra: u32 }
+
+/// One group of what was found: how many rows it has, and the best of them.
+pub struct Found { pub name: str, pub count: u64, pub rows: Vec<Row> }
+
+/// Rows that hold every word, the best first: the thing itself, then names that start with the words, then
+/// the rest. `extra`: rows that are not on a page, such as uniques. The rows are copies. `mut`: the first search
+/// after the start or a changed mark makes the index.
+pub fn Sheet.search(mut s: Sheet, words: str, extra: [Row] = [], limit: u64 = 80) -> Vec<Row> {
+    let found = s.ranked(words, extra)
+    [s.row_of(h, extra) for h in found.view_of()[0..std.num.min(limit, found.len())]]
+}
+
+/// What was typed, in groups; the group with the best row stands first. At most `most` rows are copied for each.
+pub fn Sheet.groups(mut s: Sheet, words: str, extra: [Row] = [], most: u64 = 200) -> Vec<Found> {
+    let found = s.ranked(words, extra)
+    let best: Vec<u64> = Vec.filled(GROUPS.len, std.u64.MAX)
+    let count: Vec<u64> = Vec.filled(GROUPS.len, 0)
+    let rows: Vec<Vec<Row>> = [[] for _ in 0..GROUPS.len]
+    for h in found {
+        let g = s.group_of(h, extra)
+        if count[g] == 0 { best[g] = std.num.min(h.rank, 3) }
+        if count[g] < most { rows[g].push(s.row_of(h, extra)) }
+        count[g] += 1
+    }
+    let order: Vec<u64> = [g for g in 0..GROUPS.len if count[g] > 0]
+    order.sort_by { a, b => best[a].cmp(best[b]) }
+    [Found { name: GROUPS[g].clone(), count: count[g], rows: std.mem.take(mut rows[g]) } for g in order]
+}
+
+/// Makes the index now, so that the first letter does not have to wait for it.
+pub fn Sheet.get_ready(mut s: Sheet) { if s.index is .None { s.index = .Some(s.make_index()) } }
+
+priv fn Sheet.ranked(mut s: Sheet, words: str, extra: [Row]) -> Vec<Hit> {
+    let parts = split_words(std.text.lower(words))
+    if parts.is_empty() { return [] }
+    s.get_ready()
+    let .Some(index) = s.index else { return [] }
+    let whole = std.text.join(parts, " ")
+    let pivot: u64 = 0
+    for i in 1..parts.len() { if parts[i].len() > parts[pivot].len() { pivot = i } }
+
+    let found: Vec<Hit> = []
+    let seen: Vec<bool> = Vec.filled(index.entries.len(), false)
+    let texts = index.texts.view_of()
+    let titles = index.titles.view_of()
+    let e: u64 = 0
+    let from: u64 = 0
+    while from < texts.len() {
+        let at = std.bytes.find(texts, from, texts.len(), parts[pivot])
+        if at == texts.len() { break }
+        while index.entries[e].text_end <= at { e += 1 }
+        let entry = index.entries[e]
+        from = entry.text_end
+        let text = texts[entry.text..entry.text_end]
+        if !seen[entry.same.to_u64()] && holds_all(text, parts, pivot) {
+            seen[entry.same.to_u64()] = true
+            let title = titles[entry.title..entry.title_end]
+            found.push(Hit { rank: rank(title, text, whole, parts), long: letter_count(title), entry: e.to_u32(), extra: EXTRA })
+        }
+    }
+    let more: Set<str> = Set.new()
+    for i in 0..extra.len() {
+        let r: view Row = extra[i]
+        let text = low_text(r)
+        if !holds_all(text, parts, parts.len()) { continue }
+        let title = std.text.lower(r.title)
+        let known = false
+        if index.by_title.get_view(title) is .Some(same) {
+            for n in same { if seen[n.to_u64()] && s.text_at(index.entries[n.to_u64()].at) == r.text { known = true } }
+        }
+        if known || !more.insert("$title\n${r.text}") { continue }
+        found.push(Hit { rank: rank(title, text, whole, parts), long: letters(title), entry: 0, extra: i.to_u32() })
+    }
+    found.sort_by { a, b => a.rank.cmp(b.rank).then(a.long.cmp(b.long)) }
+    found
+}
+
+/// How good a row fits, 0 is best.
+priv fn rank(title: [u8], text: [u8], whole: str, parts: [str]) -> u64 {
+    let w: [u8] = whole
+    if title == w { return 0 }
+    if title.starts_with(w) { return 1 }
+    if begins_a_word(title, whole) { return 2 }
+    if holds_all(title, parts, parts.len()) { return 3 }
+    if has(text, w) { 4 } else { 5 }
+}
+
+priv fn has(text: [u8], word: [u8]) -> bool { word.is_empty() || std.bytes.find(text, 0, text.len(), word) < text.len() }
+
+/// Whether every word is in the text; the one at `but` is known to be.
+priv fn holds_all(text: [u8], parts: [str], but: u64) -> bool {
+    for i in 0..parts.len() {
+        if i != but && !has(text, parts[i]) { return false }
+    }
+    true
+}
+
+/// Whether the words stand in the title where a word starts (`\b`), or where a sign follows a letter.
+priv fn begins_a_word(title: [u8], whole: str) -> bool {
+    let first = is_word(std.text.decode_char(whole, 0).c)
+    let at = std.bytes.find(title, 0, title.len(), whole)
+    while at < title.len() {
+        let back = at
+        while back > 0 {
+            back -= 1
+            if title[back] & 0xC0 != 0x80 { break }
+        }
+        let after_word = at > 0 && is_word(std.text.decode_char(std.text.from_utf8_lossy(title[back..at]), 0).c)
+        if after_word != first { return true }
+        at = std.bytes.find(title, at + 1, title.len(), whole)
+    }
+    false
+}
+
+priv fn letter_count(title: [u8]) -> u64 {
+    let n: u64 = 0
+    for b in title { if b & 0xC0 != 0x80 { n += 1 } }
+    n
+}
+
+/// All words of a row in small letters, without the braces around items; for a boss with all the guide says about it.
+priv fn low_text(r: Row) -> str {
+    if r.is_boss() {
+        let all = "${r.title} ${r.text} ${r.under} "
+        for i in 0..r.rows.len() {
+            if i > 0 { all.push(" ") }
+            all.push(low_text(r.rows[i]))
+        }
+        return std.text.lower(all)
+    }
+    std.text.lower("${r.title} ${r.text} ${r.value} ${r.tag} ${r.under}").replace("{", "").replace("}", "")
+}
+
+// ---------- the index ----------
+/// Everything that can be found: all items (those on a page first), the topics, and what is on them.
+priv fn Sheet.make_index(s: Sheet) -> Index {
+    let x = Index { titles: std.bytes.Bytes.new(), texts: std.bytes.Bytes.new(), entries: [], by_title: Map.new() }
+    let shown: Set<str> = Set.new()
+    let pages = s.pages.values_view()
+    let rest: Vec<(Where, u32)> = []
+    for p in 0..pages.len() {
+        let page: view Page = pages[p]
+        let topic = page.group != "-" || any(["worth", "craft", "keys", "supplies", "keystones", "words"], page.id)
+        if topic { for k in 0..page.parts.len() { rest.push((.Topic { page: p.to_u32(), part: k.to_u32() }, group_number("Mechanics"))) } }
+        for k in 0..page.parts.len() {
+            for b in 0..page.parts[k].blocks.len() {
+                for i in 0..page.parts[k].blocks[b].rows.len() {
+                    let r: view Row = page.parts[k].blocks[b].rows[i]
+                    if r.head || (r.title.is_empty() && letters(r.text) <= 20) { continue }
+                    let at = Where.Row { page: p.to_u32(), part: k.to_u32(), block: b.to_u32(), row: i.to_u32() }
+                    if r.kind != "Items" { rest.push((at, group_number(r.kind))) } else if shown.insert(r.title.clone()) { s.enter(mut x, at, group_number("Items")) }
+                }
+            }
+        }
+    }
+    let names = s.facts.items.keys_view()
+    for i in 0..names.len() { if !shown.contains(names[i]) { s.enter(mut x, .Item { at: i.to_u32() }, group_number("Items")) } }
+    for e in rest { s.enter(mut x, e.0, e.1) }
+    x
+}
+
+priv fn group_number(kind: str) -> u32 {
+    for i in 0..GROUPS.len { if GROUPS[i] == kind { return i.to_u32() } }
+    3
+}
+
+priv fn Sheet.enter(s: Sheet, mut x: Index, at: Where, group: u32) {
+    let n = x.entries.len().to_u32()
+    let made: Option<Row> = if at is .Row { .. } { .None } else { .Some(s.made(at)) }
+    let (title, words) = match made {
+        .Some(r) => (std.text.lower(r.title), low_text(r))
+        .None => match s.on_page(at) { .Some(r) => (std.text.lower(r.title), low_text(r)), .None => ("", "") }
+    }
+    let same = n
+    if x.by_title.get_view(title) is .Some(others) {
+        let text = s.text_at(at)
+        for o in others { if s.text_at(x.entries[o.to_u64()].at) == text { same = o } }
+    }
+    let a = x.titles.len()
+    x.titles.push_str(title)
+    let b = x.texts.len()
+    x.texts.push_str(words)
+    x.entries.push(Entry { at, group, title: a, title_end: x.titles.len(), text: b, text_end: x.texts.len(), same })
+    x.texts.push_byte('\n')                 // no word goes from one entry into the next
+    if same == n { x.by_title.push_entry(move title, n) }
+}
+
+/// The row on a page that an entry stands for.
+priv fn Sheet.on_page(s: Sheet, at: Where) -> Option<view Row> from { s } {
+    let .Row { page, part, block, row } = at else { return .None }
+    let pages = s.pages.values_view()
+    .Some(pages[page.to_u64()].row(part.to_u64(), block.to_u64(), row.to_u64()))
+}
+
+/// The row for an entry that has none on a page.
+priv fn Sheet.made(s: Sheet, at: Where) -> Row {
+    match at {
+        .Item { at: i } => s.item(s.facts.items.keys_view()[i.to_u64()])
+        .Topic { page, part } => {
+            let p: view Page = s.pages.values_view()[page.to_u64()]
+            let q: view Part = p.parts[part.to_u64()]
+            let about: Vec<str> = []
+            if part == 0 && !p.about.is_empty() { about.push(p.about.clone()) }
+            if !q.about.is_empty() { about.push(q.about.clone()) }
+            Row { title: if part == 0 { p.title.clone() } else if q.title.is_empty() { p.title.clone() } else { "${p.title}: ${q.title}" }, text: std.text.join(about, " ")
+                go: if part == 0 { p.id.clone() } else { "${p.id}/${q.title}" }, sign: "topic", pic: p.pic.clone() }
+        }
+        .Row { .. } => match s.on_page(at) { .Some(r) => r.to_owned(), .None => Row { title: "" } }
+    }
+}
+
+priv fn Sheet.text_at(s: Sheet, at: Where) -> str { match s.on_page(at) { .Some(r) => r.text.clone(), .None => s.made(at).text } }
+
+priv fn Sheet.row_of(s: Sheet, h: Hit, extra: [Row]) -> Row {
+    if h.extra != EXTRA { return extra[h.extra.to_u64()].clone() }
+    let .Some(x) = s.index else { return Row { title: "" } }
+    s.made(x.entries[h.entry.to_u64()].at)
+}
+
+priv fn Sheet.group_of(s: Sheet, h: Hit, extra: [Row]) -> u64 {
+    if h.extra != EXTRA { return group_number(extra[h.extra.to_u64()].kind).to_u64() }
+    match s.index { .Some(x) => x.entries[h.entry.to_u64()].group.to_u64(), .None => 0 }
+}

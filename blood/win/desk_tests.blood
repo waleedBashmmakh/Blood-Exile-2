@@ -1,0 +1,214 @@
+namespace win
+
+/// The hidden window, deaf to the real clipboard: somebody may copy things while the tests run.
+priv fn quiet_desk() -> Desk needs { Os } fails { Failed } {
+    let d = Desk.open()?
+    let _ = Os.unlisten(d.hwnd)
+    d
+}
+
+/// How long something took, in milliseconds.
+priv fn since(start: u64) -> u64 { (std.perf.now_ns() - start) / 1_000_000 }
+
+test "messages of Windows become events, in their order" {
+    provide { Windows } {
+        let d = quiet_desk()?
+        assert d.next().is_none()
+        let _ = Os.post(d.hwnd, 0x0312, 7, 0)                   // Ctrl+Alt+G
+        let _ = Os.post(d.hwnd, 0x0312, 99, 0)                  // no key of ours
+        let _ = Os.post(d.hwnd, 0x031D, 0, 0)                   // the clipboard, three times
+        let _ = Os.post(d.hwnd, 0x031D, 0, 0)
+        let _ = Os.post(d.hwnd, 0x031D, 0, 0)
+        let _ = Os.post(d.hwnd, 0x0312, 12, 0)
+        let _ = Os.post(d.hwnd, 0x0312, 12, 0)                  // pressed twice is twice
+        let _ = Os.post(d.hwnd, MSG_TRAY, 0, 0x10000 | 0x0400)
+        let _ = Os.post(d.hwnd, MSG_TRAY, 0, 0x10000 | 0x0405)
+        let _ = Os.post(d.hwnd, MSG_TRAY, 0, 0x10000 | 0x0200)  // the mouse only passes over the icon
+        let _ = Os.post(d.hwnd, MSG_MENU, 31, 0)
+        let _ = Os.post(d.hwnd, MSG_MENU, 0, 0)                 // closed without a choice
+        let _ = Os.post(d.hwnd, 0x007E, 32, 0)
+        let _ = Os.post(d.hwnd, 0x001A, 0x2F, 0)
+        d.bell().ring()
+        let got: Vec<Event> = []
+        while d.next() is .Some(e) { got.push(e.clone()) }
+        let want: Vec<Event> = [.Hit { what: "sheet" }, .Copied, .Hit { what: "ask" }, .Hit { what: "ask" }, .IconPressed, .MessagePressed,
+            .Picked { id: 31 }, .Screens, .Rang]
+        assert got == want
+        d.close()
+    }
+}
+
+test "a lost taskbar does not bring an icon that nobody wanted" {
+    provide { Windows } {
+        let d = quiet_desk()?
+        let taskbar = Os.message_number(wide("TaskbarCreated"))
+        assert taskbar >= 0xC000 && event_of(taskbar, 0, 0, taskbar) == .Some(.IconLost)
+        let _ = Os.send(d.hwnd, taskbar, 0, 0)
+        assert d.next().is_none() && !d.shown
+        d.close()
+    }
+}
+
+test "where the menu was asked for, also left of the main screen" {
+    let at = (0xFB50u64) | (0x0123u64 << 16)        // x = -1200, y = 291
+    assert event_of(MSG_TRAY, at, 0x1007B, 0) == .Some(.MenuWanted { x: -1200, y: 291 })
+    assert event_of(0x001A, 0, 0, 0).is_none() && event_of(0, 0, 0, 0).is_none()
+}
+
+test "waiting ends with an event and sleeps without one" {
+    provide { Windows } {
+        let d = quiet_desk()?
+        d.wait_alone(0)
+        let start = std.perf.now_ns()
+        d.wait(60)
+        assert since(start) >= 45
+        let _ = Os.post(d.hwnd, 0x0312, 1, 0)
+        start = std.perf.now_ns()
+        d.wait(3000)
+        assert d.next() == .Some(.Hit { what: "unit" })
+        let _ = Os.send(d.hwnd, 0x0312, 1, 0)       // arrived already, as when the user interface handed it out
+        d.wait(3000)
+        assert since(start) < 1000 && d.next() == .Some(.Hit { what: "unit" })
+        d.close()
+    }
+}
+
+test "an event that comes just before the user interface sleeps ends that sleep" {
+    provide { Windows } {
+        let d = quiet_desk()?
+        let _ = Os.send(d.hwnd, 0x0312, 3, 0)
+        let start = std.perf.now_ns()
+        let _ = Os.wait_for_message(0, 0, 3000, 0x04FF, 0x0004)     // the call with which `ui` sleeps
+        assert since(start) < 1000
+        assert d.next() == .Some(.Hit { what: "planner" })
+        d.wait_alone(0)                                             // what else came to this thread meanwhile
+        start = std.perf.now_ns()
+        d.wait(60)                                                  // and the timer is gone afterwards
+        assert since(start) >= 45
+        d.close()
+    }
+}
+
+test "messages for others do not keep a thread without a user interface awake" {
+    provide { Windows } {
+        let d = quiet_desk()?
+        let slept: u64 = 0
+        let second = try quiet_desk()
+        if move second is .Ok(other) {
+            let _ = Os.post(other.hwnd, 0x8123, 0, 0)       // stands for the helpers of Windows
+            d.wait_alone(1000)
+            let start = std.perf.now_ns()
+            d.wait_alone(60)
+            slept = since(start)
+            other.close()
+        }
+        d.close()
+        assert slept >= 45
+    }
+}
+
+priv fn ring_soon(b: Bell) needs { Os } {
+    Os.sleep(40)
+    b.ring()
+}
+
+test "another thread rings the bell" {
+    provide { Windows } {
+        let d = quiet_desk()?
+        let start = std.perf.now_ns()
+        let t = std.sys.Thread.spawn(d.bell(), std.sys.Thread.Options { stack_bytes: .Some(262144) }, { move b => ring_soon(b) })
+        d.wait(3000)
+        assert t.is_ok() && since(start) >= 30 && since(start) < 1500
+        if move t is .Ok(running) { std.sys.Thread.join(move running) }
+        assert d.next() == .Some(.Rang) && d.next().is_none()
+        d.close()
+    }
+}
+
+priv fn title(menu: u64, at: u32) -> str needs { Os } {
+    let to: [u16; 64] = [0; 64]
+    let _ = Os.menu_text(menu, at, mut to, 64, 0x400)
+    narrow(to)
+}
+
+test "the menu as Windows has it" {
+    provide { Windows } {
+        let m = Menu.new()
+        assert m.is_empty()
+        m.add(1, "Cheat sheet\tCtrl+Alt+G")
+        m.line()
+        m.tick(2, "Labels", true)
+        m.tick(3, "Sounds & music", false)
+        m.open("Unit")
+        m.choice(4, "Divine", false)
+        m.choice(5, "Exalted \u{2264}", true)
+        m.open("Deeper")
+        m.add(6, "x")
+        m.close()
+        m.close()
+        m.close()                       // one too many does no harm
+        m.add(7, "Quit")
+        let menu = make_menu(m.rows)
+        assert Os.menu_count(menu) == 6
+        assert title(menu, 0) == "Cheat sheet\tCtrl+Alt+G" && Os.menu_id(menu, 0) == 1
+        assert Os.menu_state(menu, 1, 0x400) & 0x800 != 0
+        assert Os.menu_state(menu, 2, 0x400) & 0x08 != 0 && Os.menu_id(menu, 2) == 2
+        assert Os.menu_state(menu, 3, 0x400) & 0x08 == 0 && title(menu, 3) == "Sounds & music"
+        let unit = Os.sub_menu(menu, 4)
+        assert title(menu, 4) == "Unit" && Os.menu_count(unit) == 3
+        assert Os.menu_state(unit, 0, 0x400) & 0x208 == 0
+        assert Os.menu_state(unit, 1, 0x400) & 0x208 == 0x208 && title(unit, 1) == "Exalted \u{2264}"
+        assert Os.menu_id(Os.sub_menu(unit, 2), 0) == 6
+        assert title(menu, 5) == "Quit" && Os.menu_id(menu, 5) == 7
+        let _ = Os.destroy_menu(menu)
+    }
+}
+
+test "Windows takes a window out of pictures" {
+    provide { Windows } {
+        let d = quiet_desk()?
+        let hidden = hide_from_capture(d.hwnd, false)
+        let seen = hide_from_capture(d.hwnd, true)
+        let nobody = hide_from_capture(0, false)
+        d.close()
+        assert hidden && seen && !nobody
+    }
+}
+
+test "what the tray is told" {
+    provide { Windows } {
+        let d = quiet_desk()?
+        d.tip = "PoE2 Stash Overlay"
+        let t = tray_data(d, 0x87)
+        assert t.size == 976 && t.hwnd == d.hwnd && t.message == MSG_TRAY && t.flags == 0x87 && narrow(t.tip) == "PoE2 Stash Overlay"
+        let small: [u16; 5] = [9; 5]
+        fill(mut small, "abc\u{1F600}")         // half a letter would be left at the end
+        assert narrow(small) == "abc"
+        fill(mut small, "abcdefgh")
+        assert narrow(small) == "abcd"
+        d.close()
+    }
+}
+
+priv extern service Paint { fn draw_icon(dc: u64, x: i32, y: i32, icon: u64, w: i32, h: i32, step: u32, brush: u64, how: u32) -> i32 = "DrawIconEx" }
+
+test "an icon has the colours it was given" {
+    provide { Windows, Paint } {
+        let rgba: Vec<u8> = []
+        for y in 0..16 { for x in 0..16 { rgba.push_bytes([(x * 16).to_u8(), (y * 16).to_u8(), 200, if x == 15 { 0 } else { 255 }]) } }
+        let icon = icon_of(rgba, 16, 16)
+        assert icon != 0
+        let c = Canvas {}
+        assert fit_canvas(mut c, 16, 16) && Paint.draw_icon(c.dc, 0, 0, icon, 16, 16, 0, 0, 3) != 0
+        let p = Picture {}
+        read_canvas(mut c, 16, 16, mut p)
+        for y in 0..16 { for x in 0..15 {
+            let at = (y * 16 + x) * 3
+            assert p.rgb[at] == (x * 16).to_u8() && p.rgb[at + 1] == (y * 16).to_u8() && p.rgb[at + 2] == 200
+        } }
+        assert p.rgb[45] == 0 && p.rgb[47] == 0         // nothing where alpha is 0
+        drop_canvas(c)
+        let _ = Os.destroy_icon(icon)
+        assert icon_of(rgba, 16, 15) == 0 && icon_of([], 0, 0) == 0
+    }
+}

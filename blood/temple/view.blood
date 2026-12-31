@@ -1,0 +1,241 @@
+/// What is drawn over the Temple Console, and where: `TempleView`, `TempleBar` and the place of `Planner` from
+/// `overlay.py`, as plain data. `draw.blood` paints it.
+///
+/// All sizes are the screen's pixels and come from `wide`, the console's width, and `s`, `eyes.scale_for` of its height.
+/// (0, 0) is the console's upper left corner.
+namespace temple.view
+
+/// The colours of `app.look` by name, and two of the planner's own: teal for the way to the boss, blue for a better room.
+@derive(Copy, Eq, Show)
+pub enum Tone { Bright, Text, Soft, Dim, Live, Warn, Teal, Blue }
+
+@derive(Eq, Show)
+pub struct Line { pub words: str, pub tone: Tone }
+
+/// What the game prints on the cards, by the solver's name for the room.
+pub fn card(name: str) -> str {
+    match name {
+        "Garrison" => "Guardhouse"
+        "Commander" => "Commander's Chamber"
+        "Armoury" => "Depot"
+        "Smithy" => "Bronzeworks"
+        "Generator" => "Dynamo"
+        "Spymaster" => "Spymaster's Study"
+        "Synthflesh Lab" => "Prosthetic Research"
+        "Flesh Surgeon" => "Surgeon's Ward"
+        "Alchemy Lab" => "Chamber of Souls"
+        "Thaumaturge" => "Thaumaturge's Laboratory"
+        "Golem Works" => "Workshop"
+        "Corruption Chamber" => "Crimson Hall"
+        "Treasure Vault" => "Sealed Vault"
+        "Currency Vault" => "Kishara's Vault"
+        "Lineage Gems Vault" => "Vault of Reverence"
+        "Augments Vault" => "Jiquani's Vault"
+        "Tablets Vault" => "Tablet Research Vault"
+        "Path" => "Halls"
+        _ => name.clone()
+    }
+}
+
+priv fn line(words: str, tone: Tone) -> Line { Line { words: words.clone(), tone } }
+
+pub fn title(a: temple.Answer) -> str {
+    if a.state is .Plan && !a.strategy.is_empty() { "Temple proposal · ${a.strategy}" } else { "Temple proposal" }
+}
+
+/// The list beside the board.
+pub fn lines(a: temple.Answer) -> Vec<Line> {
+    match a.state {
+        .Looking => return [line("Reading the temple…", .Dim)]
+        .Unclear => {
+            let tiles = ""
+            for k in 0..std.num.min<u64>(5, a.unclear.len()) {
+                if k > 0 { tiles.push(", ") }
+                tiles.push(a.unclear[k].split(" ")[0])
+            }
+            return [line("Can't read every tile", .Warn), line("Check: $tiles", .Text), line("Move the mouse off the board, or fix it in the planner.", .Dim)]
+        }
+        .Cards => return [line("No proposal yet", .Warn), line("Open the Room Cards list with ordinary cards in view.", .Dim)]
+        .Busy => return [line("The planner is waiting for you", .Warn), line(a.note, .Text)]
+        .None | .Changed | .Error => return [line("Can't read the temple here", .Warn), line("Keep the whole board in view.", .Dim)]
+        .Plan => ()
+    }
+    let out: Vec<Line> = []
+    if !a.steps.is_empty() { out.push(line("Place now", .Live)) }
+    for st in a.steps {
+        let done = a.placed.contains(st.i)
+        let sign = if done { "✓" } else { "${st.n}" }
+        out.push(line("$sign  ${card(st.name)}  →  ${st.at}", if done { .Dim } else { .Text }))
+    }
+    if out.is_empty() && a.notes.is_empty() { out.push(line("Nothing worth placing this turn", .Text)) }
+    for n in a.notes { out.push(line(n, .Dim)) }
+    if !a.later.is_empty() {
+        out.push(line("Then ${a.later.len()} more, the small circles on the board", .Bright))
+        out.push(line(needed(a.later), .Text))
+        out.push(line("Later steps depend on the cards you draw and the rooms you keep.", .Dim))
+    } else if a.more {
+        out.push(line("Working out the rest of the path…", .Dim))
+    } else if !a.route.is_empty() {
+        out.push(line("Teal is the way to the boss.", .Teal))
+    }
+    out
+}
+
+/// "3 Halls, 2 Depot": most first, and among equals the one that comes first in the plan.
+priv fn needed(later: [temple.Step]) -> str {
+    let names: Vec<str> = []
+    let counts: Vec<u64> = []
+    for st in later {
+        let name = card(st.name)
+        let k: u64 = 0
+        while k < names.len() && names[k] != name { k += 1 }
+        if k < names.len() {
+            counts[k] += 1
+        } else {
+            names.push(name)
+            counts.push(1)
+        }
+    }
+    let most: u64 = 0
+    for c in counts { most = std.num.max<u64>(most, c) }
+    let out = ""
+    for less in 0..most {
+        let c = most - less
+        for k in 0..names.len() {
+            if counts[k] != c { continue }
+            if !out.is_empty() { out.push(", ") }
+            out.push("$c ${names[k]}")
+        }
+    }
+    out
+}
+
+// ---------- the board ----------
+/// What is in a circle.
+@derive(Eq, Show)
+pub enum Inside {
+    /// a tile on the way to the boss
+    Nothing
+    /// a room that gets better
+    Up
+    /// a room to place: its picture in `temple/assets`, and its number in the plan
+    Room { icon: str, n: i64 }
+    /// a path to place, with the exits it needs
+    Path { arms: Vec<str>, n: i64 }
+}
+
+/// A dark disc with a coloured ring. x, y: its middle; r: to the middle of the ring; ring: how thick that is.
+@derive(Eq, Show)
+pub struct Circle { pub x: f64, pub y: f64, pub r: f64, pub ring: f64, pub tone: Tone, pub inside: Inside }
+
+/// The number beside a circle: where its left edge and the line it stands on are, and how tall its letters are.
+@derive(Copy, Eq, Show)
+pub struct Number { pub x: f64, pub y: f64, pub px: f64 }
+
+/// The whole proposed path on the console's own tiles, what lies on top last.
+pub fn circles(a: temple.Answer, wide: f64, s: f64) -> Vec<Circle> {
+    let out: Vec<Circle> = []
+    if !(a.state is .Plan) { return out }
+    let .Some(g) = a.geometry else { return out }
+    let k = wide / g.width
+    for i in a.route {
+        if a.steps.any({ st => st.i == i }) && !a.placed.contains(i) { continue }
+        let (x, y) = spot(g, k, i)
+        out.push(Circle { x, y, r: 6.0 * s, ring: 2.5 * s, tone: .Teal, inside: .Nothing })
+    }
+    for st in a.later { out.push(mark(st, spot(g, k, st.i), 15.5 * s, 1.3 * s, .Soft)) }
+    for st in a.steps {
+        if !a.placed.contains(st.i) { out.push(mark(st, spot(g, k, st.i), 18.0 * s, 2.6 * s, .Live)) }
+    }
+    for i in a.upgrades {
+        let (x, y) = spot(g, k, i)
+        // upper corner: a number may be below
+        out.push(Circle { x, y: y - g.dy * k * 0.82, r: 12.0 * s, ring: 2.0 * s, tone: .Blue, inside: .Up })
+    }
+    out
+}
+
+/// The lower half of the tile, so what is in the slot stays visible.
+priv fn spot(g: temple.Geometry, k: f64, i: i64) -> (f64, f64) {
+    let col = i % 9
+    let row = i / 9
+    (g.x * k + (col - row).to_f64() * (g.dx * k), g.y * k + ((col + row).to_f64() + 0.36) * (g.dy * k))
+}
+
+/// A small circle low in the tile with the room in it and its number beside it.
+priv fn mark(st: temple.Step, at: (f64, f64), r: f64, ring: f64, tone: Tone) -> Circle {
+    let (x, y) = at
+    let inside = if st.icon.is_empty() { Inside.Path { arms: st.arms.clone(), n: st.n } } else { Inside.Room { icon: st.icon.clone(), n: st.n } }
+    Circle { x: x - r * 0.45, y, r, ring, tone, inside }
+}
+
+/// How large the room's picture is, or the cross of a path.
+pub fn Circle.inner(c: Circle) -> f64 { c.r * 1.65 }
+
+pub fn Circle.number(c: Circle) -> Option<(i64, Number)> {
+    let n = match c.inside { .Room { n, .. } => n, .Path { n, .. } => n, .Nothing | .Up => return .None }
+    .Some((n, Number { x: c.x + c.r * 1.2, y: c.y + c.r * 0.36, px: letters(c.r * 0.95) }))
+}
+
+/// The end of a path's arm, from the middle of its circle.
+pub fn arm(name: str, size: f64) -> Option<(f64, f64)> {
+    let (x, y): (f64, f64) = match name { "ne" => (1.0, -1.0), "se" => (1.0, 1.0), "sw" => (-1.0, 1.0), "nw" => (-1.0, -1.0), _ => return .None }
+    .Some((x * size * 0.38, y * size * 0.32))
+}
+
+/// Letters are whole pixels tall, and never too small to read.
+pub fn letters(px: f64) -> f64 { std.num.max<f64>(9.0, std.f64.round_ties_even(px)) }
+
+/// The pictures this answer needs, each once.
+pub fn icons(a: temple.Answer) -> Vec<str> {
+    let out: Vec<str> = []
+    if !(a.state is .Plan) { return out }
+    for list in [a.later.view_of(), a.steps.view_of()] {
+        for st in list { if !st.icon.is_empty() && !out.contains(st.icon) { out.push(st.icon.clone()) } }
+    }
+    out
+}
+
+// ---------- places ----------
+@derive(Copy, Eq, Show)
+pub struct Place { pub x: f64, pub y: f64, pub w: f64, pub h: f64 }
+
+/// The list, on the empty right side of the console. h is without its lines: they are as tall as their words need, and
+/// `9 * s` more each.
+pub fn panel(wide: f64, s: f64) -> Place { Place { x: wide - 470.0 * s - 24.0 * s, y: 350.0 * s, w: 470.0 * s, h: 62.0 * s } }
+
+/// The three buttons above the list.
+pub fn bar(wide: f64, s: f64) -> Place { Place { x: wide - 494.0 * s, y: 300.0 * s, w: 470.0 * s, h: 42.0 * s } }
+
+@derive(Copy, Eq, Show)
+pub enum Press { Refresh, Planner, Toggle }
+
+@derive(Eq, Show)
+pub struct Button { pub press: Press, pub words: str, pub at: Place }
+
+/// shown: the proposal is drawn, so the last button hides it.
+pub fn buttons(b: Place, shown: bool) -> Vec<Button> {
+    let third = b.w / 3.0
+    let out: Vec<Button> = []
+    for (press, words) in [(Press.Refresh, "Refresh"), (Press.Planner, "Open planner"), (Press.Toggle, if shown { "Hide" } else { "Show" })] {
+        out.push(Button { press, words: words.clone(), at: Place { x: out.len().to_f64() * third + 2.0, y: 1.0, w: third - 4.0, h: b.h - 2.0 } })
+    }
+    out
+}
+
+/// The button at x of a bar `wide` across; the gaps belong to the buttons as well.
+pub fn button_at(x: f64, wide: f64) -> Press {
+    let n = x * 3.0 / wide
+    if n < 1.0 { .Refresh } else if n < 2.0 { .Planner } else { .Toggle }
+}
+
+/// Where the planner opens: over the middle of the game, or of the screen's free part when there is no game.
+pub fn planner(over: win.Rect) -> win.Rect {
+    let w = std.num.min<i64>(1400, over.w - 60)
+    let h = std.num.min<i64>(1050, over.h - 100)
+    // 15: its title bar
+    win.Rect { x: over.x + half(over.w - w), y: over.y + half(over.h - h) + 15, w, h }
+}
+
+/// Half, rounded down also below zero.
+priv fn half(n: i64) -> i64 { if n < 0 && n % 2 != 0 { n / 2 - 1 } else { n / 2 } }

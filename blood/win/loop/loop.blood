@@ -1,0 +1,169 @@
+/// How the main program waits for its windows and for everything from Windows at the same time. To copy from.
+///
+/// One thread has all windows, also the hidden one of `win.Desk`. A shortcut, a copy, the tray and the bell of another
+/// thread come as messages to that hidden window. Whoever sleeps on this thread, `Runner.next` or `Desk.wait`, is woken
+/// by any of them, so there is nothing to look after in between.
+///
+/// 1. `Runner.next` does one turn of the windows.
+/// 2. `Desk.next` gives what came from Windows meanwhile, until there is nothing more.
+/// 3. `Desk.wait` sleeps. With one window `Runner.next` would do that well enough. With several it sleeps at most 16
+///    milliseconds, which is 62 turns a second for nothing; so we sleep ourselves and tell it with `wake_now` not to.
+namespace win.loop
+
+@derive(Copy, Eq, Show)
+pub enum Win { Bar, Sheet }
+
+@derive(Copy, Eq)
+pub enum Msg { CloseSheet, Work, Quit }
+
+pub struct State {
+    pub sheet: bool = false
+    pub copies: u64 = 0
+    pub line: str = "Ctrl+Alt+G opens the sheet"
+    pub in_front: bool = false
+    pub work: bool = false
+    pub quit: bool = false
+}
+
+/// The longest sleep. A message to one of our windows can be handed out between two looks of the runner and then lies
+/// there without waking anybody; this is how late it can be at worst. Five short turns a second cost nothing.
+const LONGEST: u32 = 200
+
+fn shell(s: State, mut sh: ui.app.Shell<Win, Msg>) {
+    // `screen_share_private` is what `win.hide_from_capture` does, for windows of `ui`
+    sh.window_with(.Bar, "bar", ui.app.WindowSpec { kind: .OverlayHud { size: ui.Size.new(420.0, 40.0) }, screen_share_private: true })
+    if s.sheet {
+        sh.window_with(.Sheet, "sheet", ui.app.WindowSpec { kind: .FloatingPanel { size: ui.Size.new(500.0, 300.0) }, screen_share_private: true })
+        sh.on_close(.CloseSheet)
+    }
+}
+
+fn draw(id: Win, s: State, mut v: ui.View<Msg>) {
+    match id {
+        .Bar => v.label("${s.line} · ${s.copies}")
+        .Sheet => v.label("the sheet")
+    }
+}
+
+fn update(mut s: State, move m: Msg, mut _c: ui.Cmds<Msg>) {
+    match m {
+        .CloseSheet => s.sheet = false
+        .Work => s.work = true
+        .Quit => s.quit = true
+    }
+}
+
+/// What came from Windows. The part of the program that `App.hotkey`, `App.copied` and the tray's menu are in Python.
+fn happened(mut s: State, mut d: win.Desk, e: win.Event, results: std.sync.Channel<str>) needs { win.Windows } {
+    match e {
+        .Hit { what: "sheet" } => s.sheet = !s.sheet
+        .Hit { what: "ask" } => { let _ = win.copy_item() }       // the text comes a moment later, as `Copied`
+        .Hit { what } => s.line = what.clone()
+        .Copied => {
+            s.copies += 1
+            let lines = d.clipboard_text().lines()
+            s.line = if lines.is_empty() { "" } else { lines[0].clone() }
+        }
+        .Rang => {                                                  // one ring can stand for several results
+            let new: Vec<str> = []
+            let _ = results.drain(mut new)
+            for r in new { s.line = r.clone() }
+        }
+        .Picked { id: 1 } => s.sheet = !s.sheet
+        .Picked { id: 2 } => s.work = true
+        .Picked { id: 9 } => s.quit = true
+        _ => ()
+    }
+}
+
+/// How long the windows can do without a turn, in milliseconds. 0: one of them moves or has work, so the runner paces it.
+pub fn calm(mut r: ui.app.Runner<Win, Msg>, longest: u32) -> u32 {
+    let best = longest
+    for id in [Win.Bar, Win.Sheet] {
+        let .Some(at) = r.find_slot(id) else { continue }
+        if r.take_slot(at) is .Some(w) {
+            if w.session.has_work() || w.session.scene.wants_frame_now() { best = 0 }
+            if w.session.scene.next_deadline_ns() is .Some(due) {
+                let now = w.session.now_ns()
+                let left = if due > now { (due - now) / 1_000_000 } else { 0 }
+                if left < best.to_u64() { best = left.to_u32() }
+            }
+            r.restore_slot(at, move w)
+        }
+    }
+    best
+}
+
+/// Work that takes its time, on a thread of its own: leave the result, then ring.
+linear struct Job { bell: win.Bell, out: std.sync.Sink<str> }
+
+fn work(move j: Job) needs { win.Windows } {
+    win.calm_thread()
+    let eye = win.Eye.open()
+    let grey: Vec<u8> = Vec.filled<u8>(64 * 64, 0)
+    let found = if (try eye.read(grey, 64, 64)) is .Ok(lines) { lines.len() } else { 0 }
+    eye.close()
+    let Job { bell, out } = move j
+    let _ = out.send("$found lines")
+    out.release()
+    bell.ring()
+}
+
+pub fn main() -> u8 {
+    provide { win.Windows, ui.WindowHost } {
+        win.start()
+        try { run()?; 0 } catch { win.Failed { .. } => 1 }
+    }
+}
+
+fn run() needs { win.Windows, ui.WindowHost } fails { win.Failed } {
+    let desk = win.Desk.open()?
+    let results = std.sync.Channel.unbounded<str>()
+    let runner = ui.app.Runner.open<Win, Msg>()
+    let threads: Vec<std.sys.Thread<()>> = []
+    let menu = win.Menu.new()
+    menu.add(1, "Sheet\tCtrl+Alt+G")
+    menu.add(2, "Read something")
+    menu.line()
+    menu.add(9, "Quit")
+    desk.set_menu(move menu)
+    desk.keys.with_sheet(true)
+    desk.show_program_icon("loop")
+    let s = State {}
+    while runner.next(mut s, shell, draw, update) {
+        let front = win.game_rect().is_some()
+        if front != s.in_front {
+            s.in_front = front
+            desk.keys.claim(front)
+            desk.keys.ask(front)
+        }
+        let news = false
+        while desk.next() is .Some(e) {
+            happened(mut s, mut desk, e, results)
+            news = true
+        }
+        if s.work {
+            s.work = false
+            let job = Job { bell: desk.bell(), out: results.sink() }
+            match std.sys.Thread.spawn(move job, std.sys.Thread.Options {}, { move j => work(move j) }) {
+                .Ok(t) => threads.push(move t)
+                .Err(e) => work(move e.arg)
+            }
+        }
+        if s.quit { runner.request_quit() }
+        if news {                       // draw what is new at once
+            runner.invalidate_all()
+            runner.wake_now()
+            continue
+        }
+        let ms = calm(mut runner, LONGEST)
+        if ms > 0 {
+            desk.wait(ms)
+            runner.wake_now()
+        }
+    }
+    runner.close()
+    for t in move threads { std.sys.Thread.join(move t) }
+    results.release()
+    desk.close()
+}

@@ -1,0 +1,5 @@
+Package {
+    name: "live"
+    entry: "live.main"
+    deps: [Dep { name: "trade", allow_ffi: true }]
+}

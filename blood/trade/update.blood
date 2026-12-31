@@ -1,0 +1,128 @@
+/// Looks for a newer version, only in the GitHub repository the package was built in.
+///
+/// The build writes that address into the file UPDATE_FROM. A copy run from source has no such file and never asks. The
+/// question carries nothing about you or your PC beyond what any web request shows; nothing is counted or reported.
+/// `here` is the folder of the program (`…/app`), where Python takes the place of its own file.
+namespace trade
+
+/// Seconds between two looks.
+pub const EVERY: f64 = 86400.0
+/// An app.zip is a few MB.
+pub const LIMIT: u64 = 60_000_000
+
+/// A newer version. sha256: of the file, 64 hex digits.
+@derive(Eq, Show)
+pub struct Newer { pub version: str, pub url: str, pub sha256: str }
+
+pub fn version(here: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text(joined(here, "VERSION"))?.trim()
+}
+
+/// `owner/name`, or `.None` when this copy does not update itself.
+pub fn repository(here: str) -> Option<str> needs { std.sys.Fs } {
+    let name = (std.sys.Fs.read_text(joined(here, "UPDATE_FROM")) catch { _ => return .None }).trim()
+    let root = above(here) catch { _ => return .None }
+    let start = std.sys.Fs.stat(joined(root, "start.py")) catch { _ => return .None }
+    if last_part(here) == "app" && start.kind == .File && repo_name(name) { .Some(name) } else { .None }
+}
+
+/// Letters, digits, `_` and `-`, one slash, and points in the second part but not in front of it.
+priv fn repo_name(name: str) -> bool {
+    let parts = name.split("/")
+    if parts.len() != 2 || parts[0].is_empty() || parts[1].is_empty() || parts[1].byte(0) == '.' { return false }
+    for b in std.bytes.of_str(name) {
+        if !(std.text.is_ascii_alnum(b) || b == '_' || b == '-' || b == '.' || b == '/') { return false }
+    }
+    !parts[0].contains(".")
+}
+
+/// `v1.2.3` as numbers.
+priv fn numbered(text: str) -> Option<(u64, u64, u64)> {
+    let n: Vec<u64> = []
+    let digits: str = "${text[(if text.starts_with("v") { 1u64 } else { 0u64 })..text.len()]}"
+    for x in digits.split(".") {
+        if after_digits(x, 0) != x.len() { return .None }
+        n.push(std.num.parse_u64(x) catch { _ => return .None })
+    }
+    if n.len() == 3 { .Some((n[0], n[1], n[2])) } else { .None }
+}
+
+/// The part of GitHub's answer that matters, or `.None` if there is nothing newer. now: the version that runs.
+pub fn newer(release: std.json.Value, repo: str, now: str) -> Option<Newer> {
+    let tag = word(release, "tag_name")
+    let (.Some(there), .Some(here)) = (numbered(tag), numbered(now)) else { return .None }
+    if there.0 < here.0 || (there.0 == here.0 && (there.1 < here.1 || (there.1 == here.1 && there.2 <= here.2))) { return .None }
+    let url = "https://github.com/$repo/releases/download/$tag/app.zip"
+    for a in list(release, "assets") {
+        let digest = word(a, "digest")
+        if word(a, "browser_download_url") == url && digest.starts_with("sha256:") && digest.len() == 71 && std.enc.is_lower_hex(digest[7..digest.len()]) {
+            return .Some(Newer { version: "${there.0}.${there.1}.${there.2}", url, sha256: "${digest[7..digest.len()]}" })
+        }
+    }
+    .None
+}
+
+/// The newer version, or `.None`.
+pub fn check(here: str) -> Option<Newer> needs { Net, std.sys.Fs } fails { Offline, Wrong, std.sys.IoError, std.Malformed } {
+    let .Some(repo) = repository(here) else { return .None }
+    let r = Net.send(Request { url: "https://api.github.com/repos/$repo/releases/latest" })?
+    if r.status == 404 { return .None }                      // no release yet
+    if r.status != 200 { fail Wrong { why: "GitHub answered ${r.status}" } }
+    newer(r.json()?, repo, version(here)?)
+}
+
+priv fn fetch_file(url: str) -> Vec<u8> needs { Net } fails { Offline, Wrong } {
+    let r = Net.send(Request { url: url.clone(), seconds: 30, most: LIMIT })?
+    let to = r.header("Location")
+    if r.status >= 301 && r.status <= 308 && !to.is_empty() {                // GitHub keeps release files on its own file host
+        let at = std.url.parse_view(to) catch { std.Malformed { .. } => fail Wrong { why: "the download points away from GitHub" } }
+        if !std.text.eq_ignore_ascii_case(at.scheme, "https") || !std.text.lower(at.host).ends_with(".githubusercontent.com") { fail Wrong { why: "the download points away from GitHub" } }
+        r = Net.send(Request { url: to, seconds: 30, most: LIMIT })?
+    }
+    if r.status != 200 { fail Wrong { why: "GitHub answered ${r.status}" } }
+    if r.body.len() > LIMIT { fail Wrong { why: "the download is too large" } }
+    let Reply { body, .. } = move r
+    body
+}
+
+/// Whether a name of the zip stays inside the folder it is unpacked to. Stricter than Python, which allows `a/../b`.
+priv fn safe_name(name: str) -> bool {
+    if name.is_empty() { return false }
+    for b in std.bytes.of_str(name) { if b < 32 || b == ':' || b == '\\' || b == '<' || b == '>' || b == '"' || b == '|' || b == '?' || b == '*' { return false } }
+    let parts = name.split("/")
+    for i in 0..parts.len() {
+        if parts[i].is_empty() { if i + 1 == parts.len() && i > 0 { continue }; return false }
+        if parts[i].ends_with(".") || parts[i].ends_with(" ") { return false }
+    }
+    true
+}
+
+/// Checks the zip and puts it in root/app.new, where the starter picks it up.
+/// False when the new version needs the full package (other libraries).
+pub fn unpack(data: [u8], sha256: str, root: str) -> bool needs { std.sys.Fs } fails { Wrong, std.sys.IoError } {
+    if std.enc.hex_str(std.crypto.sha256(data)) != sha256 { fail Wrong { why: "the download is damaged" } }
+    let (part, new) = (joined(root, "app.part"), joined(root, "app.new"))
+    std.sys.Fs.remove_tree(part)?
+    std.sys.Fs.remove_tree(new)?
+    let files = files_in(data)?
+    let size: u64 = 0
+    for f in files {
+        if !safe_name(f.name) { fail Wrong { why: "the download holds a bad path" } }
+        size += f.size
+    }
+    if size > 4 * LIMIT { fail Wrong { why: "the download is too large" } }
+    if file_in(data, "requirements.txt")? != std.sys.Fs.read(joined(joined(root, "runtime"), "requirements.txt"))? { return false }
+    std.sys.Fs.make_dir_all(part)?
+    for f in files {
+        let to = joined(part, f.name)
+        if f.name.ends_with("/") { std.sys.Fs.make_dir_all(to)?; continue }
+        std.sys.Fs.make_dir_all(above(to) ?? part.clone())?
+        std.sys.Fs.write_atomic(to, unpacked(data, f)?)?
+    }
+    std.sys.Fs.rename(part, new)?
+    true
+}
+
+pub fn download(found: Newer, here: str) -> bool needs { Net, std.sys.Fs } fails { Offline, Wrong, std.sys.IoError, NotFound } {
+    unpack(fetch_file(found.url)?, found.sha256, above(here)?)?
+}

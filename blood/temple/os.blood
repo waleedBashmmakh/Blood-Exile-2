@@ -1,0 +1,74 @@
+/// The calls into Windows and into the web view, as they are. Nothing outside this package needs them.
+namespace temple
+
+/// All that a program has to provide to use this package, beside `win.Windows`.
+pub shareable extern service Web {
+    fn copy_out(@ptr mut to: [u8], from: u64, n: u64) = "RtlMoveMemory"
+    fn copy_units_out(@ptr mut to: [u16], from: u64, n: u64) = "RtlMoveMemory"
+    fn units_length(from: u64) -> u64 = "temple_units_length"
+
+    // finding and loading the web view
+    fn registry_text(root: u64, @ptr key: [u16], @ptr name: [u16], flags: u32, kind: u64, @ptr mut to: [u16], mut bytes: u32) -> u32 = "RegGetValueW"
+    fn load_library(@ptr path: [u16], file: u64, flags: u32) -> u64 = "LoadLibraryExW"
+    fn function(library: u64, @ptr name: [u8]) -> u64 = "GetProcAddress"
+    fn com_start(reserved: u64, kind: u32) -> u32 = "CoInitializeEx"
+    fn com_stop() = "CoUninitialize"
+
+    // the planner's window
+    fn show_window(hwnd: u64, how: i32) -> i32 = "ShowWindow"
+    fn place_window(hwnd: u64, after: i64, x: i32, y: i32, w: i32, h: i32, flags: u32) -> i32 = "SetWindowPos"
+    fn window_visible(hwnd: u64) -> i32 = "IsWindowVisible"
+    fn frame_size(mut r: win.Box4, style: u32, menu: i32, ex: u32) -> i32 = "AdjustWindowRectEx"
+    fn load_cursor(module: u64, name: u64) -> u64 = "LoadCursorW"
+    @c_symbol("temple_window_proc") fn window_proc() -> std.ffi.CFn<fn(u64, u32, u64, i64) -> i64>
+
+    // our own functions, see com.blood: only such ones may call functions of an object by their address
+    fn web_open(create: u64, @ptr store: [u16], room: u64) -> u32 = "temple_web_open"
+    fn web_run(web: u64, @ptr script: [u16]) -> u32 = "temple_web_run"
+    fn web_size(controller: u64, w: i32, h: i32) -> u32 = "temple_web_size"
+    fn web_focus(controller: u64) -> u32 = "temple_web_focus"
+    fn web_close(controller: u64, web: u64, env: u64) = "temple_web_close"
+    fn web_process(web: u64) -> u32 = "temple_web_process"
+}
+
+/// What only com.blood calls: memory and streams that the web view shares with us.
+priv shareable extern service Shared {
+    fn task_alloc(n: u64) -> u64 = "CoTaskMemAlloc"
+    fn task_free(p: u64) = "CoTaskMemFree"
+    fn move_units(to: u64, @ptr from: [u16], n: u64) = "RtlMoveMemory"
+    fn memory_stream(@ptr from: [u8], n: u32) -> u64 = "SHCreateMemStream"
+    fn file_stream(@ptr path: [u16], mode: u32, attributes: u32, create: i32, template: u64, mut out: u64) -> u32 = "SHCreateStreamOnFileEx"
+    // the functions that the web view calls
+    @c_symbol("temple_com_query") fn com_query() -> std.ffi.CFn<fn(u64, u64, u64) -> u32>
+    @c_symbol("temple_com_join") fn com_join() -> std.ffi.CFn<fn(u64) -> u32>
+    @c_symbol("temple_com_leave") fn com_leave() -> std.ffi.CFn<fn(u64) -> u32>
+    @c_symbol("temple_com_invoke") fn com_invoke() -> std.ffi.CFn<fn(u64, u64, u64) -> u32>
+    @c_symbol("temple_opt_words") fn opt_words() -> std.ffi.CFn<fn(u64, u64) -> u32>
+    @c_symbol("temple_opt_version") fn opt_version() -> std.ffi.CFn<fn(u64, u64) -> u32>
+    @c_symbol("temple_opt_scheme") fn opt_scheme() -> std.ffi.CFn<fn(u64, u64) -> u32>
+    @c_symbol("temple_opt_none") fn opt_none() -> std.ffi.CFn<fn(u64, u64) -> u32>
+    @c_symbol("temple_opt_no") fn opt_no() -> std.ffi.CFn<fn(u64, u64) -> u32>
+    @c_symbol("temple_opt_yes") fn opt_yes() -> std.ffi.CFn<fn(u64, u64) -> u32>
+    @c_symbol("temple_opt_put") fn opt_put() -> std.ffi.CFn<fn(u64, u64) -> u32>
+    @c_symbol("temple_opt_schemes") fn opt_schemes() -> std.ffi.CFn<fn(u64, u64, u64) -> u32>
+    @c_symbol("temple_opt_origins") fn opt_origins() -> std.ffi.CFn<fn(u64, u64, u64) -> u32>
+    @c_symbol("temple_opt_put_list") fn opt_put_list() -> std.ffi.CFn<fn(u64, u64, u64) -> u32>
+}
+
+/// Calls a function of an object by its address. All answer with 0 if it went well.
+priv shareable extern service Com {
+    @indirect fn plain(f: u64, this: u64) -> u32
+    @indirect fn query(f: u64, this: u64, @ptr iid: [u8], mut out: u64) -> u32
+    @indirect fn get(f: u64, this: u64, mut out: u64) -> u32
+    @indirect fn get_number(f: u64, this: u64, mut out: u32) -> u32
+    @indirect fn put(f: u64, this: u64, value: u64) -> u32
+    @indirect fn put_real(f: u64, this: u64, value: f64) -> u32
+    @indirect fn listen(f: u64, this: u64, handler: u64, mut token: u64) -> u32
+    @indirect fn with_text(f: u64, this: u64, @ptr text: [u16], more: u64) -> u32
+    @indirect fn filter(f: u64, this: u64, @ptr text: [u16], context: u32, sources: u32) -> u32
+    @indirect fn bounds(f: u64, this: u64, r: win.Box4) -> u32
+    @indirect fn controller(f: u64, this: u64, hwnd: u64, handler: u64) -> u32
+    @indirect fn response(f: u64, this: u64, content: u64, status: i32, @ptr reason: [u16], @ptr headers: [u16], mut out: u64) -> u32
+    @indirect fn create(f: u64, check: u32, kind: u32, store: u64, options: u64, handler: u64) -> u32
+    @indirect fn run(f: u64, this: u64, script: u64, handler: u64) -> u32
+}

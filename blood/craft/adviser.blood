@@ -1,0 +1,530 @@
+namespace craft
+
+/// A maker that was worked out, under the question it answers.
+struct Kept { id: u64, key: str, base: str, stamp: f64, maker: Maker }
+
+/// Keeps what was worked out, so that the next look at the same item is quick.
+pub struct Adviser {
+    /// so many makers are kept; a large one takes some 15 MB (Python: `MOST`)
+    pub most: u64 = 9
+    priv pools: Map<str, items.Pool> = Map.new()
+    /// the one not asked for longest first
+    priv kept: Vec<Kept> = []
+    priv next: u64 = 0
+    /// questions that are not asked again: what they need is not kept
+    priv aside: bool = false
+}
+
+pub fn Adviser.new() -> Adviser { Adviser {} }
+
+/// What a question is about, the same for all makers it takes.
+@derive(Copy)
+struct Question {
+    facts: view items.Facts
+    pool: view items.Pool
+    item: view items.Item
+    price: view Map<str, f64>
+    stamp: f64
+    base_cost: f64
+}
+
+/// Where an item stands: the maker for it, the state in it (-1: unknown), and the wishes that are there or that a Flux finishes.
+struct Look { maker: u64, node: i64, there: Map<u64, u64>, flux: Map<u64, u64> }
+
+/// What is special about the item at hand, for a maker of its own.
+struct Placed { special: Vec<Special>, dead: [i64; 2], crafted: bool, locked: Vec<u64>, junk: [i64; 2], des: i64 }
+
+/// The modifiers of a base. It is kept; `NotFound`: we do not know the base.
+pub fn Adviser.pool(mut a: Adviser, facts: items.Facts, base: str) -> view items.Pool fails { NotFound } {
+    if !a.pools.contains(base) { a.pools.insert(base.clone(), items.Pool.new(facts, base)?) }
+    let .Some(p) = a.pools.get_view(base) else { fail NotFound {} }
+    p
+}
+
+/// Forgets all that was worked out, to give the memory back.
+pub fn Adviser.clear(mut a: Adviser) {
+    a.kept = []
+    a.pools = Map.new()
+}
+
+/// Which modifier fills which wish: wish -> its place in `item.affixes`.
+pub fn Adviser.match(mut a: Adviser, facts: items.Facts, item: items.Item, goals: [items.Goal]) -> Map<u64, u64> fails { NotFound } {
+    matched(a.pool(facts, item.base)?, item, goals, []).0
+}
+
+/// (wish -> the modifier that fills it, wish -> the wrong element a Flux may turn into it)
+fn matched(pool: items.Pool, item: items.Item, goals: [items.Goal], turn: [Option<Turn>]) -> (Map<u64, u64>, Map<u64, u64>) {
+    let found: Map<u64, u64> = Map.new()
+    let flux: Map<u64, u64> = Map.new()
+    let left: Vec<u64> = [k for k in 0..item.affixes.len() if item.affixes[k].mod.is_some()]
+    let order: Vec<u64> = [i for i in 0..goals.len]
+    order.sort_by { (a: u64, b: u64) -> Ordering => goals[a].keys.len().cmp(goals[b].keys.len()) }
+    for i in order {
+        for n in 0..left.len() {
+            let k = left[n]
+            let .Some(x) = item.affixes[k].mod else { continue }
+            if goals[i].met_by(x, pool) {
+                found.insert(i, k)
+                left.retain { j => j != k }
+                break
+            }
+        }
+    }
+    for i in 0..turn.len {
+        let .Some(t) = turn[i] else { continue }
+        if found.contains(i) { continue }
+        for n in 0..left.len() {
+            let k = left[n]
+            let .Some(x) = item.affixes[k].mod else { continue }
+            if x.source != "roll" || item.affixes[k].kind == "fractured" || x.tier > goals[i].tier { continue }
+            let .Some(lad) = pool.ladder(x) else { continue }
+            let fits = false
+            for e in t.others { if pool.resistance(e) is .Some(r) { if r.key == lad.key { fits = true } } }
+            if fits {
+                flux.insert(i, k)
+                left.retain { j => j != k }
+                break
+            }
+        }
+    }
+    (move found, move flux)
+}
+
+fn is_crafted(item: items.Item, there: Map<u64, u64>) -> Option<u64> {
+    let keys = there.keys_view()
+    let at = there.values_view()
+    for n in 0..there.len() { if item.affixes[at[n]].crafted { return .Some(keys[n]) } }
+    .None
+}
+
+/// What is special about the item, and what is in the way on it. there: wish -> modifier.
+fn placed(pool: items.Pool, item: items.Item, goals: [items.Goal], there: Map<u64, u64>) -> Placed {
+    let most: i64 = if item.rarity == "Magic" { 1 } else { pool.most }
+    let out = Placed { special: [], dead: [0, 0], crafted: false, locked: [], junk: [0, 0], des: 0 }
+    let plain: Vec<Special> = []
+    for k in 0..item.affixes.len() {
+        let a = item.affixes[k]
+        if there.values_view().find_index({ x => x == k }) is .Some(n) {
+            if a.kind == "fractured" { out.locked.push(there.keys_view()[n]) }
+            if a.kind == "desecrated" && out.des == 0 { out.des = 1 }
+            continue
+        }
+        let side: u64 = if a.side == "prefix" { 0 } else if a.side == "suffix" { 1 } else if out.junk[0] + out.dead[0] >= most { 1 } else { 0 }
+        if a.kind == "fractured" {
+            out.dead[side] += 1
+            out.crafted = out.crafted || a.crafted
+            continue
+        }
+        out.junk[side] += 1
+        // any of several: a weak one stops only itself
+        let stops: Vec<u64> = []
+        if a.mod is .Some(x) {
+            for i in 0..goals.len {
+                if there.contains(i) || goals[i].keys.len() != 1 { continue }
+                let same = false
+                for l in goals[i].ladders(pool) {
+                    for y in l.mods { if overlap(x.family, y.family) { same = true } }
+                    for y in l.special { if overlap(x.family, y.family) { same = true } }
+                }
+                if same { stops.push(i) }
+            }
+        }
+        if a.kind == "desecrated" { out.des = if side == 0 { 2 } else { 3 } } else if a.crafted { out.special.push(Special { side, stops: move stops, crafted: true }) } else if stops.len() > 0 { plain.push(Special { side, stops: move stops, crafted: false }) }
+    }
+    for x in move plain { out.special.push(x) }         // the crafted ones first
+    out
+}
+
+fn same_goals(a: [items.Goal], b: [items.Goal]) -> bool {
+    if a.len != b.len { return false }
+    for i in 0..a.len { if a[i].tier != b[i].tier || a[i].keys != b[i].keys { return false } }
+    true
+}
+
+fn maker_of(kept: [Kept], id: u64) -> view Maker {
+    let at: u64 = 0
+    for k in 0..kept.len { if kept[k].id == id { at = k } }
+    kept[at].maker
+}
+
+/// The maker for a question, worked out or found again. Returns its id. own: what sets this item apart from a new base.
+fn Adviser.maker(mut a: Adviser, q: Question, goals: [items.Goal], click: f64, fresh: Option<f64>, own: Option<Placed>, here: Option<Here>, made: Option<u64>, stop: () -> bool) -> u64 fails { Stopped, Lost } {
+    let item = q.item
+    let special: Vec<Special> = []
+    let dead: [i64; 2] = [0, 0]
+    let crafted = false
+    let locked: Vec<u64> = []
+    if own is .Some(p) { special = p.special.clone(); dead = p.dead; crafted = p.crafted; locked = p.locked.clone() }
+    let key = "${std.text.fmt_f64_fixed_ties_even(fresh ?? 0.0, 3)}|${std.text.fmt_f64_fixed_ties_even(click, 3)}|${item.base}|${item.level}|${q.stamp}|${q.base_cost}|${dead[0]},${dead[1]},$crafted|$made"
+    for g in goals { key.push("|${g.tier}:${std.text.join(g.keys, "~")}") }
+    for i in locked { key.push("|locked $i") }
+    for x in special { key.push("|${x.side}${x.crafted}"); for i in x.stops { key.push(",$i") } }
+    if a.kept.find_index({ k => k.key == key }) is .Some(n) {
+        let id = a.kept[n].id
+        if !a.aside { if (try a.kept.remove(n)) is .Ok(k) { a.kept.push(move k) } }
+        return id
+    }
+    let m = Maker.new(q.pool, q.facts, item.level, goals, q.price, q.base_cost, dead, crafted, fresh, click)?
+    if m.trouble == "" {
+        m.solve(q.pool, q.facts, q.price, special, locked, here, made, false, stop)?
+        if q.price.get_cloned("Fracturing Orb") is .Some(orb) {
+            // it can only pay when the whole costs more than the orb
+            if dead[0] == 0 && dead[1] == 0 && locked.len() == 0 && orb < m.V[m.begin ?? m.zero] { m.solve(q.pool, q.facts, q.price, special, locked, here, made, true, stop)? }
+        }
+        m.let_go()
+    }
+    if !a.aside { while a.kept.len() >= a.most { let _ = a.kept.try_remove(0) } }
+    a.next += 1
+    a.kept.push(Kept { id: a.next, key: move key, base: item.base.clone(), stamp: q.stamp, maker: move m })
+    a.next
+}
+
+/// The maker for this item, the state in it, and the wishes a Flux finishes. Several readings are tried, the cheapest counts.
+fn Adviser.look(mut a: Adviser, q: Question, goals: [items.Goal], click: f64, keep: bool, stop: () -> bool) -> Look fails { Stopped, Lost } {
+    let item = q.item
+    let fresh = a.maker(q, goals, click, .None, .None, .None, .None, stop)?
+    let f = maker_of(a.kept, fresh)
+    if f.trouble != "" { return Look { maker: fresh, node: -1, there: Map.new(), flux: Map.new() } }
+    if item.rarity == "Normal" { return Look { maker: fresh, node: f.zero.to_i64(), there: Map.new(), flux: Map.new() } }
+    let new = q.base_cost + f.V[f.zero]
+    let cand = f.cand.clone()
+    let both = matched(q.pool, item, goals, f.turn)
+    let there = both.0.clone()
+    let flux = both.1.clone()
+    let best = Look { maker: fresh, node: -1, there: there.clone(), flux: Map.new() }
+    let least: Option<f64> = .None
+    for turned in [false, true] {
+        if turned && flux.len() == 0 { continue }
+        let have = there.clone()
+        let wrong: Option<u64> = .None
+        if turned {
+            for i in flux.keys_view() { if flux.get_cloned(i) is .Some(k) { have.insert(i, k) } }
+            wrong = .Some(flux.keys_view()[0])
+        }
+        let p = placed(q.pool, item, goals, have)
+        let made = is_crafted(item, have)
+        let odd = if made is .Some(i) { !cand.contains(i) } else { false }
+        let mask: u64 = 0
+        for i in have.keys_view() { mask |= 1u64 << i }
+        let here = Here { rare: item.rarity != "Magic", mask, junk: p.junk, des: p.des, made, special: p.special.len(), wrong }
+        let id = fresh
+        if keep || p.special.len() > 0 || p.dead[0] != 0 || p.dead[1] != 0 || p.crafted || p.locked.len() > 0 || odd {
+            // to keep an item, losing it has to hurt
+            id = a.maker(q, goals, click, .Some(if keep { new * 6.0 + 3000.0 } else { new }), .Some(move p), .Some(here.clone()), made, stop)?
+        }
+        let m = maker_of(a.kept, id)
+        let node = m.node(here)
+        if node < 0 { continue }
+        let cost = if node.to_u64() == m.done { 0.0 } else { m.V[node.to_u64()] }
+        if least is .Some(x) { if cost >= x { continue } }
+        least = .Some(cost)
+        best = Look { maker: id, node, there: there.clone(), flux: if turned { flux.clone() } else { Map.new() } }
+    }
+    best
+}
+
+// ---------- in words ----------
+/// What to do now, what comes after it, and all it takes. It can run in a task of its own: the adviser moves or is lent
+/// there, `stop` is asked now and then and true gives up (`Stopped`), and `early` gets the plan before the cheaper ways
+/// are looked for, which takes longest; clone what you keep of it.
+/// price: name -> Exalted Orbs; stamp: when these prices were loaded, 0: they are only usual ones.
+/// A question it cannot work out is no failure: `trouble` says so.
+pub fn Adviser.plan(mut a: Adviser, facts: items.Facts, item: items.Item, goals: [items.Goal], price: Map<str, f64>, stamp: f64, base_cost: f64, stop: () -> bool, early: Plan -> ()) -> Plan fails { Stopped } {
+    a.ask(facts, item, goals, price, stamp, base_cost, false, stop, early)?
+}
+
+/// Only the cheapest way, without other ways and cheaper wishes (Python: `plan` with a `stop` that is always true).
+pub fn Adviser.plan_first(mut a: Adviser, facts: items.Facts, item: items.Item, goals: [items.Goal], price: Map<str, f64>, stamp: f64, base_cost: f64) -> Plan {
+    a.ask(facts, item, goals, price, stamp, base_cost, true, { => false }, { _ => () }) catch { Stopped { .. } => Plan { item: item.clone() } }
+}
+
+fn Adviser.ask(mut a: Adviser, facts: items.Facts, item: items.Item, goals: [items.Goal], price: Map<str, f64>, stamp: f64, base_cost: f64, quick: bool, stop: () -> bool, early: Plan -> ()) -> Plan fails { Stopped } {
+    let p = Plan { item: item.clone(), goals: goals.to_vec(), base_cost }
+    let pools: Map<str, items.Pool> = std.mem.take(mut a.pools)         // lent to the question, and put back at the end
+    if !pools.contains(item.base) {
+        if (try items.Pool.new(facts, item.base)) is .Ok(x) { pools.insert(item.base.clone(), move x) }
+    }
+    let result: Result<(), Stopped> = .Ok(())
+    if pools.get_view(item.base) is .Some(pool) {
+        result = try a.answer(Question { facts, pool, item, price, stamp, base_cost }, goals, quick, stop, early, mut p)
+        a.aside = false
+    } else { p.trouble = LOST.clone() }
+    a.pools = move pools
+    if result is .Err(s) { fail Stopped { turn: s.turn } }
+    p
+}
+
+const LOST: str = "I could not work this one out. Try other wishes, or copy the item again."
+
+/// Fills the plan in; what the arithmetic has no place for becomes a sentence.
+fn Adviser.answer(mut a: Adviser, q: Question, goals: [items.Goal], quick: bool, stop: () -> bool, early: Plan -> (), mut p: Plan) fails { Stopped } {
+    try { a.fill(q, goals, quick, stop, early, mut p)? } catch {
+        Lost { why } => { p = Plan { item: q.item.to_owned(), goals: goals.to_vec(), base_cost: q.base_cost, trouble: LOST.clone(), notes: [move why] } }
+        _ => ?
+    }
+}
+
+/// Fills the plan in.
+fn Adviser.fill(mut a: Adviser, q: Question, goals: [items.Goal], quick: bool, stop: () -> bool, early: Plan -> (), mut p: Plan) fails { Stopped, Lost } {
+    let item = q.item
+    if item.locked != "" {
+        p.trouble = "This item is ${std.text.ascii_lower_str(item.locked)}: nothing on it can be changed any more."
+    } else if item.rarity == "Unique" {
+        p.trouble = "Modifiers cannot be added to a unique item."
+    } else if item.unidentified {
+        p.trouble = "Identify the item first (Scroll of Wisdom), then copy it again."
+    }
+    let waiting: str = ""
+    for x in item.affixes { if waiting == "" && (x.kind == "unrevealed" || x.kind == "forgemark") { waiting = x.kind.clone() } }
+    if p.trouble == "" && waiting == "unrevealed" {
+        p.steps = [Step { kind: "reveal", title: "Take it to the Well of Souls", text: "Reveal the Desecrated modifier and pick the one closest to your list. Then copy the item again." }]
+    } else if p.trouble == "" && waiting != "" {
+        p.steps = [Step { kind: "reforge", title: "Reforge it at the Reforging Bench", text: "The Forgemarks become new, locked modifiers. Then copy the item again." }]
+    }
+    p.there = matched(q.pool, item, goals, []).0
+    if p.trouble != "" || p.steps.len() > 0 || goals.len == 0 { return }
+    let at = a.look(q, goals, CLICK, false, stop)?
+    p.there = at.there.clone()
+    p.flux = at.flux.clone()
+    let m = maker_of(a.kept, at.maker)
+    if m.trouble != "" { p.trouble = m.trouble.clone(); return }
+    if at.node < 0 {
+        p.trouble = "This item has something I do not know. Copy it with Ctrl+Alt+C, so that the game names every modifier."
+        return
+    }
+    if q.pool.sure < 50 { p.notes.push("Nobody has published how often modifiers come on this kind of base. The odds are estimates from similar ones.") }
+    if q.stamp == 0.0 { p.notes.push("No prices from poe.ninja right now: usual prices are used.") }
+    let node = at.node.to_u64()
+    if node == m.done {
+        p.done = true
+    } else if m.V[node] >= CAP * 0.9 {
+        p.trouble = "I found no way with what can be bought right now. Lower a tier or take one away."
+        return
+    } else {
+        a.route(q, at, goals, stop, mut p)?
+        if !quick {
+            early(p)            // what is on the screen does not change any more
+            let clicks = std.f64.max(p.clicks, 1.0)
+            for keep in [false, true] {
+                if stop() || keep && (item.rarity == "Normal" || p.own > 0.97) || !keep && clicks < 12.0 { continue }
+                let click = if keep { CLICK } else { std.f64.min(std.f64.max(3.0 * p.total / clicks, 4.0), 400.0) }
+                let to = a.look(q, goals, click, keep, stop)?
+                let n = maker_of(a.kept, to.maker)
+                if n.trouble != "" || to.node < 0 || to.node.to_u64() == n.done { continue }
+                let other = Plan { item: p.item.clone(), goals: goals.to_vec(), there: to.there.clone(), flux: to.flux.clone(), base_cost: q.base_cost }
+                a.route(q, to, goals, stop, mut other)?
+                let better = if keep { other.own > p.own + 0.1 } else { other.clicks < p.clicks * 0.8 }
+                if better && other.total < CAP * 0.5 {
+                    p.ways.push((if keep { "Keep this item" } else { "Fewer clicks" }, move other))
+                    early(p)
+                }
+            }
+            if !stop() { a.cheaper(q, goals, stop, mut p)? }
+        }
+    }
+    last(q, goals, mut p)
+}
+
+/// What every use took, with the number of each thing.
+fn count(m: Maker, times: [(u64, f64)], share: f64, mut needs: Vec<(str, f64)>) {
+    // first on its own, then added: that is the order Python lists them in
+    let mine: Vec<(str, f64)> = []
+    for t in times {
+        let use = m.uses[t.0]
+        for k in 0..use.items.len() {
+            let many: f64 = if k == 0 || use.kind == "flux" { use.count.to_f64() } else { 1.0 }
+            add_need(mut mine, use.items[k], t.1 * many)
+        }
+    }
+    for x in mine { add_need(mut needs, x.0, x.1 * share) }
+}
+
+fn add_need(mut needs: Vec<(str, f64)>, name: str, n: f64) {
+    for k in 0..needs.len() { if needs[k].0 == name { needs[k].1 += n; return } }
+    needs.push((name.clone(), n))
+}
+
+/// Only what the player does with an orb: not a new base, nor the places in between.
+fn clicks_of(m: Maker, times: [(u64, f64)]) -> f64 {
+    let out: f64 = 0.0
+    for t in times { if m.uses[t.0].items.len() > 0 { out += t.1 } }
+    out
+}
+
+/// Fills in the way from a state: the steps, the branches and all it takes.
+fn Adviser.route(mut a: Adviser, q: Question, at: Look, goals: [items.Goal], stop: () -> bool, mut p: Plan) fails { Stopped, Lost } {
+    let node = at.node.to_u64()
+    let told = Told { pool: q.pool, item: q.item, there: at.there.values_view().to_vec(), flux: at.flux.values_view().to_vec() }
+    let needs: Vec<(str, f64)> = []
+    let alone: Option<f64> = .None          // the click of a maker whose new bases are worked out on their own
+    if true {
+        let m = maker_of(a.kept, at.maker)
+        p.steps = steps(a.kept, m, node, told, q, [])
+        let v = m.visits(node)
+        p.bases = v.again
+        p.own = v.own
+        count(m, v.times, 1.0, mut needs)
+        p.clicks = clicks_of(m, v.times)
+        if m.fresh.is_some() && p.own < 0.9999 { alone = .Some(m.click) }
+    }
+    if alone is .Some(click) {
+        let id = a.maker(q, goals, click, .None, .None, .None, .None, stop)?
+        let f = maker_of(a.kept, id)
+        let v = f.visits(f.zero)
+        p.bases = (1.0 - p.own) * (1.0 + v.again)
+        p.clicks += clicks_of(f, v.times) * (1.0 - p.own)
+        count(f, v.times, 1.0 - p.own, mut needs)
+    }
+    needs.sort_by { (x: (str, f64), y: (str, f64)) -> Ordering => before((q.price.get_cloned(y.0) ?? 0.0) * y.1, (q.price.get_cloned(x.0) ?? 0.0) * x.1) }
+    let total: f64 = 0.0
+    for x in needs { total += (q.price.get_cloned(x.0) ?? 0.0) * x.1 }
+    p.needs = move needs
+    p.total = total + p.bases * p.base_cost
+    // what else is good to do now
+    let m = maker_of(a.kept, at.maker)
+    let .Some(best) = m.best_of(node) else { return }
+    let use = m.pu[best].to_u64()
+    let least = m.value_of(node, best)
+    let used: Vec<str> = [first_item(m.uses[use])]
+    let rows: Vec<(f64, u64, u64)> = [(m.value_of(node, r.0), r.0, r.1) for r in m.pairs_at(node)]
+    rows.sort_by { (x: (f64, u64, u64), y: (f64, u64, u64)) -> Ordering => before(x.0, y.0) }
+    for r in rows {
+        let name = first_item(m.uses[r.2])
+        let more = r.0 - least
+        if r.1 == best || used.contains(name) || m.uses[r.2].kind == "restart" || more > std.f64.max(0.2 * least, 3.0) || p.other.len() > 2 { continue }
+        used.push(move name)
+        let one = m.one(node, r.1, told, true)
+        let way: Vec<Step> = [one.step.clone()]
+        if one.go != m.done && one.go != m.again { for s in steps(a.kept, m, one.go, told, q, [node]) { way.push(s.clone()) } }
+        p.other.push((more, move way))
+    }
+    if m.uses[use].kind != "restart" {
+        let one = m.one(node, best, told, true)
+        if one.bad.len() > 0 && p.steps.len() > 0 {
+            let b = one.bad[0].1
+            if b != node && b != m.again && p.steps[0].miss == "then" { p.missed = steps(a.kept, m, b, told, q, [node]) }
+        }
+    }
+}
+
+fn first_item(use: Use) -> str { if use.items.len() > 0 { use.items[0].clone() } else { "" } }
+
+/// Follows the way with luck; each step says what to do without it. seen: states that are behind already; with none, it
+/// is the way of the item at hand.
+fn steps(kept: [Kept], m: Maker, node: u64, told: Told, q: Question, seen: [u64]) -> Vec<Step> {
+    let out: Vec<Step> = []
+    let been = seen.to_vec()
+    let at = node
+    while at != m.done && !been.contains(at) && out.len() < 12 {
+        been.push(at)
+        let .Some(pair) = m.best_of(at) else { break }
+        if m.uses[m.pu[pair].to_u64()].kind == "restart" {
+            out.push(Step { kind: "restart", title: "Take a new white ${q.item.base}", text: "Mending this one costs more than starting again. The new one needs item level ${q.item.level}." })
+            if at != node || seen.len > 0 { break }             // a branch ends here; the way of a new base is shown when there is one
+            for k in kept {
+                let f = k.maker
+                if f.fresh.is_none() && f.click == m.click && k.base == q.item.base && k.stamp == q.stamp && f.ilvl == m.ilvl && f.base_cost == m.base_cost && same_goals(f.goals, m.goals) {
+                    if f.trouble == "" { for s in steps(kept, f, f.zero, told, q, [NOWHERE]) { out.push(s.clone()) } }
+                    break
+                }
+            }
+            break
+        }
+        let one = m.one(at, pair, told, at == node && seen.len == 0)
+        out.push(one.step.clone())
+        at = one.go
+        if at == m.again { break }
+    }
+    out
+}
+
+/// No node: marks a way that does not start at the item at hand.
+const NOWHERE: u64 = 4294967295
+
+/// What a little less would cost: one tier lower, or one wish fewer.
+fn Adviser.cheaper(mut a: Adviser, q: Question, goals: [items.Goal], stop: () -> bool, mut p: Plan) fails { Stopped, Lost } {
+    if p.total < 30.0 || goals.len < 2 { return }
+    a.aside = true                  // these questions are not asked again: nothing of them is kept
+    let out: Vec<(str, f64, Vec<items.Goal>)> = []
+    let names: Vec<str> = []
+    for g in goals { let t = tiny(g, q.pool); names.push(t[0..tier_at(t)].clone()) }
+    let lost: Vec<u64> = []         // the wish each answer does without
+    for i in 0..goals.len {
+        if p.there.contains(i) { continue }
+        let less: Vec<items.Goal> = [goals[j].clone() for j in 0..goals.len if j != i]
+        if a.price_of(q, less, stop)? is .Some(c) {
+            if CLICK < c && c < p.total * 0.7 { out.push(("without ${names[i]}", c, move less)); lost.push(i) }
+        }
+    }
+    // one tier lower, where the wish weighs most
+    let order: Vec<u64> = [k for k in 0..out.len()]
+    order.sort_by { (x: u64, y: u64) -> Ordering => before(out[x].1, out[y].1) }
+    for k in 0..std.num.min(order.len(), 2) {
+        let i = lost[order[k]]
+        let g = goals[i]
+        if g.tier >= g.ladders(q.pool)[0].mods.len().to_i64() { continue }
+        let less = goals.to_vec()
+        less[i] = items.Goal { keys: g.keys.clone(), tier: g.tier + 1, least: 0.0, text: g.text.clone() }
+        if a.price_of(q, less, stop)? is .Some(c) {
+            if CLICK < c && c < p.total * 0.7 { out.push(("${names[i]} T${g.tier + 1}+", c, move less)) }
+        }
+    }
+    out.sort_by { (x: (str, f64, Vec<items.Goal>), y: (str, f64, Vec<items.Goal>)) -> Ordering => before(weight(x.0, x.1), weight(y.0, y.1)) }
+    out.truncate(3)
+    p.cheaper = move out
+}
+
+/// Giving a wish up weighs more than a lower tier.
+fn weight(what: str, cost: f64) -> f64 { if what.starts_with("without") { cost * 1.6 } else { cost } }
+
+/// What these wishes would cost from here, `.None` when there is no way or somebody waits.
+fn Adviser.price_of(mut a: Adviser, q: Question, goals: [items.Goal], stop: () -> bool) -> Option<f64> fails { Stopped, Lost } {
+    if stop() { return .None }
+    let first = a.next
+    let at = a.look(q, goals, CLICK, false, stop)?
+    let out: Option<f64> = .None
+    if at.node >= 0 {
+        let m = maker_of(a.kept, at.maker)
+        if m.trouble == "" { out = .Some(if at.node.to_u64() == m.done { 0.0 } else { m.V[at.node.to_u64()] }) }
+    }
+    a.kept.retain { k => k.id <= first }
+    out
+}
+
+/// The finishing touches, which the costs do not count.
+fn last(q: Question, goals: [items.Goal], mut p: Plan) {
+    let low: Vec<str> = []
+    for n in 0..p.there.len() {
+        let i = p.there.keys_view()[n]
+        let a = q.item.affixes[p.there.values_view()[n]]
+        if goals[i].least == 0.0 || a.values.len() == 0 { continue }
+        let top: f64 = 0.0
+        for v in a.values { top = std.f64.max(top, std.f64.abs(v)) }
+        if top < goals[i].least { low.push(short(goals[i], q.pool)) }
+    }
+    if low.len() > 0 { p.notes.push("${std.text.join(low, ", ")} is still below your number: a Divine Orb rolls all numbers again.") }
+    if !p.done && p.steps.len() >= 4 { return }
+    let cls = q.pool.cls
+    let jewellery = cls == "Rings" || cls == "Amulets"
+    let plain = cls == "Jewels" || cls == "Belts" || cls == "Quivers"
+    if jewellery {
+        let best: u64 = 0
+        let which: u64 = 0
+        for k in 0..CATALYST.len {
+            let many: u64 = 0
+            for g in goals {
+                for l in g.ladders(q.pool) {
+                    if l.mods.len() == 0 { continue }
+                    for t in q.facts.craft.tags[l.mods[0].id] { if t == CATALYST[k].0 { many += 1 } }
+                }
+            }
+            if many > best { best = many; which = k }
+        }
+        if best > 0 { p.notes.push("Quality: ${CATALYST[which].1} makes the ${CATALYST[which].0} modifiers stronger.") }
+    } else if !plain && q.item.quality < 20 {
+        let tool = if ARMOUR.find_index({ x => x == cls }).is_some() { "Armourer's Scrap" } else if cls == "Wands" || cls == "Staves" || cls == "Sceptres" { "Arcanist's Etcher" } else { "Blacksmith's Whetstone" }
+        let now: str = if q.item.quality != 0 { " It has ${q.item.quality}% now." } else { "" }
+        p.notes.push("Quality: $tool up to 20%.$now")
+    }
+    if !jewellery && !plain { p.notes.push("Sockets: Artificer's Orb adds one; put runes in at the end.") }
+}

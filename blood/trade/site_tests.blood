@@ -1,0 +1,107 @@
+namespace trade
+
+test "a listing is read as in Python" {
+    provide { std.sys.Host } {
+        for r in list(case_file("site.json")?, "offers") {
+            let got = offer(nth(r, 0)?)
+            let want = nth(r, 1)?
+            if want.is_null() { assert got.is_none(); continue }
+            let o = got ?? fail NotFound {}
+            assert number(want, "amount") == .Some(o.amount) && number(want, "when") == .Some(o.when) && number(want, "level") == .Some(o.level.to_f64())
+            assert o.money == word(want, "money") && o.seller == word(want, "seller") && o.message == word(want, "message") && o.corrupted == truth(want, "corrupted")
+            let lines = under(want, "lines")?
+            std.r#test.assert_eq("lines", o.lines.len(), lines.len())
+            for i in 0..lines.len() { std.r#test.assert_eq("line", o.lines[i], s_at(lines, i)?) }
+        }
+    }
+}
+
+test "the limits of the site" {
+    provide { std.sys.Host } {
+        let c = case_file("site.json")?
+        for r in list(c, "limits") {
+            let heads: Vec<(str, str)> = []
+            if nth(r, 1)? is .Object { keys, .. } {
+                for k in keys.view_of() { heads.push((k.clone(), word(nth(r, 1)?, k).to_owned())) }
+            }
+            std.r#test.assert_eq("pause", pause_of(reply(n_at(r, 0)?.to_u32(), move heads, "{}")), n_at(r, 2)?)
+        }
+        for r in list(c, "pause") { std.r#test.assert_eq("sentence", "${Pause { seconds: n_at(r, 0)? }}", s_at(r, 1)?) }
+    }
+}
+
+priv const EMPTY: str = "{\"id\":\"q\",\"result\":[],\"total\":0}"
+
+priv fn used(n: u64) -> Vec<(str, str)> {
+    [("X-Rate-Limit-Rules", "Ip"), ("X-Rate-Limit-Ip", "5:10:60"), ("X-Rate-Limit-Ip-State", "$n:10:0")]
+}
+
+/// What comes of a question: the sentence for the player, if there is one.
+priv fn asks(mut site: Site) -> str needs { Net, std.sys.Clock } {
+    let _ = site.search("L", done(node())) catch {
+        Pause { seconds } => return "${Pause { seconds }}",
+        Refused { why } => return why,
+        Offline { why } => return why,
+    }
+    "answered"
+}
+
+test "never faster than the site allows" {
+    provide { std.sys.Clock.Test, FakeNet } {
+        let site = Site.new()
+        let nothing = std.json.Value.parse("{}")?
+        Script.says(reply(200, used(2), EMPTY))
+        let _ = site.search("L", nothing)?
+        assert site.search_free <= seconds()
+        Script.says(reply(200, used(4), EMPTY))
+        let _ = site.search("L", nothing)?
+        assert asks(mut site) == "The trade site wants a pause: again in 10 s."        // one before the limit: wait, do not ask
+        std.r#test.assert_eq("asked", Script.asked().len(), 2)
+        Script.says(reply(200, [], "{\"result\":[]}"))
+        assert site.offers("q", ["1"])?.is_empty()                          // the other door has its own limit
+        wait(11.0)
+        Script.says(reply(200, used(1), EMPTY))
+        let _ = site.search("L", nothing)?
+        let other = Site.new()
+        Script.says(reply(429, [("Retry-After", "33")], "{}"))
+        std.r#test.assert_eq("sentence", asks(mut other), "The trade site wants a pause: again in 33 s.")
+    }
+}
+
+test "what the site refuses is said" {
+    provide { std.sys.Clock.Test, FakeNet } {
+        let site = Site.new()
+        Script.says(reply(400, [], "{\"error\":{\"message\":\"Unknown item\"}}"))
+        std.r#test.assert_eq("sentence", asks(mut site), "The trade site did not accept that: Unknown item")
+    }
+}
+
+priv fn listing(price: str, money: str) -> str {
+    "{\"listing\":{\"price\":{\"amount\":$price,\"currency\":\"$money\"},\"indexed\":\"2026-12-29T14:28:46Z\"},\"item\":{\"ilvl\":80,\"implicitMods\":[\"+21% to [Resistances|Cold Resistance]\"],\"explicitMods\":[\"+112 to maximum [Life|Life]\"]}}"
+}
+
+test "offers come ten at a time, and what was sold is not asked for again" {
+    provide { std.sys.Clock.Test, FakeNet } {
+        let site = Site.new()
+        let c = Check { kind: "unique", name: "Headhunter", base: "Heavy Belt" }
+        let rates: Map<str, f64> = Map.new()
+        rates.insert("exalted", 380.0)
+        let ex = "exalted"
+        Script.says(reply(200, [], "{\"id\":\"q\",\"result\":[\"0\",\"1\",\"2\",\"3\",\"4\",\"5\",\"6\",\"7\",\"8\",\"9\",\"10\",\"11\"],\"total\":12}"))
+        Script.says(reply(200, [], "{\"result\":[${listing("1", ex)},${listing("5", ex)},${listing("6", ex)},${listing("7", ex)},${listing("1", "divine")},null]}"))
+        look(mut site, mut c, "A League", rates, Map.new())?
+        let prices: Vec<f64> = []
+        for o in c.offers { prices.push(o.exalted ?? 0.0) }
+        assert prices == [1.0, 5.0, 6.0, 7.0, 380.0] && c.total == 12 && c.worth() == .Some(6.0)       // not the first bait
+        assert c.offers[0].lines == ["+21% to Cold Resistance", "+112 to maximum Life"]
+        Script.says(reply(200, [], "{\"result\":[${listing("9", ex)}]}"))
+        look(mut site, mut c, "A League", rates, Map.new())?
+        std.r#test.assert_eq("offers", c.offers.len(), 6)
+        look(mut site, mut c, "A League", rates, Map.new())?                // nothing is left to ask for
+        let asked = Script.asked()
+        std.r#test.assert_eq("questions", asked.len(), 3)
+        assert asked[0].url == "https://www.pathofexile.com/api/trade2/search/poe2/A%20League" && asked[0].method == "POST" && asked[0].cookies
+        std.r#test.assert_eq("first ten", asked[1].url, "https://www.pathofexile.com/api/trade2/fetch/0,1,2,3,4,5,6,7,8,9?query=q&realm=poe2")
+        std.r#test.assert_eq("the rest", asked[2].url, "https://www.pathofexile.com/api/trade2/fetch/10,11?query=q&realm=poe2")
+    }
+}

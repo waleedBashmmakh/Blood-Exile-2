@@ -1,0 +1,151 @@
+/// Small questions and requests to Windows that the overlay's windows and threads have.
+namespace win
+
+/// The first thing a program does: from now on all places are real pixels on every screen.
+pub fn start() needs { Os } { let _ = Os.dpi_awareness(-4) }
+
+/// This thread works only when nobody else wants to, for everything that looks at the game.
+pub fn calm_thread() needs { Os } { let _ = Os.thread_priority(Os.this_thread(), -1) }
+
+/// Processor time of this program so far, in microseconds; to measure. Windows counts it in steps of some milliseconds.
+pub fn processor_time() -> u64 needs { Os } {
+    let made: u64 = 0
+    let ended: u64 = 0
+    let kernel: u64 = 0
+    let user: u64 = 0
+    let _ = Os.process_times(Os.this_process(), mut made, mut ended, mut kernel, mut user)
+    (kernel + user) / 10
+}
+
+/// Opens a page in the player's browser, or with "ms-screenclip:" Windows' own cutting tool. Everything else is refused:
+/// Windows would start any program that is named here.
+pub fn open_page(address: str) -> bool needs { Os } {
+    if !may_open(address) { return false }
+    Os.shell_execute(0, wide("open"), wide(address), 0, 0, 1) > 32
+}
+
+priv fn may_open(address: str) -> bool {
+    if address == "ms-screenclip:" { return true }
+    let low = std.text.ascii_lower_str(address)
+    (low.starts_with("https://") || low.starts_with("http://")) && !low.contains("\0")
+}
+
+/// Held by the one overlay that runs. It keeps a file open that nobody else may write meanwhile, in the way of Qt's
+/// QLockFile, so this overlay and the Python one see each other. If a program ends without a word, the file stays but
+/// nobody holds it, and the next one takes it.
+pub linear struct Lock { priv file: u64, priv path: str }
+
+/// None: another overlay runs already. path: a file like "running.lock"; its folder has to be there.
+pub fn Lock.take(path: str) -> Option<Lock> needs { Os } {
+    let file = std.u64.MAX
+    for n in 0..6 {             // for a tenth of a second: after an update the old overlay may still be on its way out
+        if n > 0 { Os.sleep(20) }
+        file = Os.create_file(wide(path), 0xC0000000, 1, 0, 2, 0x80, 0)
+        if file != std.u64.MAX { break }
+    }
+    if file == std.u64.MAX { return .None }
+    let written: u32 = 0
+    let who = std.bytes.of_str("${Os.process_id()}\n")
+    let _ = Os.write_file(file, who, who.len().to_u32(), mut written, 0)
+    .Some(Lock { file, path: path.clone() })
+}
+
+pub fn Lock.release(move l: Lock) needs { Os } {
+    let Lock { file, path } = move l
+    let _ = Os.close_handle(file)
+    let _ = Os.delete_file(wide(path))
+}
+
+/// One screen. `work`: without the taskbar. scale: 1.5 where the player set 150 %.
+@derive(Copy, Eq, Show)
+pub struct Monitor { pub area: Rect, pub work: Rect, pub scale: f64, pub primary: bool }
+
+/// All screens, in the order Windows has them.
+pub fn monitors() -> Vec<Monitor> needs { Os } {
+    let found = std.hot.box_new<Vec<u64>>([])
+    let _ = Os.each_monitor(0, 0, Os.monitor_proc(), found)
+    let out: Vec<Monitor> = []
+    for m in std.hot.box_into_inner<Vec<u64>>(found) {
+        let info = MonitorInfo {}
+        if Os.monitor_info(m, mut info) == 0 { continue }
+        let x: u32 = 96
+        let y: u32 = 96
+        let _ = Os.monitor_dpi(m, 0, mut x, mut y)
+        out.push(Monitor { area: rect_of(info.area), work: rect_of(info.work), scale: x.to_f64() / 96.0, primary: info.flags & 1 != 0 })
+    }
+    out
+}
+
+@c_fn("win_monitor_proc")
+pub fn on_monitor(monitor: u64, _dc: u64, _place: u64, found: u64) -> i32 {
+    let _ = std.hot.try_with_box_mut<Vec<u64>, ()>(found) { mut v => v.push(monitor) }
+    1
+}
+
+priv fn rect_of(b: Box4) -> Rect {
+    Rect { x: b.left.to_i64(), y: b.top.to_i64(), w: (b.right - b.left).to_i64(), h: (b.bottom - b.top).to_i64() }
+}
+
+/// The screen that shows this place, if any does.
+pub fn monitor_at(x: i64, y: i64) -> Option<Monitor> needs { Os } {
+    for m in monitors() { if m.area.has(x, y) { return .Some(m) } }
+    .None
+}
+
+/// Whether a place is inside.
+pub fn Rect.has(r: Rect, x: i64, y: i64) -> bool { r.x <= x && x < r.x + r.w && r.y <= y && y < r.y + r.h }
+
+/// The main screen without its taskbar.
+pub fn work_area() -> Rect needs { Os } {
+    for m in monitors() { if m.primary { return m.work } }
+    Rect { x: 0, y: 0, w: Os.metric(0).to_i64(), h: Os.metric(1).to_i64() }
+}
+
+/// How many lines one notch of the wheel moves. A whole page for `std.u32.MAX`.
+pub fn wheel_lines() -> u32 needs { Os } {
+    let n: u32 = 3
+    if Os.setting(0x68, 0, mut n, 0) == 0 { 3 } else { n }
+}
+
+/// Whether the wheel turns what lies under the mouse. False: only the window in front gets it, so our windows,
+/// which leave the game in front, never do.
+pub fn wheel_goes_to_mouse() -> bool needs { Os } {
+    let how: u32 = 2
+    Os.setting(0x201C, 0, mut how, 0) == 0 || how != 0
+}
+
+/// The window at this place, 0 if there is none.
+pub fn window_at(x: i64, y: i64) -> u64 needs { Os } { Os.window_at(move Point { x: x.to_i32(), y: y.to_i32() }) }
+
+/// Whether a window belongs to this program.
+pub fn is_ours(hwnd: u64) -> bool needs { Os } {
+    let pid: u32 = 0
+    if hwnd != 0 { let _ = Os.window_process(hwnd, mut pid) }
+    pid != 0 && pid == Os.process_id()
+}
+
+/// Whether the window in front is one of ours: the player types there.
+pub fn ours_in_front() -> bool needs { Os, Desktop } { is_ours(Desktop.foreground()) }
+
+/// Gives the keyboard back to the game when one of our windows has it. True: it did, and the game needs a moment.
+pub fn to_game() -> bool needs { Os, Desktop } {
+    if !ours_in_front() { return false }
+    for l in Desktop.stack() { if Desktop.class_of(l.hwnd) == GAME.1 && Desktop.title_of(l.hwnd) == GAME.0 { return bring_to_front(l.hwnd) } }
+    false
+}
+
+/// Our windows of one class. The ones of `ui` have the class "BloodUiWindowClass".
+pub fn our_windows(class: str) -> Vec<u64> needs { Os } {
+    let name = wide(class)
+    let out: Vec<u64> = []
+    let hwnd: u64 = 0
+    while true {
+        hwnd = Os.next_window(0, hwnd, name, 0)
+        if hwnd == 0 { break }
+        if is_ours(hwnd) { out.push(hwnd) }
+    }
+    out
+}
+
+/// Gives a window the keyboard, for example back to the game. Windows allows it only to the program in front.
+pub fn bring_to_front(hwnd: u64) -> bool needs { Os } { Os.set_foreground(hwnd) != 0 }

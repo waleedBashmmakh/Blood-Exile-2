@@ -1,0 +1,186 @@
+/// The answers of history.py (cases/history.json, made by cases.py), and what the Python tests check.
+namespace book
+
+const DATA: str = "../data"
+
+@derive(std.Json)
+struct LogStep {
+    new: bool = false                       // the file is written anew, not added to
+    text: str = ""                          // one letter is one byte
+    changed: bool = false
+    at: u64 = 0
+    zone: Option<str> = .None
+    now: Option<str> = .None
+    mine: Vec<str> = []
+    went: bool = false
+    place: Vec<Option<str>> = []            // code, level, version, seed, at
+}
+@derive(std.Json)
+struct Someone {
+    name: Option<str>
+    level: i64
+    zones: Map<str, u64>
+    points: Vec<str>                        // area|2 or 1
+    bonuses: Map<str, str>
+    known: Map<str, str>
+    missing: Vec<Vec<str>>                  // names: surely, nobody can tell, done
+    sums: Vec<u32>                          // crc32 of the whole rows of each
+}
+@derive(std.Json)
+struct Log { steps: Vec<LogStep>, seen: Map<str, str>, characters: Vec<Someone> }
+@derive(std.Json)
+struct Cases { logs: Vec<Log>, alone: Vec<Someone> }
+
+fn cases() -> Cases needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
+    std.json.decode_bytes<Cases>(std.sys.Fs.read("book/cases/history.json")?)?
+}
+
+fn bytes_of(text: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for c in text.chars() {
+        let n: u32 = c
+        out.push(n.to_u8())
+    }
+    out
+}
+
+fn same(label: str, got: Map<str, str>, want: Map<str, str>) needs { std.test.Asserts } {
+    std.test.assert_eq("$label: how many", got.len(), want.len())
+    want.for_each { k, v => std.test.assert_eq("$label: $k", got.get(k) ?? "nothing", v.clone()) }
+}
+
+fn lines(rows: Vec<Bonus>) -> Vec<str> { ["${b.act}|${b.name}|${b.area}|${b.reward}" for b in rows] }
+
+fn compare_someone(label: str, table: [Bonus], c: Character, want: Someone, seen: Map<str, str>) needs { std.test.Asserts } {
+    std.test.assert_eq("$label: name", c.name.clone(), want.name.clone())
+    std.test.assert_eq("$label: level", c.level, want.level)
+    std.test.assert_eq("$label: points", ["${p.0}|${p.1}" for p in c.points], want.points.clone())
+    std.test.assert_eq("$label: areas", c.zones.keys(), want.zones.keys())
+    std.test.assert_eq("$label: points before them", c.zones.values(), want.zones.values())
+    same("$label: points()", points(table, c), want.bonuses)
+    same("$label: known()", known(table, c), want.known)
+    let m = missing(table, c, seen)
+    let parts: Vec<Vec<Bonus>> = [m.sure.clone(), m.unsure.clone(), m.done.clone()]
+    for i in 0..3 {
+        std.test.assert_eq("$label: missing, part $i", [b.name.clone() for b in parts[i]], want.missing[i].clone())
+        let text = std.text.join(lines(parts[i]), "\n")
+        let raw: [u8] = text
+        std.test.assert_eq("$label: missing, part $i, whole rows", std.hash.crc32(raw), want.sums[i])
+    }
+}
+
+test "logs read piece by piece, as Python reads them" {
+    provide { std.sys.Host, SteamAt(.None) } {
+        let table = bonuses(DATA)?
+        let got = cases()?
+        assert got.logs.len() == 12
+        let steps: u64 = 0
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        for n in 0..got.logs.len() {
+            let log = folder.join("Client$n.txt")?
+            std.sys.Fs.write(log, [])?
+            let h = History.new(.Some(log.clone()))
+            let p = Place.new(.Some(log.clone()))
+            let whole = std.bytes.Bytes.new()
+            for i in 0..got.logs[n].steps.len() {
+                let s = got.logs[n].steps[i].clone()
+                let label = "log $n step $i"
+                if s.new { whole.clear() }
+                whole.push_bytes(bytes_of(s.text))
+                std.sys.Fs.write(log, whole.view_of().to_vec())?
+                std.test.assert_eq("$label: changed", h.read()?, s.changed)
+                std.test.assert_eq("$label: read so far", h.at, s.at)
+                std.test.assert_eq("$label: area", h.zone.clone(), s.zone.clone())
+                let now: Option<str> = if h.now() is .Some(c) { c.name.clone() } else { .None }
+                std.test.assert_eq("$label: played now", now, s.now.clone())
+                let mine: Vec<str> = ["${c.name ?? ""}" for c in h.mine]
+                std.test.assert_eq("$label: characters", mine, s.mine.clone())
+                std.test.assert_eq("$label: went somewhere", p.read(), s.went)
+                let place: Vec<Option<str>> = [p.code.clone(), .Some("${p.level}"), p.version.clone(), .Some("${p.seed}"), .Some("${p.at}")]
+                std.test.assert_eq("$label: place", place, s.place.clone())
+                steps += 1
+            }
+            let who: Vec<Character> = h.mine.clone()
+            if h.now() is .Some(c) { if c.name is .None { who.push(c.to_owned()) } }
+            std.test.assert_eq("log $n: how many characters", who.len(), got.logs[n].characters.len())
+            for i in 0..who.len() { compare_someone("log $n character $i", table, who[i], got.logs[n].characters[i], got.logs[n].seen) }
+        }
+        assert steps > 40
+    }
+}
+
+test "bonuses of characters with any mix of areas and points" {
+    provide { std.sys.Host, SteamAt(.None) } {
+        let table = bonuses(DATA)?
+        let got = cases()?
+        assert got.alone.len() == 12
+        for i in 0..got.alone.len() {
+            let w = got.alone[i].clone()
+            let c = Character { name: w.name.clone(), level: w.level, zones: w.zones.clone(), points: [(p[0..p.len() - 2].clone(), if p.ends_with("2") { 2 } else { 1 }) for p in w.points] }
+            compare_someone("character $i", table, c, w, Map.new())
+        }
+    }
+}
+
+/// Steam in a folder of the test, or none.
+layer SteamAt(folder: Option<str>): Steam { fn folder() -> Option<str> { folder.clone() } }
+
+test "the log is found beside Steam and in its other libraries, the one written last" {
+    provide { std.sys.Host, SteamAt(.None) } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let game = "steamapps/common/Path of Exile 2/logs"
+        let old = folder.join("steam")?
+        let new = folder.join("more games")?
+        let empty = folder.join("empty")?
+        for f in [old.clone(), new.clone()] { std.sys.Fs.make_dir_all(std.path.join(f, game))? }
+        std.sys.Fs.make_dir_all(std.path.join(empty, "steamapps"))?
+        let list = "\"libraryfolders\"\n{\n \"0\"\n {\n  \"path\"\t\t\"${old.clone().replace("\\", "\\\\")}\"\n }\n \"1\" { \"path\" \"${new.clone().replace("\\", "\\\\")}\" } \"path\" \"\" \"path\"\n}"
+        std.sys.Fs.write(std.path.join(old, "steamapps/libraryfolders.vdf"), bytes_of(list))?
+        assert library_folders("S", list) == ["S", old.clone(), new.clone()]
+        let first = std.path.join(std.path.join(old, game), "Client.txt")
+        let last = std.path.join(std.path.join(new, game), "Client.txt")
+        std.sys.Fs.write(first, bytes_of("x\n"))?
+        std.time.sleep(std.time.millis(30))
+        std.sys.Fs.write(last, bytes_of("Generating level 3 area \"G1_2\" with seed 4\n"))?
+        provide { SteamAt(.Some(old.clone())) } {
+            // a real game on this PC stands first in the list, but was not written to just now
+            let found = log_file() ?? ""
+            std.test.assert_eq("found", std.sys.Fs.read(found)?.len(), std.sys.Fs.read(last)?.len())
+            let p = Place.new()
+            assert p.read() && p.code == Option.Some("G1_2") && p.seed == 4
+            // the log of this session alone is shorter, so it is taken first
+            std.sys.Fs.write(std.path.join(std.path.join(new, game), "LatestClient.txt"), bytes_of("Generating level 9 area \"G1_4\" with seed 5\n"))?
+            let q = Place.new()
+            assert q.read() && q.code == Option.Some("G1_4") && q.level == 9
+            let h = History.new()
+            assert h.read()? && h.zone == Option.Some("G1_2")
+        }
+    }
+}
+
+test "only the end of a long log is read for the place" {
+    provide { std.sys.Host, SteamAt(.None) } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let logs = std.path.join(folder.path(), "steamapps/common/Path of Exile 2/logs")
+        std.sys.Fs.make_dir_all(logs)?
+        std.sys.Fs.write(folder.join("steamapps/libraryfolders.vdf")?, [])?
+        let text = std.bytes.Bytes.new()
+        text.push_str("Generating level 1 area \"G1_1\"\n")
+        while text.len() < 5_000_000 { text.push_str("2026/12/12 10:00:00 1 a [INFO Client 1] nothing of interest is said here, and at length\n") }
+        let log = std.path.join(logs, "Client.txt")
+        std.sys.Fs.write(log, text.view_of().to_vec())?
+        provide { SteamAt(.Some(folder.path().clone())) } {
+            let p = Place.new()
+            assert !p.read()
+            assert p.at == text.len() && p.code is .None
+        }
+    }
+}
+
+test "the file beside another, with either kind of slash" {
+    assert (std.path.parent_in(std.path.host_flavor(), beside("C:\\a b\\Client.txt", "x.txt")) ?? "") == "C:\\a b"
+    assert (std.path.parent_in(std.path.host_flavor(), beside("C:/a/Client.txt", "x.txt")) ?? "") == "C:/a"
+}

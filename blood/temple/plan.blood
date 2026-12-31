@@ -1,0 +1,107 @@
+/// What the page says about a picture of the console.
+namespace temple
+
+@derive(Copy, Eq, Show)
+pub enum State {
+    /// Only ours: a picture is on its way.
+    Looking
+    Plan
+    /// Some tiles can't be read; `unclear` names them.
+    Unclear
+    /// The room cards can't be seen.
+    Cards
+    /// The planner waits for the player; `note` says what for.
+    Busy
+    /// No temple in the picture.
+    None
+    /// Something changed. It counts when a second look agrees, so the console has to be looked at once more.
+    Changed
+    /// The page made a mistake; `note` says which.
+    Error
+}
+
+/// A tile to place. n: its number in the plan; i: the tile, row times nine plus column; at: the tile's name;
+/// icon: a file in `temple/assets`, "" for a path; arms: the exits a path needs ("ne", "se", "sw", "nw").
+@derive(Eq, Show, std.Json)
+pub struct Step { pub n: i64, pub i: i64, pub name: str, pub at: str, pub icon: str, pub arms: Vec<str> }
+
+/// Where the board is in the picture: the middle of the first tile and the way to the next ones.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Geometry { pub x: f64, pub y: f64, pub dx: f64, pub dy: f64, pub width: f64, pub height: f64 }
+
+/// An answer of the page: the plan, or why there is none.
+@derive(Eq, Show)
+pub struct Answer {
+    pub state: State
+    /// what to place now, and after that
+    pub steps: Vec<Step> = []
+    pub later: Vec<Step> = []
+    /// the way to the boss, and the rooms that get better
+    pub route: Vec<i64> = []
+    pub upgrades: Vec<i64> = []
+    pub notes: Vec<str> = []
+    pub strategy: str = ""
+    /// the tiles of `steps` that are placed already
+    pub placed: Vec<i64> = []
+    /// `later` is still being worked out; another answer follows
+    pub more: bool = false
+    pub geometry: Option<Geometry> = .None
+    pub unclear: Vec<str> = []
+    pub covered: i64 = 0
+    pub note: str = ""
+    /// the plan before does not hold any more
+    pub old: bool = false
+}
+
+pub fn Answer.of(state: State) -> Answer { Answer { state } }
+
+/// A line of the page, as it comes.
+@derive(std.Json)
+priv struct Line {
+    state: str
+    @std.Json(default: true) id: i64
+    @std.Json(default: true) steps: Vec<Step>
+    @std.Json(default: true) later: Vec<Step>
+    @std.Json(default: true) route: Vec<i64>
+    @std.Json(default: true) upgrades: Vec<i64>
+    @std.Json(default: true) notes: Vec<str>
+    @std.Json(default: true) strategy: str
+    @std.Json(default: true) placed: Vec<i64>
+    @std.Json(default: true) more: bool
+    @std.Json(default: true) geometry: Option<Geometry>
+    @std.Json(default: true) unclear: Vec<str>
+    @std.Json(default: true) covered: i64
+    @std.Json(default: true) note: str
+    @std.Json(default: true) old: bool
+}
+
+/// The number of the picture it belongs to, and the answer. None: not a line of ours. "ready" is `Ready`.
+pub enum Said { Ready, Answer { id: i64, answer: Answer } }
+
+pub fn read_line(text: str) -> Option<Said> {
+    let l = std.json.decode<Line>(text) catch { _ => return .None }
+    let state = match l.state {
+        "ready" => return .Some(.Ready)
+        "plan" => State.Plan
+        "unclear" => State.Unclear
+        "cards" => State.Cards
+        "busy" => State.Busy
+        "none" => State.None
+        "changed" => State.Changed
+        "error" => State.Error
+        _ => return Option<Said>.None
+    }
+    let Line { id, steps, later, route, upgrades, notes, strategy, placed, more, geometry, unclear, covered, note, old, .. } = move l
+    // a plan without a place on the screen can't be drawn
+    if state is .Plan && geometry is .None { return .None }
+    .Some(.Answer { id, answer: Answer { state, steps, later, route, upgrades, notes, strategy, placed, more, geometry, unclear, covered, note, old } })
+}
+
+/// The answer as the page wrote it, for tests and for `trial`.
+pub fn write(a: Answer) -> str {
+    let name = match a.state { .Looking => "looking", .Plan => "plan", .Unclear => "unclear", .Cards => "cards", .Busy => "busy", .None => "none", .Changed => "changed", .Error => "error" }
+    std.json.encode<Line>(Line {
+        state: name, id: 0, steps: a.steps.clone(), later: a.later.clone(), route: a.route.clone(), upgrades: a.upgrades.clone(), notes: a.notes.clone()
+        strategy: a.strategy.clone(), placed: a.placed.clone(), more: a.more, geometry: a.geometry, unclear: a.unclear.clone(), covered: a.covered, note: a.note.clone(), old: a.old
+    })
+}

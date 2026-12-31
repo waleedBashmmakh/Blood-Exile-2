@@ -1,0 +1,208 @@
+namespace craft
+
+// The Python adviser's answers to many questions (cases/*.json, written by cases.py) against ours: texts and choices
+// have to be the same, numbers within 0.1 %.
+
+/// One file of questions. Words and steps are stored once and named by their number.
+struct Cases { all: std.json.Value }
+
+fn part(v: std.json.Value, key: str) -> view std.json.Value {
+    let .Some(x) = v.get_view(key) else { assert false; return v }
+    x
+}
+
+fn nth(v: std.json.Value, i: u64) -> view std.json.Value {
+    let .Some(x) = v.at_view(i) else { assert false; return v }
+    x
+}
+
+fn real(v: std.json.Value) -> f64 { v.as_f64() ?? -1000000.0 }
+
+fn whole(v: std.json.Value) -> i64 { v.as_i64() ?? -1000000 }
+
+fn text(v: std.json.Value) -> str { v.as_str() ?? "?" }
+
+fn Cases.word(c: Cases, id: std.json.Value) -> str { text(nth(part(c.all, "words"), whole(id).to_u64())) }
+
+/// What was different, with its place.
+struct Report { wrong: Vec<str> = [], worst: f64 = 0.0 }
+
+fn Report.same(mut r: Report, at: str, got: str, want: str) {
+    if got != want { r.wrong.push("$at: $got\n    Python: $want") }
+}
+
+fn Report.near(mut r: Report, at: str, got: f64, want: f64) {
+    let off = std.f64.abs(got - want) / std.f64.max(std.f64.abs(want), 0.000001)
+    r.worst = std.f64.max(r.worst, if std.f64.abs(got - want) < 0.000001 { 0.0 } else { off })
+    if off > 0.001 && std.f64.abs(got - want) > 0.000001 { r.wrong.push("$at: $got\n    Python: $want") }
+}
+
+fn Cases.list(c: Cases, ids: std.json.Value) -> str {
+    let out: Vec<str> = [c.word(nth(ids, i)) for i in 0..ids.len()]
+    std.text.join(out, " | ")
+}
+
+fn Cases.steps(c: Cases, mut r: Report, at: str, got: [Step], ids: std.json.Value) {
+    let mine: Vec<str> = [s.title.clone() for s in got]
+    let its: Vec<str> = [c.word(nth(nth(part(c.all, "steps"), whole(nth(ids, i)).to_u64()), 1)) for i in 0..ids.len()]
+    r.same("$at titles", std.text.join(mine, " > "), std.text.join(its, " > "))
+    if mine.len() != its.len() { return }
+    for i in 0..got.len {
+        let s = got[i]
+        let w = nth(part(c.all, "steps"), whole(nth(ids, i)).to_u64())
+        r.same("$at $i kind", s.kind, c.word(nth(w, 0)))
+        r.same("$at $i text", s.text, c.word(nth(w, 2)))
+        r.same("$at $i items", std.text.join(s.items, " | "), c.list(nth(w, 3)))
+        r.same("$at $i count", "${s.count}", "${whole(nth(w, 4))}")
+        r.same("$at $i want", std.text.join(s.want, " | "), c.list(nth(w, 5)))
+        r.near("$at $i chance", s.chance, real(nth(w, 6)))
+        r.same("$at $i miss", s.miss, c.word(nth(w, 7)))
+        r.same("$at $i miss items", std.text.join(s.miss_items, " | "), c.list(nth(w, 8)))
+    }
+}
+
+fn pairs(m: Map<u64, u64>) -> str {
+    let out: Vec<str> = ["${m.keys_view()[i]}=${m.values_view()[i]}" for i in 0..m.len()]
+    std.text.join(out, " ")
+}
+
+fn pairs_of(v: std.json.Value) -> str {
+    let out: Vec<str> = ["${whole(nth(nth(v, i), 0))}=${whole(nth(nth(v, i), 1))}" for i in 0..v.len()]
+    std.text.join(out, " ")
+}
+
+fn wish_text(g: items.Goal) -> str { "${std.text.join(g.keys, "~")} ${g.tier} ${g.least} ${g.text}" }
+
+fn wish_of(v: std.json.Value) -> items.Goal {
+    items.Goal { keys: [text(nth(nth(v, 0), k)) for k in 0..nth(v, 0).len()], tier: whole(nth(v, 1)), least: real(nth(v, 2)), text: text(nth(v, 3)) }
+}
+
+fn Cases.plan(c: Cases, mut r: Report, at: str, p: Plan, w: std.json.Value) {
+    r.same("$at trouble", p.trouble, c.word(part(w, "trouble")))
+    r.same("$at done", "${p.done}", "${part(w, "done").as_bool() ?? false}")
+    r.same("$at there", pairs(p.there), pairs_of(part(w, "there")))
+    r.same("$at flux", pairs(p.flux), pairs_of(part(w, "flux")))
+    c.steps(mut r, "$at steps", p.steps, part(w, "steps"))
+    c.steps(mut r, "$at missed", p.missed, part(w, "missed"))
+    r.near("$at total", p.total, real(part(w, "total")))
+    r.near("$at own", p.own, real(part(w, "own")))
+    r.near("$at bases", p.bases, real(part(w, "bases")))
+    r.near("$at base_cost", p.base_cost, real(part(w, "base_cost")))
+    r.near("$at clicks", p.clicks, real(part(w, "clicks")))
+    let needs = part(w, "needs")
+    let names: Vec<str> = [x.0.clone() for x in p.needs]
+    let its: Vec<str> = [c.word(nth(nth(needs, i), 0)) for i in 0..needs.len()]
+    r.same("$at needs", std.text.join(names, " | "), std.text.join(its, " | "))
+    if names.len() == its.len() { for i in 0..names.len() { r.near("$at ${names[i]}", p.needs[i].1, real(nth(nth(needs, i), 1))) } }
+    r.same("$at notes", std.text.join(p.notes, " | "), c.list(part(w, "notes")))
+    let other = part(w, "other")
+    r.same("$at others", "${p.other.len()}", "${other.len()}")
+    if p.other.len() == other.len() {
+        for i in 0..other.len() {
+            if std.f64.abs(p.other[i].0 - real(nth(nth(other, i), 0))) > 0.001 * p.total { r.near("$at other $i", p.other[i].0, real(nth(nth(other, i), 0))) }
+            c.steps(mut r, "$at other $i", p.other[i].1, nth(nth(other, i), 1))
+        }
+    }
+    let cheaper = part(w, "cheaper")
+    let less: Vec<str> = [x.0.clone() for x in p.cheaper]
+    let theirs: Vec<str> = [c.word(nth(nth(cheaper, i), 0)) for i in 0..cheaper.len()]
+    r.same("$at cheaper", std.text.join(less, " | "), std.text.join(theirs, " | "))
+    if less.len() == theirs.len() {
+        for i in 0..less.len() {
+            r.near("$at ${less[i]}", p.cheaper[i].1, real(nth(nth(cheaper, i), 1)))
+            let mine: Vec<str> = [wish_text(g) for g in p.cheaper[i].2]
+            let goals = nth(nth(cheaper, i), 2)
+            let want: Vec<str> = [wish_text(wish_of(nth(goals, k))) for k in 0..goals.len()]
+            r.same("$at ${less[i]} wishes", std.text.join(mine, "\n"), std.text.join(want, "\n"))
+        }
+    }
+    let ways = part(w, "ways")
+    let kinds: Vec<str> = [x.0.clone() for x in p.ways]
+    let all: Vec<str> = [c.word(nth(nth(ways, i), 0)) for i in 0..ways.len()]
+    r.same("$at ways", std.text.join(kinds, " | "), std.text.join(all, " | "))
+    if kinds.len() == all.len() { for i in 0..kinds.len() { c.plan(mut r, "$at ${kinds[i]}:", p.ways[i].1, nth(nth(ways, i), 1)) } }
+}
+
+/// The modifier of this number and origin in a pool.
+fn mod_of(pool: items.Pool, id: i64, source: str) -> Option<items.Mod> {
+    for l in pool.ladders.values_view() {
+        for m in l.mods { if m.id.to_i64() == id && m.source == source { return .Some(m.clone()) } }
+        for m in l.special { if m.id.to_i64() == id && m.source == source { return .Some(m.clone()) } }
+    }
+    .None
+}
+
+fn item_of(v: std.json.Value, pool: items.Pool) -> items.Item {
+    let it = items.Item { cls: text(part(v, "cls")), rarity: text(part(v, "rarity")), name: "Test", base: text(part(v, "base")), level: whole(part(v, "level")), locked: text(part(v, "locked"))
+        unidentified: part(v, "unidentified").as_bool() ?? false, quality: whole(part(v, "quality")) }
+    let rows = part(v, "affixes")
+    for i in 0..rows.len() {
+        let a = nth(rows, i)
+        it.affixes.push(items.Affix { text: text(nth(a, 0)), side: text(nth(a, 1)), mod: mod_of(pool, whole(nth(a, 2)), text(nth(a, 3))), values: [real(nth(nth(a, 4), k)) for k in 0..nth(a, 4).len()], kind: text(nth(a, 5)), crafted: nth(a, 6).as_bool() ?? false })
+    }
+    it
+}
+
+fn day_prices() -> Map<str, f64> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let v = std.json.Value.parse(std.sys.Fs.read_text("../tests/craft_prices.json")?)?
+    let out: Map<str, f64> = Map.new()
+    if v is .Object { keys, values } { for i in 0..keys.len() { out.insert(keys[i].clone(), real(values[i])) } }
+    out
+}
+
+/// Asks all questions of a file and returns what was different, with the time and the largest difference in a number.
+fn compare(path: str, loud: bool) -> Report needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.compress.gzip.Error, NotFound } {
+    let facts = items.load_facts("../data")?
+    let day = day_prices()?
+    let common = usual()
+    let none: Map<str, f64> = Map.new()
+    let c = Cases { all: std.json.Value.parse(std.sys.Fs.read_text(path)?)? }
+    let r = Report {}
+    let rows = part(c.all, "cases")
+    for i in 0..rows.len() {
+        let v = nth(rows, i)
+        let a = Adviser.new()
+        let item = item_of(v, a.pool(facts, text(part(v, "base")))?)
+        let goals: Vec<items.Goal> = [wish_of(nth(part(v, "goals"), k)) for k in 0..part(v, "goals").len()]
+        let which = text(part(v, "prices"))
+        let early: Vec<(f64, u64)> = []
+        let before = r.wrong.len()
+        let worst = r.worst
+        r.worst = 0.0
+        let t = std.perf.now_ns()
+        let p = a.plan(facts, item, goals, if which == "" { day } else if which == "usual" { common } else { none }, real(part(v, "stamp")), real(part(v, "ask_cost")), { => false }, { p => early.push((p.total, p.ways.len())) }) catch { Stopped { .. } => Plan { item: item.clone(), trouble: "stopped" } }
+        let ms = (std.perf.now_ns() - t) / 1000000
+        let at = "$i ${item.base} ${item.rarity} ${item.level}"
+        c.plan(mut r, at, p, part(v, "plan"))
+        let its = part(v, "early")
+        r.same("$at early", "${early.len()}", "${its.len()}")
+        if early.len() == its.len() {
+            for k in 0..early.len() {
+                r.near("$at early total", early[k].0, real(nth(nth(its, k), 0)))
+                r.same("$at early ways", "${early[k].1}", "${whole(nth(nth(its, k), 1))}")
+            }
+        }
+        let plain = part(v, "plain")            // where crafting.py as it is goes another way, ours must not be the dearer one
+        if plain.len() > 0 && p.total + CLICK * p.clicks > 1.0001 * real(nth(plain, 0)) { r.wrong.push("$at: ${p.total} is dearer than what crafting.py finds, ${real(nth(plain, 0))}") }
+        if loud { std.sys.Stdio.eprintln("$ms ms  $at  ${goals.len()} wishes  ${p.total} ex  off by ${r.worst}  ${r.wrong.len() - before} different") }
+        r.worst = std.f64.max(r.worst, worst)
+    }
+    for k in 0..std.num.min(r.wrong.len(), 40) { std.sys.Stdio.eprintln(r.wrong[k]) }
+    std.sys.Stdio.eprintln("$path: ${rows.len()} questions, ${r.wrong.len()} differences, numbers off by at most ${r.worst}")
+    r
+}
+
+test "rings" { provide { std.sys.Host } { assert compare("craft/cases/rings.json", false)?.wrong.is_empty() } }
+test "amulets and belts" { provide { std.sys.Host } { assert compare("craft/cases/amulets.json", false)?.wrong.is_empty() } }
+test "armour" { provide { std.sys.Host } { assert compare("craft/cases/armour.json", false)?.wrong.is_empty() } }
+test "weapons" { provide { std.sys.Host } { assert compare("craft/cases/weapons.json", false)?.wrong.is_empty() } }
+test "jewels" { provide { std.sys.Host } { assert compare("craft/cases/jewels.json", false)?.wrong.is_empty() } }
+test "questions by chance" { provide { std.sys.Host } { assert compare("craft/cases/luck.json", false)?.wrong.is_empty() } }
+
+/// What stops the way; or questions that are not kept: CRAFT_CASES names a file that cases.py wrote elsewhere.
+test "what stops the way, or a file of your own" {
+    provide { std.sys.Host } {
+        let own = std.sys.Env.var("CRAFT_CASES")
+        assert compare(own ?? "craft/cases/states.json", own.is_some())?.wrong.is_empty()
+    }
+}

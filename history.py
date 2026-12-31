@@ -40,12 +40,12 @@ class Character:
 
 class Place:
     """The area the player is in and the version of the game, from the end of the log."""
-    LINE = re.compile(rb'Generating level (\d+) area "([^"]+)"')
+    LINE = re.compile(rb'Generating level (\d+) area "([^"]+)"(?: with seed (\d+))?')
     GAME = re.compile(rb"poe2_production/tags/([\w.]+)")
 
     def __init__(self, path=None):
         self.path, self.at = path, 0
-        self.code, self.level, self.version = None, 0, None
+        self.code, self.level, self.version, self.seed = None, 0, None, 0
 
     def read(self):
         """True if the player went somewhere since the last time."""
@@ -70,7 +70,7 @@ class Place:
             self.version = tag[-1].decode()
         if not (went := self.LINE.findall(got)):
             return False
-        self.level, self.code = int(went[-1][0]), went[-1][1].decode("ascii", "replace")
+        self.level, self.code, self.seed = int(went[-1][0]), went[-1][1].decode("ascii", "replace"), int(went[-1][2] or 0)
         return True
 
 

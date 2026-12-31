@@ -1,0 +1,356 @@
+namespace items
+
+/// A prefix or suffix that stands on the item.
+pub struct Affix {
+    pub text: str
+    pub side: str
+    /// `.None`: not known to us
+    pub mod: Option<Mod> = .None
+    pub values: Vec<f64> = []
+    /// crafted, fractured, desecrated, unrevealed, forgemark
+    pub kind: str = ""
+    pub crafted: bool = false
+}
+
+pub struct Item {
+    pub cls: str
+    pub rarity: str
+    pub name: str
+    pub base: str
+    pub level: i64 = 0
+    pub affixes: Vec<Affix> = []
+    /// implicits, runes
+    pub others: Vec<str> = []
+    /// Corrupted, Mirrored, Sanctified: nothing can be changed any more
+    pub locked: str = ""
+    pub unidentified: bool = false
+    pub quality: i64 = 0
+    /// read without the game's own tiers
+    pub guess: bool = false
+}
+
+/// Whether the other can be this very item after one more step: something on it is still there.
+pub fn Item.same_as(it: Item, later: Item) -> bool {
+    if it.affixes.is_empty() { return true }
+    if later.affixes.is_empty() { return it.rarity == later.rarity }
+    for a in it.affixes {
+        for b in later.affixes {
+            if a.text == b.text { return true }
+        }
+    }
+    false
+}
+
+/// The base in the names of an item: its last name, or the longest base inside it.
+pub fn base_of(names: [str], bases: Map<str, BaseFact>) -> str {
+    let last = names[names.len() - 1].clone()
+    if bases.contains_str(last) { return last }
+    let best = ""
+    let size: u64 = 0
+    for b in bases.keys_view() {
+        if b.len() > size && last.contains(b) {
+            best = b.clone()
+            size = b.len()
+        }
+    }
+    if size > 0 { best } else { last }
+}
+
+/// A modifier as it stands in the text, before we know what it is. said: the game named it in a line of its own.
+@derive(Eq)
+priv struct Found { side: str = "", tier: i64 = 0, name: str = "", lines: Vec<str> = [], kind: str = "", crafted: bool = false, said: bool = false }
+
+priv const KIND: str = r"\s*\((implicit|enchant|rune|crafted|fractured|desecrated|augmented|mutated|bonded|unscalable value)\)\s*$"
+priv const SIDE: str = r"\b(Prefix|Suffix|Implicit|Enhancement|Enchant|Rune|Augment|Bonded)\b"        // in the game's line about a modifier:
+priv const TIER: str = r"\((?:Tier|Rank): (\d+)"                                                      // { Prefix Modifier "Virile" (Tier: 2) — Life }
+priv const ABOUT: str = r"(Can (only )?be |Place |Right.click|Shift.click|Used |Take this|Travel |Give |This item|Note: |Bring |Attach |Socket |A stack of|Stack )"
+
+/// The item in a copied text, or `.None` if it is not one.
+pub fn parse(text: str, facts: Facts) -> Option<Item> {
+    let plain = text.replace("\r", "")
+    if items.re.Re.new(r"\s*Item Class: ", "").begins(plain) is .None { return .None }
+    let parts: Vec<Vec<str>> = []
+    for p in items.re.Re.new(r"\n-{5,}\n?", "").split(plain) {
+        let lines: Vec<str> = []
+        for l in p.split("\n") {
+            let bare = items.re.strip(l).to_owned()
+            if !bare.is_empty() { lines.push(move bare) }
+        }
+        if !lines.is_empty() { parts.push(move lines) }
+    }
+    let it = Item { cls: "", rarity: "", name: "", base: "" }
+    let names: Vec<str> = []
+    for l in parts[0] {
+        let at = l.find(": ") ?? l.len()
+        let k = l[..at].clone()
+        if at < l.len() && k == "Item Class" { it.cls = l[at + 2..].clone() }
+        else if at < l.len() && k == "Rarity" { it.rarity = l[at + 2..].clone() }
+        else if !l.starts_with("You cannot use this item") { names.push(if l.starts_with("Superior ") { l[9..].clone() } else { l.clone() }) }
+    }
+    if names.is_empty() { return .None }
+    it.name = names[0].clone()
+    it.base = base_of(names, facts.affixes.bases)
+    let level = items.re.Re.new(r"^Item Level: (\d+)", "m").search(plain)
+    if level is .Some(m) { it.level = to_int(m.text(plain, 1)) }
+    if items.re.Re.new(r"^Quality[^:]*: \+?(\d+)%", "m").search(plain) is .Some(m) { it.quality = to_int(m.text(plain, 1)) }
+
+    let found = read_found(parts, level is .None, mut it)
+    if !facts.affixes.bases.contains_str(it.base) {
+        for f in found {
+            for l in f.lines { it.others.push(shown(l)) }
+        }
+        return .Some(it)
+    }
+    let pool = Pool.new(facts, it.base) catch { NotFound { .. } => return .Some(it) }
+    let loose: Vec<Found> = []
+    for f in move found {
+        if !f.side.is_empty() && f.side != "prefix" && f.side != "suffix" {
+            for l in f.lines { it.others.push(shown(l)) }
+        } else if f.said || f.kind == "forgemark" { it.affixes.push(as_named(pool, f)) }
+        else { loose.push(move f) }
+    }
+    if !loose.is_empty() {
+        it.guess = true
+        let more = as_loose(pool, loose, it.level)
+        it.affixes.append_move(move more)
+    }
+    .Some(it)
+}
+
+/// The modifiers in the parts below the name, and what else stands there. seen: there is no line with the item level to wait for.
+priv fn read_found(parts: [Vec<str>], seen: bool, mut it: Item) -> Vec<Found> {
+    let kind = items.re.Re.new(KIND, "i")
+    let side = items.re.Re.new(SIDE, "i")
+    let tier = items.re.Re.new(TIER, "")
+    let about = items.re.Re.new(ABOUT, "")
+    let name = items.re.Re.new("\"([^\"]+)\"", "")
+    let fractured = items.re.Re.new("fractured", "i")
+    let desecrated = items.re.Re.new("desecrated", "i")
+    let crafted = items.re.Re.new("crafted", "i")
+    let hidden = items.re.Re.new(r"(?:Unrevealed )?Desecrated (Prefix|Suffix)(?: Modifier)?", "i")
+    let mark = items.re.Re.new(r"(Greater |Perfect )?Forgemark.*|Bloodmark.*", "")
+    let note = items.re.Re.new(r"\(.*\)$", "")
+    let label = items.re.Re.new(r"[A-Z][\w' ]{2,40}: ", "")
+    let begun = seen
+    // `all` keeps every one that began; `there` says which of them count, because one can be taken back while lines still go to it
+    let all: Vec<Found> = []
+    let there: Vec<u64> = []
+    for n in 1..parts.len() {
+        let now: Option<u64> = .None
+        for l in parts[n] {
+            if l == "Corrupted" || l == "Twice Corrupted" || l == "Mirrored" || l == "Sanctified" {
+                it.locked = if l.contains("Corrupted") { "Corrupted" } else { l.clone() }
+                continue
+            }
+            if l == "Unidentified" {
+                it.unidentified = true
+                continue
+            }
+            if l.starts_with("Item Level:") {
+                begun = true
+                continue
+            }
+            if l.starts_with("{") {
+                let f = Found { said: true, crafted: crafted.has(l) }
+                if side.search(l) is .Some(m) { f.side = items.re.lower(m.text(l, 1).to_owned()) }
+                if tier.search(l) is .Some(m) { f.tier = to_int(m.text(l, 1).to_owned()) }
+                if name.search(l) is .Some(m) { f.name = m.text(l, 1).to_owned() }
+                f.kind = if fractured.has(l) { "fractured" } else if desecrated.has(l) { "desecrated" } else if f.crafted { "crafted" } else { "" }
+                all.push(move f)
+                there.push(all.len() - 1)
+                now = .Some(all.len() - 1)
+                continue
+            }
+            if hidden.full(l) is .Some(m) {
+                if now is .Some(i) && all[i].lines.is_empty() {          // the line above only announced it
+                    let k = there.find_index { x => all[x] == all[i] }
+                    if k is .Some(gone) { let _ = there.remove(gone) ?? 0 }
+                }
+                all.push(Found { side: items.re.lower(m.text(l, 1).to_owned()), lines: [l.clone()], kind: "unrevealed", said: true })
+                there.push(all.len() - 1)
+                continue
+            }
+            if mark.full(l) is .Some(_) {
+                if now is .Some(i) && all[i].said && all[i].lines.is_empty() {
+                    all[i].lines.push(l.clone())
+                    all[i].kind = "forgemark"
+                } else {
+                    all.push(Found { lines: [l.clone()], kind: "forgemark" })
+                    there.push(all.len() - 1)
+                }
+                continue
+            }
+            if now is .Some(i) {
+                // reminders stand in brackets
+                if note.begins(l) is .None && about.begins(l) is .None { all[i].lines.push(kind.sub(l, "")) }
+                continue
+            }
+            if !begun || about.begins(l) is .Some(_) || label.begins(l) is .Some(_) || l == "Fractured Item" { continue }
+            let word = ""
+            let rest = l.clone()
+            while kind.search(rest) is .Some(m) {           // there can be several: "(implicit) (unscalable value)"
+                let one = items.re.lower(m.text(rest, 1).to_owned())
+                if word.is_empty() && one != "augmented" && one != "unscalable value" { word = one }
+                rest = kind.sub(rest, "")
+            }
+            let own = word == "implicit" || word == "enchant" || word == "rune" || word == "bonded"
+            all.push(Found { side: if own { "implicit" } else { "" }, lines: [move rest], crafted: word == "crafted", kind: word })
+            there.push(all.len() - 1)
+        }
+    }
+    let out: Vec<Found> = []
+    for i in there { out.push(all[i].clone()) }
+    out
+}
+
+/// The places a sentence can belong to.
+priv fn places(p: Pool, k: str) -> Vec<Place> { p.lines.lookup_str(k) ?? [] }
+
+priv fn all_numbers(lines: [str]) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for l in lines { out.append_copy(numbers(l)) }
+    out
+}
+
+/// A modifier the game itself described with its side, name and tier.
+priv fn as_named(pool: Pool, f: Found) -> Affix {
+    let lines: Vec<str> = []
+    for l in f.lines { lines.push(shown(l)) }
+    let a = Affix { text: std.text.join(lines, "\n"), side: f.side.clone(), values: all_numbers(f.lines), kind: f.kind.clone(), crafted: f.crafted }
+    if lines.is_empty() || f.kind == "unrevealed" || f.kind == "forgemark" { return a }
+    let keys: Vec<str> = []
+    for l in f.lines { keys.push(key(l)) }
+    let fits: Vec<Place> = []
+    for p in places(pool, keys[0]) {
+        let m = pool.at(p)
+        if (f.side.is_empty() || m.side == f.side) && m.parts.all({ x => keys.contains(key(x.text)) }) { fits.push(p) }
+    }
+    // by its name, else by its tier, else by its numbers
+    let best = fits.filter { p => pool.at(p).name == f.name }
+    if best.is_empty() && f.tier != 0 { best = fits.filter { p => pool.at(p).tier == f.tier } }
+    if best.is_empty() { best = fits.filter { p => pool.at(p).holds(a.values) } }
+    if best.is_empty() { best = move fits }
+    if best.is_empty() { return a }
+    let pick = best[0]
+    for p in best {
+        if named_before(pool.at(p), pool.at(pick), a.values) { pick = p }
+    }
+    let m = pool.at(pick).to_owned()
+    if a.side.is_empty() { a.side = m.side.clone() }
+    if a.kind.is_empty() && m.source == "abyss" { a.kind = "desecrated" }
+    a.mod = .Some(move m)
+    a
+}
+
+/// Whether the first fits better: its numbers, then more sentences, then one that can roll.
+priv fn named_before(a: Mod, b: Mod, values: [f64]) -> bool {
+    let (x, y) = (a.holds(values), b.holds(values))
+    if x != y { return x }
+    if a.parts.len() != b.parts.len() { return a.parts.len() > b.parts.len() }
+    a.source == "roll" && b.source != "roll"
+}
+
+/// Takes one out of the list: the first that is the same.
+priv fn drop_one(mut left: Vec<u64>, found: [Found], i: u64) {
+    if left.find_index({ x => found[x] == found[i] }) is .Some(k) { let _ = left.remove(k) ?? 0 }
+}
+
+priv fn from_lines(m: Mod, found: [Found], rows: [u64]) -> Affix {
+    let texts: Vec<str> = []
+    let values: Vec<f64> = []
+    let kind = ""
+    let crafted = false
+    for r in rows {
+        texts.push(shown(found[r].lines[0]))
+        values.append_copy(numbers(found[r].lines[0]))
+        if kind.is_empty() { kind = found[r].kind.clone() }
+        crafted = crafted || found[r].kind == "crafted"
+    }
+    if kind.is_empty() && m.source == "abyss" { kind = "desecrated" }
+    Affix { text: std.text.join(texts, "\n"), side: m.side.clone(), mod: .Some(m.clone()), values, kind, crafted }
+}
+
+/// Lines without a description: find modifiers whose sentences and ranges fit, those with two sentences first.
+priv fn as_loose(pool: Pool, found: [Found], level: i64) -> Vec<Affix> {
+    let ilvl = if level == 0 { 100 } else { level }
+    let left: Vec<u64> = []
+    let keys: Vec<str> = []
+    let values: Vec<Vec<f64>> = []
+    for i in 0..found.len() {
+        left.push(i)
+        keys.push(key(found[i].lines[0]))
+        values.push(numbers(found[i].lines[0]))
+    }
+    let out: Vec<Affix> = []
+    let many: Map<u64, Place> = Map.new()
+    for k in keys {
+        for p in places(pool, k) {
+            if pool.at(p).parts.len() > 1 { let _ = many.put(pool.at(p).id, p) }
+        }
+    }
+    let long = many.values()
+    long.sort_by { a, b => pool.at(b).parts.len().cmp(pool.at(a).parts.len()) }
+    for place in long {
+        let m = pool.at(place)
+        let rows: Vec<u64> = []
+        for n in 0..m.parts.len() {
+            let k = key(m.parts[n].text)
+            for f in left {
+                if keys[f] == k && !rows.any({ r => found[r] == found[f] }) && hold(m.parts[n..n + 1], values[f]) {
+                    rows.push(f)
+                    break
+                }
+            }
+        }
+        if rows.len() < m.parts.len() || m.level > ilvl { continue }
+        let alone = rows.all { r =>
+            places(pool, keys[r]).any { p => pool.at(p).parts.len() == 1 && pool.at(p).level <= ilvl && pool.at(p).holds(values[r]) }
+        }
+        if !alone || found.len() > 6 {
+            for r in rows { drop_one(mut left, found, r) }
+            out.push(from_lines(m, found, rows))
+        }
+    }
+    for f in left.clone() {
+        let pick: Option<Place> = .None
+        let prefixes = count_side(out, "prefix")
+        let suffixes = count_side(out, "suffix")
+        for p in places(pool, keys[f]) {
+            let m = pool.at(p)
+            if m.parts.len() != 1 || !m.holds(values[f]) { continue }
+            let full = (if m.side == "prefix" { prefixes } else { suffixes }) >= pool.most
+            let rank = (m.source != "roll", full, m.level > ilvl, m.tier)
+            if pick is .Some(old) {
+                let o = pool.at(old)
+                let there = (if o.side == "prefix" { prefixes } else { suffixes }) >= pool.most
+                if !loose_before(rank, (o.source != "roll", there, o.level > ilvl, o.tier)) { continue }
+            }
+            pick = .Some(p)
+        }
+        if pick is .Some(p) {
+            drop_one(mut left, found, f)
+            out.push(from_lines(pool.at(p), found, [f]))
+        }
+    }
+    for f in left {                                     // two modifiers added together, or one we do not know
+        let near = places(pool, keys[f])
+        out.push(Affix { text: shown(found[f].lines[0]), side: if near.len() > 0 { pool.at(near[0]).side.clone() } else { "" }, values: values[f].clone(), kind: found[f].kind.clone(), crafted: found[f].crafted })
+    }
+    out
+}
+
+priv fn count_side(affixes: [Affix], side: str) -> i64 {
+    let n: i64 = 0
+    for a in affixes {
+        if a.side == side { n += 1 }
+    }
+    n
+}
+
+/// One that can roll before one that cannot, then where there is room, then what this item level allows, then the better tier.
+priv fn loose_before(a: (bool, bool, bool, i64), b: (bool, bool, bool, i64)) -> bool {
+    if a.0 != b.0 { return b.0 }
+    if a.1 != b.1 { return b.1 }
+    if a.2 != b.2 { return b.2 }
+    a.3 < b.3
+}

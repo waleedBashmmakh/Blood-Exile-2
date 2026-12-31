@@ -1,0 +1,116 @@
+/// The page's addresses, pictures and words, and the page itself on a window that is never shown.
+namespace temple
+
+test "only the page's own files have an address" {
+    assert path_of("temple://solver/index.html") == .Some("index.html") && path_of("temple://solver/") == .Some("index.html")
+    assert path_of("temple://solver/assets/IconGarrison.webp?x=1#y") == .Some("assets/IconGarrison.webp")
+    assert path_of("temple://solver/__shot.png") == .Some(SHOT)
+    for bad in ["temple://solver/../overlay.py", "temple://solver/%2e%2e/overlay.py", "temple://solver/a/../../b.js", "temple://solver//etc/x.js", "temple://solver/c:/x.js"
+        "temple://solver/a\\b.js", "temple://solver/.git/x.js", "temple://solver/a/", "temple://other/index.html", "https://solver/index.html", "file:///index.html", ""] {
+        assert path_of(bad) == .None
+    }
+    assert type_of("a/b.mjs") == .Some("text/javascript") && type_of("a.webp") == .Some("image/webp") && type_of("a.py") == .None && type_of("mjs") == .None
+    assert is_ours("temple://solver/x") && is_ours("blob:temple://solver/1") && is_ours("data:text/plain,x")
+    assert !is_ours("https://temple:1/") && !is_ours("file:///c:/x") && !is_ours("about:blank")
+}
+
+test "the picture is a bitmap: from below, blue first, rows filled up" {
+    let rgb: Vec<u8> = [(i + 1).to_u8() for i in 0..18u64]
+    let b = bitmap(rgb, 3, 2)
+    assert b.len() == 54 + 24
+    assert b[..2] == [66u8, 77] && b[2] == 78u8 && b[10] == 54u8 && b[18] == 3u8 && b[22] == 2u8 && b[28] == 24u8
+    assert b[54..66] == [12u8, 11, 10, 15, 14, 13, 18, 17, 16, 0, 0, 0]
+    assert b[66..78] == [3u8, 2, 1, 6, 5, 4, 9, 8, 7, 0, 0, 0]
+    assert bitmap([1u8, 2, 3], 1, 1).len() == 58
+}
+
+test "lines of the page, and lines that are none" {
+    assert read_line("{\"state\":\"ready\"}") is .Some(.Ready)
+    let plan = "{\"state\":\"plan\",\"id\":4,\"steps\":[{\"n\":1,\"i\":80,\"name\":\"Path\",\"at\":\"I9\",\"icon\":\"\",\"arms\":[\"ne\",\"sw\"]}],\"later\":[],\"route\":[3],\"upgrades\":[],\"notes\":[\"a\"],\"strategy\":\"Full Temple\",\"placed\":[80],\"geometry\":{\"x\":1.5,\"y\":2,\"dx\":3,\"dy\":4,\"width\":100,\"height\":50},\"something\":{\"new\":1}}"
+    let .Some(.Answer { id, answer }) = read_line(plan) else { assert false; return }
+    assert id == 4 && answer.state is .Plan && answer.steps[0].arms.len() == 2 && answer.placed == [80i64] && !answer.more && !answer.old
+    let .Some(.Answer { answer: again, .. }) = read_line(write(answer)) else { assert false; return }
+    assert again == answer
+    for bad in ["", "hello", "{}", "[]", "{\"state\":\"unheard of\"}", "{\"state\":\"plan\",\"id\":1}", "{\"state\":5}"] { assert read_line(bad) is .None }
+}
+
+test "the names of interfaces as Windows wants them" {
+    assert iid("4E8A3389-C9D8-4BD2-B6B5-124FEE6CC14D") == [0x89u8, 0x33, 0x8A, 0x4E, 0xD8, 0xC9, 0xD2, 0x4B, 0xB6, 0xB5, 0x12, 0x4F, 0xEE, 0x6C, 0xC1, 0x4D]
+    for kind in ENVIRONMENT_MADE..PROCESS_FAILED + 1 { assert iid(iid_of(kind)).len() == 16 }
+}
+
+// ---------- the page itself ----------
+priv fn ms() -> u64 { std.perf.now_ns() / 1_000_000 }
+
+/// Hands out this thread's messages for a while.
+priv fn pump(wait: u32) needs { win.Os } {
+    let _ = win.Os.wait_for_message(0, 0, wait, 0x04FF, 0x0004)
+    let m = win.Message {}
+    while win.Os.peek_message(mut m, 0, 0, 0, 1) != 0 {
+        let _ = win.Os.translate(m)
+        let _ = win.Os.dispatch(m)
+    }
+}
+
+priv fn next_event(mut t: Temple) -> Option<Event> needs { win.Os, Web } {
+    let end = ms() + 25000
+    while ms() < end {
+        if t.next() is .Some(e) { return .Some(e) }
+        pump(20)
+    }
+    .None
+}
+
+/// Lets the page say something with a script and waits for it.
+priv fn hear(mut t: Temple, script: str) -> str needs { win.Os, Web } {
+    t.run("(async () => { let r; try { r = await ($script) } catch (e) { r = 'refused' } console.log('POE2OVERLAY ' + JSON.stringify({state: 'error', id: ${t.count}, note: String(r)})) })()")
+    match next_event(mut t) { .Some(.Problem { answer }) => answer.note, _ => "nothing" }
+}
+
+@timeout(ms: 120000)
+test "the page runs unseen, nothing gets out, and what it saved is there the next time" {
+    provide { std.sys.Host } { provide { win.Windows, Web } {
+        let store = std.r#test.TempDir.new()?
+        let front = win.Os.foreground()
+        let place = ".."
+        let t = Temple.open(place, store.path()) catch { Trouble { why, .. } => { std.sys.Stdio.eprintln(why); assert false; return } }
+        // a picture handed over before the page is there; a black one is no temple
+        t.look(Vec.filled<u8>(640 * 360 * 3, 0), 640, 360)
+        assert next_event(mut t) == .Some(.Ready)
+        let said = next_event(mut t)
+        assert said == .Some(.Problem { answer: Answer.of(.None) })
+        assert t.process() != 0
+
+        assert hear(mut t, "fetch('https://overlay.invalid/a')") == "refused"
+        assert hear(mut t, "new Promise((y, n) => { const i = new Image(); i.onload = () => y('came'); i.onerror = n; i.src = 'https://overlay.invalid/b.png' })") == "refused"
+        assert hear(mut t, "fetch('/../overlay.py').then(r => r.ok ? 'came' : 'refused')") == "refused"
+        assert hear(mut t, "typeof RTCPeerConnection + typeof WebSocket + typeof EventSource + typeof WebTransport") == "undefinedundefinedundefinedundefined"
+        assert hear(mut t, "window.open('https://overlay.invalid/c') === null") == "true"
+        assert hear(mut t, "innerWidth + 'x' + innerHeight + ' ' + devicePixelRatio").contains(" 1")
+
+        // starting anew: the page is there again and still answers
+        t.refresh()
+        t.look(Vec.filled<u8>(640 * 360 * 3, 0), 640, 360)
+        assert next_event(mut t) == .Some(.Ready)
+        assert next_event(mut t) == .Some(.Problem { answer: Answer.of(.None) })
+
+        assert hear(mut t, "(localStorage.setItem('overlay-test', 'kept'), 'done')") == "done"
+        assert Web.window_visible(t.window) == 0 && win.Os.foreground() == front
+        t.close()                                               // at once: nothing waits for the disk
+
+        let u = Temple.open(place, store.path()) catch { _ => { assert false; return } }
+        assert next_event(mut u) == .Some(.Ready)
+        assert hear(mut u, "localStorage.getItem('overlay-test')") == "kept"
+        u.close()
+
+        // the browser goes a moment later, and its files with it
+        let end = ms() + 8000
+        while ms() < end {
+            pump(50)
+            let gone = true
+            std.sys.Fs.remove_tree(store.path()) catch { _ => gone = false }
+            if gone { break }
+        }
+        std.r#test.TempDir.close_quiet(move store)
+    } }
+}

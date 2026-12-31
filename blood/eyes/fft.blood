@@ -1,0 +1,410 @@
+/// The Fourier transforms that crystals.blood and mapreader.blood search with.
+///
+/// Eight transforms run side by side, one in each lane of a vector: eight rows, or eight columns. A picture is real, so
+/// two of them share one transform along the rows, and only the left half of the spectrum is kept.
+namespace eyes
+
+/// Eight numbers that go through a transform together.
+priv const LANES: u64 = 8
+
+/// How to transform a length made of the factors 2, 3 and 5.
+priv struct Fft {
+    n: u64,
+    steps: Vec<u64>,            // the factors, in the order they are used
+    turns: Vec<f32>,            // for each step and place: cosine and sine for the 2nd, 3rd ... input
+}
+
+/// The next size that a Fourier transform is quick with. Even, because of the half spectrum.
+priv fn _smooth(n: u64) -> u64 {
+    let size = n + n % 2
+    while true {
+        let m = size
+        for k in [2u64, 3, 5] {
+            while m % k == 0 { m = m / k }
+        }
+        if m == 1 { return size }
+        size += 2
+    }
+    size
+}
+
+priv fn fft_new(n: u64) -> Fft {
+    let steps: Vec<u64> = []
+    let left = n
+    for k in [5u64, 3, 4, 2] {
+        while left % k == 0 {
+            steps.push(k)
+            left = left / k
+        }
+    }
+    assert left == 1
+    let turns: Vec<f32> = []
+    let size = n
+    for r in steps {
+        for p in 0..size / r {
+            for j in 1..r {
+                let angle = -std.f64.TAU * ((p * j) % size).to_f64() / size.to_f64()
+                turns.push(std.f64.cos(angle).to_f32())
+                turns.push(std.f64.sin(angle).to_f32())
+            }
+        }
+        size = size / r
+    }
+    Fft { n, steps, turns }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn _at(x: [f32], i: u64) -> simd<f32, 8> { std.simd.f32x8.load_slice(x, i * 8) }
+
+@inline(always)
+@overflow(wrap)
+priv fn _put(v: simd<f32, 8>, mut x: [f32], i: u64) { std.simd.f32x8.store_slice(v, mut x, i * 8) }
+
+/// Writes a number turned by the angle at turns[t].
+@inline(always)
+priv fn _turned(re: simd<f32, 8>, im: simd<f32, 8>, turns: [f32], t: u64, mut yr: [f32], mut yi: [f32], i: u64) {
+    let c = std.simd.f32x8.splat(turns[t])
+    let s = std.simd.f32x8.splat(turns[t + 1])
+    _put(std.simd.f32x8.fma(re, c, -(im * s)), mut yr, i)
+    _put(std.simd.f32x8.fma(re, s, im * c), mut yi, i)
+}
+
+/// One step of the transform: many small ones of length r. `many` numbers lie between neighbours of one of them.
+@overflow(wrap)
+priv fn _step(r: u64, size: u64, many: u64, turns: [f32], xr: [f32], xi: [f32], mut yr: [f32], mut yi: [f32]) {
+    let m = size / r
+    for p in 0..m {
+        let t = p * (r - 1) * 2
+        for q in 0..many {
+            let i = many * p + q
+            let o = many * r * p + q
+            if r == 4 {
+                let (ar, ai) = (_at(xr, i), _at(xi, i))
+                let (br, bi) = (_at(xr, i + many * m), _at(xi, i + many * m))
+                let (cr, ci) = (_at(xr, i + many * m * 2), _at(xi, i + many * m * 2))
+                let (dr, di) = (_at(xr, i + many * m * 3), _at(xi, i + many * m * 3))
+                let (sr, si, tr, ti) = (ar + cr, ai + ci, ar - cr, ai - ci)
+                let (ur, ui, vr, vi) = (br + dr, bi + di, br - dr, bi - di)
+                _put(sr + ur, mut yr, o)
+                _put(si + ui, mut yi, o)
+                if p == 0 {
+                    _put(tr + vi, mut yr, o + many)
+                    _put(ti - vr, mut yi, o + many)
+                    _put(sr - ur, mut yr, o + many * 2)
+                    _put(si - ui, mut yi, o + many * 2)
+                    _put(tr - vi, mut yr, o + many * 3)
+                    _put(ti + vr, mut yi, o + many * 3)
+                } else {
+                    _turned(tr + vi, ti - vr, turns, t, mut yr, mut yi, o + many)
+                    _turned(sr - ur, si - ui, turns, t + 2, mut yr, mut yi, o + many * 2)
+                    _turned(tr - vi, ti + vr, turns, t + 4, mut yr, mut yi, o + many * 3)
+                }
+            } else if r == 2 {
+                let (ar, ai) = (_at(xr, i), _at(xi, i))
+                let (br, bi) = (_at(xr, i + many * m), _at(xi, i + many * m))
+                _put(ar + br, mut yr, o)
+                _put(ai + bi, mut yi, o)
+                _turned(ar - br, ai - bi, turns, t, mut yr, mut yi, o + many)
+            } else if r == 3 {
+                let half = std.simd.f32x8.splat(-0.5)
+                let k = std.simd.f32x8.splat(0.8660254037844386)
+                let (ar, ai) = (_at(xr, i), _at(xi, i))
+                let (br, bi) = (_at(xr, i + many * m), _at(xi, i + many * m))
+                let (cr, ci) = (_at(xr, i + many * m * 2), _at(xi, i + many * m * 2))
+                let (sr, si) = (br + cr, bi + ci)
+                let (dr, di) = ((br - cr) * k, (bi - ci) * k)
+                let (tr, ti) = (std.simd.f32x8.fma(sr, half, ar), std.simd.f32x8.fma(si, half, ai))
+                _put(ar + sr, mut yr, o)
+                _put(ai + si, mut yi, o)
+                _turned(tr + di, ti - dr, turns, t, mut yr, mut yi, o + many)
+                _turned(tr - di, ti + dr, turns, t + 2, mut yr, mut yi, o + many * 2)
+            } else {
+                let c1 = std.simd.f32x8.splat(0.30901699437494745)
+                let c2 = std.simd.f32x8.splat(-0.8090169943749475)
+                let s1 = std.simd.f32x8.splat(0.9510565162951535)
+                let s2 = std.simd.f32x8.splat(0.5877852522924731)
+                let (ar, ai) = (_at(xr, i), _at(xi, i))
+                let (br, bi) = (_at(xr, i + many * m), _at(xi, i + many * m))
+                let (cr, ci) = (_at(xr, i + many * m * 2), _at(xi, i + many * m * 2))
+                let (dr, di) = (_at(xr, i + many * m * 3), _at(xi, i + many * m * 3))
+                let (er, ei) = (_at(xr, i + many * m * 4), _at(xi, i + many * m * 4))
+                let (pr, pi, qr, qi) = (br + er, bi + ei, br - er, bi - ei)
+                let (ur, ui, vr, vi) = (cr + dr, ci + di, cr - dr, ci - di)
+                let gr = std.simd.f32x8.fma(ur, c2, std.simd.f32x8.fma(pr, c1, ar))
+                let gi = std.simd.f32x8.fma(ui, c2, std.simd.f32x8.fma(pi, c1, ai))
+                let hr = std.simd.f32x8.fma(ur, c1, std.simd.f32x8.fma(pr, c2, ar))
+                let hi = std.simd.f32x8.fma(ui, c1, std.simd.f32x8.fma(pi, c2, ai))
+                let kr = std.simd.f32x8.fma(qr, s1, vr * s2)
+                let ki = std.simd.f32x8.fma(qi, s1, vi * s2)
+                let lr = std.simd.f32x8.fma(qr, s2, -(vr * s1))
+                let li = std.simd.f32x8.fma(qi, s2, -(vi * s1))
+                _put(ar + pr + ur, mut yr, o)
+                _put(ai + pi + ui, mut yi, o)
+                _turned(gr + ki, gi - kr, turns, t, mut yr, mut yi, o + many)
+                _turned(hr + li, hi - lr, turns, t + 2, mut yr, mut yi, o + many * 2)
+                _turned(hr - li, hi + lr, turns, t + 4, mut yr, mut yi, o + many * 3)
+                _turned(gr - ki, gi + kr, turns, t + 6, mut yr, mut yi, o + many * 4)
+            }
+        }
+    }
+}
+
+/// Transforms x, eight at a time. The answer lies in a when this returns true, else in b.
+/// Handing over the imaginary part as the real one, in and out, gives the way back (times n).
+priv fn fft_run(f: Fft, xr: [f32], xi: [f32], mut ar: [f32], mut ai: [f32], mut br: [f32], mut bi: [f32]) -> bool {
+    let size = f.n
+    let many: u64 = 1
+    let t: u64 = 0
+    let turns = f.turns.view_of()
+    for k in 0..f.steps.len() {
+        let r = f.steps[k]
+        let here = turns[t..]
+        if k == 0 {
+            _step(r, size, many, here, xr, xi, mut ar, mut ai)
+        } else if k % 2 == 1 {
+            _step(r, size, many, here, ar, ai, mut br, mut bi)
+        } else {
+            _step(r, size, many, here, br, bi, mut ar, mut ai)
+        }
+        t += size / r * (r - 1) * 2
+        size = size / r
+        many = many * r
+    }
+    f.steps.len() % 2 == 1
+}
+
+// ---------- pictures ----------
+/// Half the spectrum of a real picture. Eight columns lie side by side, then the next row of the same eight.
+priv struct Spectrum { re: Vec<f32>, im: Vec<f32> }
+
+/// Room and plans for the transforms of pictures up to w x h. Pictures are planes of rows, each `stride` numbers long; both
+/// the stride and the number of rows in memory are multiples of eight.
+priv struct Grid {
+    w: u64,
+    h: u64,
+    across: Fft,
+    down: Fft,
+    blocks: u64,                // how many times eight columns
+    high: u64,                  // the rows a block has in memory: h made a multiple of eight
+    xr: Vec<f32>, xi: Vec<f32>, // what goes into a transform, and the two places where it is worked on
+    ar: Vec<f32>, ai: Vec<f32>,
+    br: Vec<f32>, bi: Vec<f32>,
+}
+
+priv fn grid_new(w: u64, h: u64) -> Grid {
+    // pictures lie in memory in rows of a multiple of eight, which may be a little more than the transform is wide
+    let room = _eights(std.num.max(w, h)) * LANES
+    Grid {
+        w, h, across: fft_new(w), down: fft_new(h), blocks: (w / 2 + 1 + 7) / 8, high: _eights(h),
+        xr: Vec.filled(room, 0.0), xi: Vec.filled(room, 0.0),
+        ar: Vec.filled(room, 0.0), ai: Vec.filled(room, 0.0),
+        br: Vec.filled(room, 0.0), bi: Vec.filled(room, 0.0),
+    }
+}
+
+priv fn spectrum_new(g: Grid) -> Spectrum {
+    let n = g.blocks * g.high * LANES
+    Spectrum { re: Vec.filled(n, 0.0), im: Vec.filled(n, 0.0) }
+}
+
+/// n made a multiple of eight.
+@inline
+priv fn _eights(n: u64) -> u64 { (n + 7) / 8 * 8 }
+
+/// What the numbers of a spectrum have to be multiplied with, once, so that there and back changes nothing.
+priv fn _unit(g: Grid) -> f32 { (1.0 / (4 * g.w * g.h).to_f64()).to_f32() }
+
+@inline(always)
+priv fn _lo1(x: simd<f32, 8>, y: simd<f32, 8>) -> simd<f32, 8> {
+    let (a, b) = (x.to_array(), y.to_array())
+    std.simd.f32x8.from_array([a[0], b[0], a[1], b[1], a[4], b[4], a[5], b[5]])
+}
+@inline(always)
+priv fn _hi1(x: simd<f32, 8>, y: simd<f32, 8>) -> simd<f32, 8> {
+    let (a, b) = (x.to_array(), y.to_array())
+    std.simd.f32x8.from_array([a[2], b[2], a[3], b[3], a[6], b[6], a[7], b[7]])
+}
+@inline(always)
+priv fn _lo2(x: simd<f32, 8>, y: simd<f32, 8>) -> simd<f32, 8> {
+    let (a, b) = (x.to_array(), y.to_array())
+    std.simd.f32x8.from_array([a[0], a[1], b[0], b[1], a[4], a[5], b[4], b[5]])
+}
+@inline(always)
+priv fn _hi2(x: simd<f32, 8>, y: simd<f32, 8>) -> simd<f32, 8> {
+    let (a, b) = (x.to_array(), y.to_array())
+    std.simd.f32x8.from_array([a[2], a[3], b[2], b[3], a[6], a[7], b[6], b[7]])
+}
+@inline(always)
+priv fn _lo4(x: simd<f32, 8>, y: simd<f32, 8>) -> simd<f32, 8> {
+    let (a, b) = (x.to_array(), y.to_array())
+    std.simd.f32x8.from_array([a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]])
+}
+@inline(always)
+priv fn _hi4(x: simd<f32, 8>, y: simd<f32, 8>) -> simd<f32, 8> {
+    let (a, b) = (x.to_array(), y.to_array())
+    std.simd.f32x8.from_array([a[4], a[5], a[6], a[7], b[4], b[5], b[6], b[7]])
+}
+
+/// Turns a square of 8 x 8 numbers on its side: from[start + k * apart] is row k, to[into + k * apart2] gets column k.
+@inline(always)
+priv fn _flip(from_: [f32], start: u64, apart: u64, mut to: [f32], into: u64, apart2: u64) {
+    let r0 = std.simd.f32x8.load_slice(from_, start)
+    let r1 = std.simd.f32x8.load_slice(from_, start + apart)
+    let r2 = std.simd.f32x8.load_slice(from_, start + apart * 2)
+    let r3 = std.simd.f32x8.load_slice(from_, start + apart * 3)
+    let r4 = std.simd.f32x8.load_slice(from_, start + apart * 4)
+    let r5 = std.simd.f32x8.load_slice(from_, start + apart * 5)
+    let r6 = std.simd.f32x8.load_slice(from_, start + apart * 6)
+    let r7 = std.simd.f32x8.load_slice(from_, start + apart * 7)
+    _flipped(r0, r1, r2, r3, r4, r5, r6, r7, mut to, into, apart2)
+}
+
+@inline(always)
+priv fn _flipped(
+    r0: simd<f32, 8>, r1: simd<f32, 8>, r2: simd<f32, 8>, r3: simd<f32, 8>,
+    r4: simd<f32, 8>, r5: simd<f32, 8>, r6: simd<f32, 8>, r7: simd<f32, 8>,
+    mut to: [f32], into: u64, apart: u64,
+) {
+    let (t0, t1, t2, t3) = (_lo1(r0, r1), _hi1(r0, r1), _lo1(r2, r3), _hi1(r2, r3))
+    let (t4, t5, t6, t7) = (_lo1(r4, r5), _hi1(r4, r5), _lo1(r6, r7), _hi1(r6, r7))
+    let (u0, u1, u2, u3) = (_lo2(t0, t2), _hi2(t0, t2), _lo2(t1, t3), _hi2(t1, t3))
+    let (u4, u5, u6, u7) = (_lo2(t4, t6), _hi2(t4, t6), _lo2(t5, t7), _hi2(t5, t7))
+    std.simd.f32x8.store_slice(_lo4(u0, u4), mut to, into)
+    std.simd.f32x8.store_slice(_lo4(u1, u5), mut to, into + apart)
+    std.simd.f32x8.store_slice(_lo4(u2, u6), mut to, into + apart * 2)
+    std.simd.f32x8.store_slice(_lo4(u3, u7), mut to, into + apart * 3)
+    std.simd.f32x8.store_slice(_hi4(u0, u4), mut to, into + apart * 4)
+    std.simd.f32x8.store_slice(_hi4(u1, u5), mut to, into + apart * 5)
+    std.simd.f32x8.store_slice(_hi4(u2, u6), mut to, into + apart * 6)
+    std.simd.f32x8.store_slice(_hi4(u3, u7), mut to, into + apart * 7)
+}
+
+/// The rows of two pictures of the same size: the first half of their transforms, still twice too large.
+@overflow(wrap)
+priv fn _rows_in(mut g: Grid, a: [f32], b: [f32], stride: u64, tall: u64, mut sa: Spectrum, mut sb: Spectrum) {
+    let w = g.w
+    let wide = std.num.min(stride, w)
+    // a plane may be wider in memory than the transform: what lies beyond is empty
+    let whole = wide / 8 * 8
+    _clear(mut g.xr, 0, w * 8)
+    _clear(mut g.xi, 0, w * 8)
+    let y: u64 = 0
+    while y < tall {
+        let x: u64 = 0
+        while x < whole {
+            _flip(a, y * stride + x, stride, mut g.xr, x * 8, 8)
+            _flip(b, y * stride + x, stride, mut g.xi, x * 8, 8)
+            x += 8
+        }
+        while x < wide {
+            for k in 0..8 {
+                g.xr[x * 8 + k] = a[(y + k) * stride + x]
+                g.xi[x * 8 + k] = b[(y + k) * stride + x]
+            }
+            x += 1
+        }
+        if fft_run(g.across, g.xr, g.xi, mut g.ar, mut g.ai, mut g.br, mut g.bi) {
+            _apart(g.ar, g.ai, w, g.high, g.blocks, y, mut sa, mut sb)
+        } else {
+            _apart(g.br, g.bi, w, g.high, g.blocks, y, mut sa, mut sb)
+        }
+        y += 8
+    }
+    // rows below the picture are empty
+    for k in 0..g.blocks {
+        let start = (k * g.high + y) * 8
+        let stop = (k + 1) * g.high * 8
+        _clear(mut sa.re, start, stop)
+        _clear(mut sa.im, start, stop)
+        _clear(mut sb.re, start, stop)
+        _clear(mut sb.im, start, stop)
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn _clear(mut x: [f32], start: u64, stop: u64) {
+    let none = std.simd.f32x8.splat(0.0)
+    let i = start
+    while i + 8 <= stop {
+        std.simd.f32x8.store_slice(none, mut x, i)
+        i += 8
+    }
+}
+
+/// Eight rows of two pictures went through one transform, as real and imaginary part: takes them apart.
+@overflow(wrap)
+priv fn _apart(re: [f32], im: [f32], w: u64, high: u64, blocks: u64, y: u64, mut sa: Spectrum, mut sb: Spectrum) {
+    let part: [f32; 256] = [0.0; 256]
+    for k in 0..blocks {
+        for i in 0..8 {
+            let at = k * 8 + i
+            let back = if at == 0 { 0 } else { w - at }
+            let (zr, zi) = (_at(re, at), _at(im, at))
+            let (mr, mi) = (_at(re, back), _at(im, back))
+            std.simd.f32x8.store_slice(zr + mr, mut part, i * 8)
+            std.simd.f32x8.store_slice(zi - mi, mut part, 64 + i * 8)
+            std.simd.f32x8.store_slice(zi + mi, mut part, 128 + i * 8)
+            std.simd.f32x8.store_slice(mr - zr, mut part, 192 + i * 8)
+        }
+        let to = (k * high + y) * 8
+        _flip(part, 0, 8, mut sa.re, to, 8)
+        _flip(part, 64, 8, mut sa.im, to, 8)
+        _flip(part, 128, 8, mut sb.re, to, 8)
+        _flip(part, 192, 8, mut sb.im, to, 8)
+    }
+}
+
+/// Eight columns of a spectrum, forward; the first number of their block is at `start`. The answer lies in (ar, ai) or (br, bi), see fft_run.
+@inline
+priv fn _column(f: Fft, s: Spectrum, start: u64, mut ar: [f32], mut ai: [f32], mut br: [f32], mut bi: [f32]) -> bool {
+    fft_run(f, s.re.view_of()[start..start + f.n * 8], s.im.view_of()[start..start + f.n * 8], mut ar, mut ai, mut br, mut bi)
+}
+
+/// Finishes the way back for two pictures at once: the rows 0..tall of the spectra whose columns are done already.
+@overflow(wrap)
+priv fn _rows_out(mut g: Grid, sa: Spectrum, sb: Spectrum, mut a: [f32], mut b: [f32], stride: u64, tall: u64) {
+    let (w, high) = (g.w, g.high)
+    let part: [f32; 256] = [0.0; 256]
+    let y: u64 = 0
+    while y < tall {
+        for k in 0..g.blocks {
+            let from_ = (k * high + y) * 8
+            _flip(sa.re, from_, 8, mut part, 0, 8)
+            _flip(sa.im, from_, 8, mut part, 64, 8)
+            _flip(sb.re, from_, 8, mut part, 128, 8)
+            _flip(sb.im, from_, 8, mut part, 192, 8)
+            for i in 0..8 {
+                let at = k * 8 + i
+                if at > w / 2 { break }
+                let (ar, ai) = (std.simd.f32x8.load_slice(part, i * 8), std.simd.f32x8.load_slice(part, 64 + i * 8))
+                let (br, bi) = (std.simd.f32x8.load_slice(part, 128 + i * 8), std.simd.f32x8.load_slice(part, 192 + i * 8))
+                _put(ar - bi, mut g.xr, at)
+                _put(ai + br, mut g.xi, at)
+                if at > 0 && at * 2 < w {
+                    _put(ar + bi, mut g.xr, w - at)
+                    _put(br - ai, mut g.xi, w - at)
+                }
+            }
+        }
+        // real and imaginary part change places, in and out: that turns the transform round
+        if fft_run(g.across, g.xi, g.xr, mut g.ai, mut g.ar, mut g.bi, mut g.br) {
+            _lay_down(g.ar, g.ai, mut a, mut b, stride, y)
+        } else {
+            _lay_down(g.br, g.bi, mut a, mut b, stride, y)
+        }
+        y += 8
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn _lay_down(re: [f32], im: [f32], mut a: [f32], mut b: [f32], stride: u64, y: u64) {
+    let x: u64 = 0
+    while x < stride {
+        _flip(re, x * 8, 8, mut a, y * stride + x, stride)
+        _flip(im, x * 8, 8, mut b, y * stride + x, stride)
+        x += 8
+    }
+}

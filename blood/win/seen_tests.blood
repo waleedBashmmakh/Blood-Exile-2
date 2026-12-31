@@ -1,0 +1,36 @@
+/// When the game counts as seen although something else has the keyboard.
+namespace win
+
+/// A desktop with these windows, the game being number 7.
+priv layer Pile(windows: Vec<Layer>): Desktop {
+    fn foreground() -> u64 { 0 }
+    fn class_of(hwnd: u64) -> str { if hwnd == 7 { GAME.1.clone() } else { "Other" } }
+    fn title_of(hwnd: u64) -> str { if hwnd == 7 { GAME.0.clone() } else { "Other" } }
+    fn client(_hwnd: u64) -> Option<Rect> { .None }
+    fn stack() -> Vec<Layer> { windows.clone() }
+    fn pointer() -> Option<(i64, i64)> { .None }
+    fn down(_key: i32) -> bool { false }
+    fn press(_keys: [Press]) -> u32 { 0 }
+    fn claim_key(_hwnd: u64, _id: i32, _mods: u32, _key: u32) {}
+    fn free_key(_hwnd: u64, _id: i32) {}
+    fn affinity(_hwnd: u64, _kind: u32) -> bool { false }
+    fn screen() -> u64 { 0 }
+    fn leave_screen(_dc: u64) {}
+    fn print(_hwnd: u64, _dc: u64) -> bool { false }
+}
+
+fn visible(windows: Vec<Layer>) -> bool { provide { Pile(windows) } { game_seen() } }
+fn lies(hwnd: u64, x: i64, y: i64, w: i64, h: i64) -> Layer { Layer { hwnd, area: Rect { x, y, w, h } } }
+
+test "only what really covers the game hides it" {
+    let game = lies(7, 0, 0, 2560, 1440)
+    assert visible([game])
+    assert visible([lies(1, 900, 300, 500, 700), game])                                                  // the price window of another overlay
+    assert visible([Layer { overlay: true, ..lies(1, 0, 0, 2560, 1440) }, game])                         // one that lies over the whole screen
+    assert visible([Layer { ours: true, ..lies(1, 0, 0, 2560, 1440) }, game])
+    assert visible([lies(1, 2560, 0, 1440, 2560), game])                                                 // a program on the other screen
+    assert !visible([lies(1, 0, 0, 2560, 1440), game])                                                   // the browser over the game
+    assert !visible([lies(1, 0, 0, 1300, 1440), game])                                                   // over half of it
+    assert visible([game, lies(1, 0, 0, 2560, 1440)])                                                    // behind it
+    assert !visible([lies(1, 0, 0, 800, 600)])                                                           // closed or put away
+}

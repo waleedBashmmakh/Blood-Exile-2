@@ -1,0 +1,160 @@
+/// The way out through WinHTTP, which is part of Windows: its certificates, its proxy, nothing to bring along.
+/// `provide { std.sys.Host, trade.WinHttp, trade.Net.Windows }` in the app; everything else only says `needs { trade.Net }`.
+namespace trade
+
+/// A session, a connection or a request of WinHTTP.
+@derive(Copy)
+@repr(transparent)
+priv struct Handle { priv raw: u64 }
+
+/// WinHTTP itself. Its handles may be used from every thread.
+pub shareable extern service WinHttp {
+    priv fn open(@ptr agent: [u16], access: u32, @ptr proxy: Option<[u16]>, @ptr bypass: Option<[u16]>, flags: u32) -> Option<Handle> = "WinHttpOpen"
+    priv fn connect(session: Handle, @ptr host: [u16], port: u16, reserved: u32) -> Option<Handle> = "WinHttpConnect"
+    priv fn request(connection: Handle, @ptr verb: [u16], @ptr path: [u16], @ptr version: Option<[u16]>, @ptr referrer: Option<[u16]>, accept: u64, flags: u32) -> Option<Handle> = "WinHttpOpenRequest"
+    priv fn timeouts(h: Handle, resolve: i32, connect: i32, send: i32, receive: i32) -> i32 = "WinHttpSetTimeouts"
+    priv fn set_number(h: Handle, option: u32, mut value: u32, size: u32) -> i32 = "WinHttpSetOption"
+    priv fn set_text(h: Handle, option: u32, @ptr value: [u16], length: u32) -> i32 = "WinHttpSetOption"
+    priv fn send(request: Handle, @ptr headers: [u16], length: u32, @ptr body: Option<[u8]>, size: u32, whole: u32, context: u64) -> i32 = "WinHttpSendRequest"
+    priv fn receive(request: Handle, reserved: u64) -> i32 = "WinHttpReceiveResponse"
+    priv fn number(request: Handle, what: u32, @ptr name: Option<[u16]>, mut value: u32, mut size: u32, index: u64) -> i32 = "WinHttpQueryHeaders"
+    priv fn headers(request: Handle, what: u32, @ptr name: Option<[u16]>, @ptr mut out: [u16], mut size: u32, index: u64) -> i32 = "WinHttpQueryHeaders"
+    priv fn read(request: Handle, @ptr mut out: [u8], room: u32, mut got: u32) -> i32 = "WinHttpReadData"
+    priv fn close(h: Handle) -> i32 = "WinHttpCloseHandle"
+    priv fn error() -> u32 = "GetLastError"
+}
+
+// from winhttp.h
+priv const AUTOMATIC_PROXY: u32 = 4
+priv const SECURE: u32 = 0x0080_0000
+priv const AS_WRITTEN: u32 = 0x40                            // the address is escaped already
+priv const OPTION_DISABLE: u32 = 63
+priv const NO_COOKIES: u32 = 1
+priv const NO_REDIRECTS: u32 = 2
+priv const NO_LOGIN: u32 = 4
+priv const OPTION_DECOMPRESS: u32 = 118
+priv const GZIP_AND_DEFLATE: u32 = 3
+priv const OPTION_FAST_FALLBACK: u32 = 140
+priv const OPTION_LOOK_UP: u32 = 165                         // the name to look up instead of the host's
+priv const STATUS_AS_NUMBER: u32 = 0x2000_0000 | 19
+priv const ALL_HEADERS: u32 = 22
+priv const TOO_SMALL: u32 = 122
+priv const CANNOT_CONNECT: u32 = 12029
+priv const CONNECTION_BROKE: u32 = 12030
+priv const SECURE_FAILURE: u32 = 12175
+
+pub layer Net.Windows: Net needs { WinHttp, std.sys.Dns } {
+    let session: Option<Handle> = open_session()
+    // Some networks reset IPv6 connections to these sites; IPv4 works everywhere. Once that helped, it is the first try.
+    let only_v4: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    defer end(session)
+
+    fn send(request: Request) -> Reply fails { Offline } {
+        let .Some(open) = session else { fail Offline { why: "WinHTTP does not start" } }
+        let to = std.url.parse_view(request.url) catch { std.Malformed { .. } => fail Offline { why: "no address" } }
+        if to.scheme != "https" || to.host.is_empty() || !to.userinfo.is_empty() { fail Offline { why: "not an address for us" } }
+        let v4 = only_v4.load(.Relaxed)
+        let first = ask_windows(open, request, to, if v4 { v4_of(to.host) } else { .None })
+        match move first {
+            .Ok(r) => r,
+            .Err(e) => {
+                if v4 || !(e.code == CANNOT_CONNECT || e.code == CONNECTION_BROKE || e.code == SECURE_FAILURE) { fail said(e) }
+                let address = v4_of(to.host)
+                if address.is_none() { fail said(e) }
+                match ask_windows(open, request, to, address) {
+                    .Ok(r) => {
+                        only_v4.store(true, .Relaxed)
+                        r
+                    },
+                    .Err(again) => fail said(again),
+                }
+            },
+        }
+    }
+}
+
+priv fn open_session() -> Option<Handle> needs { WinHttp } {
+    let h = WinHttp.open(wide(AGENT), AUTOMATIC_PROXY, .None, .None, 0)
+    if h is .Some(s) {
+        let (all, on) = (GZIP_AND_DEFLATE, 1u32)
+        let _ = WinHttp.set_number(s, OPTION_DECOMPRESS, mut all, 4)
+        let _ = WinHttp.set_number(s, OPTION_FAST_FALLBACK, mut on, 4)       // an older Windows does not know it
+    }
+    h
+}
+
+priv fn end(session: Option<Handle>) needs { WinHttp } {
+    if session is .Some(s) { let _ = WinHttp.close(s) }
+}
+
+/// Where it stopped, and what Windows says about it (0: it was us).
+priv struct Stop { step: str, code: u32 }
+
+priv fn said(e: Stop) -> Offline { Offline { why: if e.code == 0 { "${e.step}" } else { "${e.step}: Windows error ${e.code}" } } }
+
+/// The first IPv4 address of a host.
+priv fn v4_of(host: str) -> Option<str> needs { std.sys.Dns } {
+    let all = std.sys.Dns.resolve(host) catch { _ => return .None }
+    for a in all { if !a.contains(":") { return .Some("$a") } }
+    .None
+}
+
+/// A text for Windows: UTF-16 with a zero at the end.
+priv fn wide(text: str) -> Vec<u16> {
+    let out = std.utf16.utf8_to_utf16(text)
+    out.push(0)
+    out
+}
+
+/// One question, one answer. address: the address to go to instead of looking the host up.
+priv fn ask_windows(session: Handle, q: Request, to: std.url.View, address: Option<str>) -> Result<Reply, Stop> needs { WinHttp } {
+    let .Some(connection) = WinHttp.connect(session, wide(to.host), to.port ?? 443, 0) else { return .Err(Stop { step: "connect", code: WinHttp.error() }) }
+    defer { let _ = WinHttp.close(connection) }
+    let path: str = "${to.path}"
+    if to.query is .Some(query) { path.push("?"); path.push(query) }
+    let .Some(h) = WinHttp.request(connection, wide(q.method), wide(path), .None, .None, 0, SECURE | AS_WRITTEN) else { return .Err(Stop { step: "request", code: WinHttp.error() }) }
+    defer { let _ = WinHttp.close(h) }
+    let ms = (q.seconds * 1000).to_i32()
+    let _ = WinHttp.timeouts(h, ms, ms, ms, ms)
+    let off = NO_REDIRECTS | NO_LOGIN | (if q.cookies { 0 } else { NO_COOKIES })
+    if WinHttp.set_number(h, OPTION_DISABLE, mut off, 4) == 0 { return .Err(Stop { step: "options", code: WinHttp.error() }) }
+    if address is .Some(a) {
+        let name = wide(a)
+        if WinHttp.set_text(h, OPTION_LOOK_UP, name, name.len().to_u32()) == 0 { return .Err(Stop { step: "address", code: WinHttp.error() }) }
+    }
+    let headers = wide(if q.body.is_empty() { "Accept: */*\r\n" } else { "Accept: */*\r\nContent-Type: application/json\r\n" })
+    let body = std.bytes.of_str(q.body)
+    let size = body.len().to_u32()
+    if WinHttp.send(h, headers, (headers.len() - 1).to_u32(), if size == 0 { .None } else { .Some(body) }, size, size, 0) == 0 { return .Err(Stop { step: "send", code: WinHttp.error() }) }
+    if WinHttp.receive(h, 0) == 0 { return .Err(Stop { step: "receive", code: WinHttp.error() }) }
+    let (status, four) = (0u32, 4u32)
+    if WinHttp.number(h, STATUS_AS_NUMBER, .None, mut status, mut four, 0) == 0 { return .Err(Stop { step: "status", code: WinHttp.error() }) }
+    let out = std.bytes.Bytes.new()
+    let part: Vec<u8> = Vec.filled(65536, 0)
+    while true {
+        let got: u32 = 0
+        if WinHttp.read(h, mut part, 65536, mut got) == 0 { return .Err(Stop { step: "read", code: WinHttp.error() }) }
+        if got == 0 { break }
+        if out.len() + got.to_u64() > q.most { return .Err(Stop { step: "the answer is too large", code: 0 }) }
+        out.push_bytes(part.view_of()[0..got.to_u64()])
+    }
+    .Ok(Reply { status, headers: headers_of(h), body: std.bytes.Bytes.into_vec(move out) })
+}
+
+priv fn headers_of(h: Handle) -> Vec<(str, str)> needs { WinHttp } {
+    let out: Vec<(str, str)> = []
+    let room: Vec<u16> = Vec.filled(4096, 0)
+    let size: u32 = 8192                                     // in bytes, both ways
+    if WinHttp.headers(h, ALL_HEADERS, .None, mut room, mut size, 0) == 0 {
+        if WinHttp.error() != TOO_SMALL { return out }
+        room = Vec.filled(size.to_u64() / 2 + 1, 0)
+        size = (room.len() * 2).to_u32()
+        if WinHttp.headers(h, ALL_HEADERS, .None, mut room, mut size, 0) == 0 { return out }
+    }
+    let text = std.utf16.utf16_to_utf8_lossy(room.view_of()[0..std.num.min(size.to_u64() / 2, room.len())])
+    for line in text.split("\r\n") {
+        let at = line.find(":") ?? continue
+        out.push((line[0..at].trim(), line[at + 1..line.len()].trim()))
+    }
+    out
+}

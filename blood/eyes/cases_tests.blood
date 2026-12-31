@@ -1,0 +1,573 @@
+/// The answers of the Python version (cases/*.json, written by cases.py) against ours.
+namespace eyes
+
+priv fn case_file(name: str) -> std.json.Value needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
+    std.json.Value.parse_bytes(std.sys.Fs.read("eyes/cases/$name.json")?)?
+}
+
+priv fn at(v: std.json.Value, i: u64) -> view std.json.Value fails { NotFound } { v.at_view(i) ?? fail NotFound {} }
+priv fn part(v: std.json.Value, key: str) -> view std.json.Value fails { NotFound } { v.get_view(key) ?? fail NotFound {} }
+priv fn real(v: std.json.Value, i: u64) -> f64 fails { NotFound } { at(v, i)?.as_f64() ?? fail NotFound {} }
+priv fn whole(v: std.json.Value, i: u64) -> i64 fails { NotFound } { at(v, i)?.as_i64() ?? fail NotFound {} }
+priv fn size(v: std.json.Value, i: u64) -> u64 fails { NotFound } { at(v, i)?.as_u64() ?? fail NotFound {} }
+priv fn text(v: std.json.Value, i: u64) -> str fails { NotFound } { at(v, i)?.as_str() ?? fail NotFound {} }
+priv fn yes(v: std.json.Value, i: u64) -> bool fails { NotFound } { at(v, i)?.as_bool() ?? fail NotFound {} }
+priv fn rect_at(v: std.json.Value, i: u64) -> Rect fails { NotFound } { Rect { x: real(v, i)?, y: real(v, i + 1)?, w: real(v, i + 2)?, h: real(v, i + 3)? } }
+
+/// The pictures of a file. Every second one gets the four bytes a pixel that Windows gives, so that both ways are tested.
+priv struct Gallery { shots: Vec<Shot>, wrong: Vec<str> }
+
+priv fn gallery(e: Eyes, scenes: std.json.Value) -> Gallery needs { std.sys.Fs } fails { NotFound, BadScene, BadData, std.sys.IoError } {
+    let g = Gallery { shots: [], wrong: [] }
+    for i in 0..scenes.len() {
+        let v = at(scenes, i)?
+        let base: Option<Shot> = if whole(v, 2)? >= 0 { .Some(g.shots[size(v, 2)?].clone()) } else { .None }
+        let shot = e.scene(size(v, 0)?, size(v, 1)?, at(v, 3)?, "../tests", base)?
+        if scene_sum(shot.picture()).to_u64() != size(v, 4)? { g.wrong.push("picture $i is not the same as in Python") }
+        g.shots.push(move shot)
+    }
+    for i in 0..g.shots.len() { if i % 2 == 1 { g.shots[i] = scene_screen(g.shots[i].picture()) } }
+    g
+}
+
+priv fn off(a: f64, b: f64, most: f64) -> bool { !((a - b).abs() <= most) }
+
+/// Fails with the first few differences.
+priv fn none(wrong: Vec<str>) needs { std.test.Asserts } {
+    let shown = ""
+    for i in 0..std.num.min(8, wrong.len()) { shown = "$shown\n  ${wrong[i]}" }
+    std.r#test.assert_msg(wrong.len() == 0, "${wrong.len()} differ from Python:$shown")
+}
+
+/// A state of the stash as cases.py writes it, less the numbers that need not be the same to the last digit.
+priv fn state_text(e: Eyes, st: StashState) -> str {
+    let out = "${st.tab}:"
+    for i in 0..st.items.len() {
+        let sl = e.layouts[st.layout].slots[i]
+        out.push(match st.items[i] {
+            .None => "- ",
+            .Some(item) => {
+                let n = if item.count is .Some(c) { "$c" } else { "?" }
+                if item.name == sl.name && sl.name.is_some() { "$n " } else { "${item.name ?? "unknown"}=$n " }
+            }
+        })
+    }
+    for c in st.clear { out.push(if c { "1" } else { "0" }) }
+    let hover = if st.hover is .Some(i) { "$i" } else { "-" }
+    "$out $hover ${st.unseen}"
+}
+
+priv fn row_text(v: std.json.Value) -> str fails { NotFound } {
+    let out = "${text(v, 0)?}:"
+    let items = at(v, 3)?
+    for i in 0..items.len() {
+        let x = at(items, i)?
+        if x.is_null() {
+            out.push("- ")
+        } else if x.is_array() {
+            let n = whole(x, 1)?
+            out.push("${at(x, 0)?.as_str() ?? "unknown"}=${if n < 0 { "?" } else { "$n" }} ")
+        } else {
+            let n = x.as_i64() ?? 0
+            out.push(if n < 0 { "? " } else { "$n " })
+        }
+    }
+    let hover = if at(v, 5)?.as_u64() is .Some(i) { "$i" } else { "-" }
+    "$out${text(v, 4)?} $hover ${size(v, 6)?}"
+}
+
+@timeout(ms: 180000)
+test "the stash: tabs, places, counts, names, tooltips, changes and the mouse" {
+    provide { std.sys.Host } {
+        let e = Eyes.load("../data")?
+        let c = case_file("stash")?
+        let g = gallery(e, part(c, "scenes")?)?
+        let runs = part(c, "runs")?
+        let looked: u64 = 0
+        for i in 0..runs.len() {
+            let run = at(runs, i)?
+            let s = scale_for(size(run, 0)?)
+            let r = StashReader.new()
+            e.nudge.clear()
+            let want: Option<view std.json.Value> = .None
+            for k in 0..at(run, 1)?.len() {
+                let look = at(at(run, 1)?, k)?
+                let cursor: Option<(f64, f64)> = if look.len() > 1 { .Some((real(look, 1)?, real(look, 2)?)) } else { .None }
+                let got = r.look(mut e, g.shots[size(look, 0)?].picture(), s, cursor)
+                looked += 1
+                if at(at(run, 2)?, k)?.as_str() != Option.Some("same") { want = .Some(at(at(run, 2)?, k)?) }
+                let .Some(w) = want else { continue }
+                if got is .Some(st) {
+                    if w.is_null() { g.wrong.push("run $i look $k: got ${st.tab}, want nothing"); continue }
+                    let (a, b) = (state_text(e, st), row_text(w)?)
+                    if a != b { g.wrong.push("run $i look $k:\n    got  $a\n    want $b") }
+                    if off(st.origin.0, real(w, 1)?, 0.001) || off(st.origin.1, real(w, 2)?, 0.001) { g.wrong.push("run $i look $k: another place, ${st.origin}") }
+                } else if !w.is_null() { g.wrong.push("run $i look $k: got nothing, want ${row_text(w)?}") }
+            }
+        }
+        none(g.wrong)
+        assert looked > 100
+    }
+}
+
+@timeout(ms: 180000)
+test "numbers in slots, in all sizes" {
+    provide { std.sys.Host } {
+        let e = Eyes.load("../data")?
+        let c = case_file("numbers")?
+        let g = gallery(e, part(c, "scenes")?)?
+        let rows = part(c, "reads")?
+        let read: u64 = 0
+        for i in 0..rows.len() {
+            let r = at(rows, i)?
+            let q = Rect { x: real(r, 2)?, y: real(r, 3)?, w: real(r, 4)?, h: real(r, 4)? }
+            let (n, sure) = e.read_number(grey(g.shots[size(r, 0)?].picture()), q, scale_for(size(r, 1)?))
+            if n.is_some() { read += 1 }
+            if n != at(r, 5)?.as_u64() || off(sure, real(r, 6)?, 0.001) { g.wrong.push("$i: got $n $sure, want ${at(r, 5)?.encode()} ${real(r, 6)?}") }
+        }
+        none(g.wrong)
+        assert read > 100
+    }
+}
+
+@timeout(ms: 180000)
+test "window titles" {
+    provide { std.sys.Host } {
+        let e = Eyes.load("../data")?
+        let c = case_file("titles")?
+        let g = gallery(e, part(c, "scenes")?)?
+        let rows = part(c, "scores")?
+        for i in 0..rows.len() {
+            let r = at(rows, i)?
+            let k: u64 = 0
+            for name in ["Stash", "Guild Stash", "Temple Console"] {
+                let got = e.title_score(luma(g.shots[size(r, 0)?].picture()), name, real(r, 1)?)
+                if off(got, real(at(r, 2)?, k)?, 0.001) { g.wrong.push("$i $name: got $got, want ${real(at(r, 2)?, k)?}") }
+                k += 1
+            }
+        }
+        none(g.wrong)
+    }
+}
+
+test "items in free slots by their pictures" {
+    provide { std.sys.Host } {
+        let e = Eyes.load("../data")?
+        let c = case_file("icons")?
+        let g = gallery(e, part(c, "scenes")?)?
+        let rows = part(c, "names")?
+        for i in 0..rows.len() {
+            let r = at(rows, i)?
+            let (name, score, lead) = e.name_icon(g.shots[size(r, 0)?].picture(), rect_at(r, 1)?, real(r, 5)?)
+            // some items have the very same picture, such as uncut gems: then the lead is 0, and no name is used
+            let same = name == at(r, 6)?.as_str() || real(r, 8)? == 0.0
+            if !same || off(score, real(r, 7)?, 0.001) || off(lead, real(r, 8)?, 0.001) { g.wrong.push("$i: got $name $score $lead, want ${r.encode()}") }
+            if i < 17 && (score < 0.85 || lead < 0.03) { g.wrong.push("$i is not certain: $name $score $lead") }
+        }
+        none(g.wrong)
+    }
+}
+
+priv fn count_of(v: std.json.Value) -> Option<Count> {
+    if v.at_view(0) is .Some(a) { if v.at_view(1) is .Some(b) { return .Some(Count { crystals: a.as_u64() ?? 0, limit: b.as_u64() ?? 0 }) } }
+    .None
+}
+
+@timeout(ms: 180000)
+test "the counter of the console" {
+    provide { std.sys.Host } {
+        let e = Eyes.load("../data")?
+        let rows = std.json.Value.parse(case_file("console")?.get("counts")?.encode())?
+        let (wrong, read): (Vec<str>, u64) = ([], 0)
+        for i in 0..rows.len() {
+            let r = at(rows, i)?
+            let page = e.scene(size(r, 0)?, size(r, 1)?, at(r, 2)?, "../tests", .None)?
+            if scene_sum(page.picture()).to_u64() != size(r, 3)? { wrong.push("picture $i is not the same as in Python") }
+            let want = count_of(at(r, 4)?)
+            let got = if i % 2 == 0 { e.read(luma(page.picture())) } else { e.read_counter(scene_screen(page.picture()).picture()) }
+            if got != want || e.read_counter(page.picture()) != want { wrong.push("$i ${at(r, 2)?.encode()}: got $got, want $want") }
+            if want.is_some() { read += 1 }
+        }
+        none(wrong)
+        assert read > 40
+    }
+}
+
+/// The large button of the console, as button() in cases.py draws it from the first two strokes on.
+priv fn button_scene(e: Eyes, r: std.json.Value) -> Shot needs { std.sys.Fs } fails { NotFound, BadScene, BadData, std.sys.IoError } {
+    let (w, h) = (size(r, 0)?, size(r, 1)?)
+    let page = e.scene(w, h, at(r, 2)?, "../tests", .None)?
+    let (s, mid, wide) = (h.to_f64() / 1600.0, w.to_i64() / 2, whole(r, 3)?)
+    let x = -wide
+    while x < wide {
+        _fill(mut page, mid + x, _round(h.to_f64() - 145.0 * s), mid + x + 3, _round(h.to_f64() - 126.0 * s), 235, 180, 120)
+        x += 6
+    }
+    if yes(r, 4)? { _fill(mut page, mid - 400, _round(h.to_f64() - 200.0 * s), w.to_i64(), h.to_i64(), 10, 10, 10) }
+    page
+}
+
+@timeout(ms: 180000)
+test "whether a run is paid, and what counts is read twice" {
+    provide { std.sys.Host } {
+        let e = Eyes.load("../data")?
+        let c = case_file("console")?
+        let wrong: Vec<str> = []
+        let rows = part(c, "buttons")?
+        for i in 0..rows.len() {
+            let r = at(rows, i)?
+            let page = button_scene(e, r)?
+            if scene_sum(page.picture()).to_u64() != size(r, 5)? { wrong.push("picture $i is not the same as in Python") }
+            let got = paid(if i % 2 == 0 { page.picture() } else { scene_screen(page.picture()).picture() })
+            if got != at(r, 6)?.as_bool() { wrong.push("$i: got $got, want ${r.encode()}") }
+        }
+        let console = Console.new()
+        let follow = part(c, "follow")?
+        for i in 0..follow.len() {
+            let r = at(follow, i)?
+            let want: Option<Stock> = if count_of(at(r, 2)?) is .Some(n) { .Some(Stock { crystals: n.crystals, limit: n.limit, paid: at(at(r, 2)?, 2)?.as_bool() }) } else { .None }
+            let got = console.look(count_of(at(r, 0)?), at(r, 1)?.as_bool())
+            if got != want { wrong.push("look $i: got $got, want $want") }
+        }
+        none(wrong)
+    }
+}
+
+@timeout(ms: 180000)
+test "beacons on both maps of the game" {
+    provide { std.sys.Host } {
+        let e = Eyes.load("../data")?
+        let c = case_file("beacons")?
+        let g = gallery(e, part(c, "scenes")?)?
+        let (sees, found) = (part(c, "sees")?, 0u64)
+        for i in 0..sees.len() {
+            let r = at(sees, i)?
+            let (left, top, side) = (whole(r, 1)?, whole(r, 2)?, whole(r, 3)?)
+            let page = g.shots[size(r, 0)?].picture()
+            let got = e.beacons(page.part(left, top, left + side, top + side), scale_for(page.height))
+            let want = at(r, 4)?
+            let same = got.len() == want.len()
+            if same {
+                for k in 0..got.len() {
+                    let w = at(want, k)?
+                    found += 1
+                    if off(got[k].score, real(w, 0)?, 0.001) || got[k].full != yes(w, 1)? || off(got[k].x, real(w, 2)?, 0.001) || off(got[k].y, real(w, 3)?, 0.001) { same = false }
+                }
+            }
+            if !same { g.wrong.push("$i: got $got, want ${want.encode()}") }
+        }
+        none(g.wrong)
+        assert found > 30
+    }
+}
+
+@timeout(ms: 180000)
+test "a crystal is counted once" {
+    provide { std.sys.Host } {
+        let e = Eyes.load("../data")?
+        let c = case_file("beacons")?
+        let g = gallery(e, part(c, "scenes")?)?
+        let plays = part(c, "plays")?
+        for i in 0..plays.len() {
+            let r = at(plays, i)?
+            let b = Beacons.new()
+            let frames = at(r, 3)?
+            let ground = g.shots[size(r, 1)?]
+            let base = e.scene(ground.width, ground.height, std.json.Value.parse("[]")?, "../tests", .None)?
+            _lay(mut base, _tight(ground.picture()), 3, ground.width, ground.height, 0, 0)
+            for k in 0..frames.len() {
+                let page = e.scene(base.width, base.height, at(frames, k)?, "../tests", .Some(base.clone()))?
+                let won = b.look(mut e, { (x: i64, y: i64, wide: i64, tall: i64) -> Option<Shot> => .Some(_cut(page.picture(), x, y, wide, tall)) }, page.width, page.height, 100.0 + k.to_f64() * real(r, 2)?)
+                if won != size(at(r, 4)?, k)? { g.wrong.push("play $i look $k: got $won, want ${at(r, 4)?.encode()}") }
+            }
+        }
+        none(g.wrong)
+    }
+}
+
+/// The bytes of a picture without gaps: red, green, blue.
+priv fn _tight(p: Picture) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(p.width * p.height * 3)
+    for y in 0..p.height {
+        for x in 0..p.width {
+            let (r, g, b) = p.at(x, y)
+            out.push(r)
+            out.push(g)
+            out.push(b)
+        }
+    }
+    out
+}
+
+/// A copy of a part, as the package win makes it of the screen.
+priv fn _cut(p: Picture, x: i64, y: i64, w: i64, h: i64) -> Shot {
+    let q = p.part(x, y, x + w, y + h)
+    let ch = q.order.size()
+    let bytes: Vec<u8> = Vec.with_capacity(q.width * q.height * ch)
+    for r in 0..q.height { bytes.push_bytes(q.bytes[r * q.stride..r * q.stride + q.width * ch]) }
+    Shot { width: q.width, height: q.height, stride: q.width * ch, order: q.order, bytes }
+}
+
+test "a panel over the whole screen" {
+    provide { std.sys.Host } {
+        let e = Eyes.load("../data")?
+        let c = case_file("panels")?
+        let g = gallery(e, part(c, "scenes")?)?
+        let rows = part(c, "rows")?
+        for i in 0..rows.len() {
+            let r = at(rows, i)?
+            let b = panel_box(size(r, 1)?, real(r, 2)?)
+            let q = at(r, 3)?
+            if b != (Area { x: whole(q, 0)?, y: whole(q, 1)?, w: whole(q, 2)?, h: whole(q, 3)? }) { g.wrong.push("$i: another box, $b") }
+            let got = e.panel_open(luma(g.shots[size(r, 0)?].picture()), real(r, 2)?)
+            if got != yes(r, 4)? { g.wrong.push("$i: got $got") }
+        }
+        none(g.wrong)
+    }
+}
+
+@timeout(ms: 180000)
+test "the item under the mouse, and whether the bag is open" {
+    provide { std.sys.Host } {
+        let e = Eyes.load("../data")?
+        let c = case_file("spots")?
+        let g = gallery(e, part(c, "scenes")?)?
+        let (rows, found) = (part(c, "finds")?, 0u64)
+        for i in 0..rows.len() {
+            let r = at(rows, i)?
+            let slots: Vec<Rect> = []
+            for k in 0..at(r, 5)?.len() { slots.push(rect_at(at(at(r, 5)?, k)?, 0)?) }
+            let got = eyes.spot.find(g.shots[size(r, 0)?].picture(), (real(r, 1)?, real(r, 2)?), (size(r, 3)?, size(r, 4)?), slots)
+            let want = at(r, 6)?
+            if got is .Some(q) {
+                found += 1
+                if want.is_null() { g.wrong.push("$i: got $q, want nothing"); continue }
+                let w = rect_at(want, 0)?
+                if off(q.x, w.x, 0.002) || off(q.y, w.y, 0.002) || off(q.w, w.w, 0.002) || off(q.h, w.h, 0.002) { g.wrong.push("$i: got $q, want $w") }
+            } else if !want.is_null() { g.wrong.push("$i: got nothing, want ${want.encode()}") }
+        }
+        let bags = part(c, "bags")?
+        for i in 0..bags.len() {
+            let page = g.shots[size(at(bags, i)?, 0)?].picture()
+            let got = bag_open({ (x: i64, y: i64, w: i64, h: i64) -> Option<Shot> => .Some(_cut(page, x, y, w, h)) }, page.width, page.height)
+            if got != yes(at(bags, i)?, 1)? { g.wrong.push("bag $i: got $got") }
+        }
+        assert !bag_open({ (_x: i64, _y: i64, _w: i64, _h: i64) -> Option<Shot> => .None }, 1920, 1080)
+        none(g.wrong)
+        assert found > 100
+    }
+}
+
+/// The campaign maps from the n-th on, every eighth: they take longest, so they are eight tests.
+priv fn map_cases(first: u64) -> Vec<str> needs { std.sys.Fs } fails { NotFound, BadScene, BadData, std.sys.IoError, std.json.Bad } {
+    let e = Eyes.load("../data")?
+    let c = case_file("maps")?
+    let rows = part(c, "maps")?
+    let wrong: Vec<str> = []
+    for i in 0..rows.len() {
+        if i % 8 != first { continue }
+        let r = at(rows, i)?
+        let h = size(r, 0)?
+        let z = h.to_f64() / 720.0
+        let n = _round(136.0 * SCALE * z)
+        let strokes = "[[\"rough\",12,20,4]"
+        for k in 0..at(r, 1)?.len() {
+            strokes.push(",[\"stamp\",\"map\",\"${text(at(r, 1)?, k)?}\",$n,$n,\"lanczos\",${_round((90 + k % 12 * 90).to_f64() * z)},${_round((90 + k / 12 * 90).to_f64() * z)}]")
+        }
+        strokes.push("]")
+        let page = e.scene(h * 16 / 9, h, std.json.Value.parse(strokes)?, "../tests", .None)?
+        if scene_sum(page.picture()).to_u64() != size(r, 2)? { wrong.push("picture $i is not the same as in Python") }
+        if i / 8 % 2 == 1 { page = scene_screen(page.picture()) }
+        let (told, before): (u64, Option<Found>) = (0, .None)
+        let got = eyes.mapreader.find(e, page.picture(), { () -> bool => false }, { f =>
+            told += 1
+            before = .Some(f.clone())
+        })
+        let want = at(r, 3)?
+        if got is .Some(f) {
+            if want.is_null() { wrong.push("$i: got $f, want nothing"); continue }
+            if f.act != at(want, 0)?.as_u64() { wrong.push("$i: got act ${f.act}, want ${at(want, 0)?.encode()}") }
+            if told != 1 || before != Option.Some(Found { act: .None, marks: f.marks.clone() }) { wrong.push("$i: not told early") }
+            let marks = at(want, 1)?
+            let same = f.marks.len() == marks.len()
+            if same {
+                for k in 0..marks.len() {
+                    let a = f.marks[k].clone()
+                    let b = at(marks, k)?
+                    if a.kind != text(b, 0)? || a.open != yes(b, 1)? || off(a.x, real(b, 2)?, 0.002) || off(a.y, real(b, 3)?, 0.002) || off(a.r, real(b, 4)?, 0.002) { same = false }
+                }
+            }
+            if !same { wrong.push("$i: got ${f.marks}, want ${marks.encode()}") }
+        } else if !want.is_null() { wrong.push("$i: got nothing, want ${want.encode()}") }
+    }
+    wrong
+}
+
+// without --release everything takes ten times as long
+@timeout(ms: 180000) test "the campaign map, first part" { provide { std.sys.Host } { none(map_cases(0)?) } }
+@timeout(ms: 180000) test "the campaign map, second part" { provide { std.sys.Host } { none(map_cases(1)?) } }
+@timeout(ms: 180000) test "the campaign map, third part" { provide { std.sys.Host } { none(map_cases(2)?) } }
+@timeout(ms: 180000) test "the campaign map, fourth part" { provide { std.sys.Host } { none(map_cases(3)?) } }
+@timeout(ms: 180000) test "the campaign map, fifth part" { provide { std.sys.Host } { none(map_cases(4)?) } }
+@timeout(ms: 180000) test "the campaign map, sixth part" { provide { std.sys.Host } { none(map_cases(5)?) } }
+@timeout(ms: 180000) test "the campaign map, seventh part" { provide { std.sys.Host } { none(map_cases(6)?) } }
+@timeout(ms: 180000) test "the campaign map, eighth part" { provide { std.sys.Host } { none(map_cases(7)?) } }
+
+test "the list beside the campaign map" {
+    provide { std.sys.Host } {
+        let t = table("../data")?
+        let c = case_file("lists")?
+        let wrong: Vec<str> = []
+        let rows = part(c, "lists")?
+        for i in 0..rows.len() {
+            let r = at(rows, i)?
+            let marks: Vec<Mark> = []
+            for k in 0..at(r, 1)?.len() { marks.push(Mark { kind: text(at(at(r, 1)?, k)?, 0)?, open: yes(at(at(r, 1)?, k)?, 1)?, x: 0.0, y: 0.0, r: 0.0 }) }
+            let known: Map<str, str> = Map.new()
+            let act = at(r, 0)?.as_u64()
+            for b in t.bonuses(act ?? 0) { if at(r, 2)?.get_view(b.name) is .Some(v) { known.insert(b.name.clone(), v.as_str() ?? "") } }
+            let got = summary(t, Found { act, marks }, known)
+            let want: Vec<str> = []
+            for k in 0..at(r, 4)?.len() {
+                let q = at(at(r, 4)?, k)?
+                let b = t.bonuses(act ?? 0)[size(q, 1)?]
+                want.push("${text(q, 0)?} ${b.name} ${b.area} ${b.reward}")
+            }
+            let rows_ = ["${q.state} ${q.name} ${q.area} ${q.reward}" for q in got.rows]
+            if got.title != text(r, 3)? || got.note != text(r, 5)? || rows_ != want { wrong.push("$i: got $got, want ${r.encode()}") }
+        }
+        // the table itself, in the order of the file
+        let acts = part(part(c, "table")?, "acts")?
+        for a in t.acts {
+            let rows = part(acts, "${a.0}")?
+            if rows.len() != a.1.len() { wrong.push("act ${a.0} has another length") }
+            for k in 0..std.num.min(rows.len(), a.1.len()) {
+                let b = a.1[k].clone()
+                let r = at(rows, k)?
+                if b.name != text(r, 0)? || b.area != text(r, 1)? || b.reward != text(r, 2)? || b.symbol != at(r, 3)?.as_str() || b.zone != at(r, 4)?.as_str() { wrong.push("act ${a.0}: $b, want ${r.encode()}") }
+            }
+        }
+        if t.acts.len() != acts.len() || Option.Some(t.marks.len()) != part(part(c, "table")?, "marks")?.as_u64() { wrong.push("another number of acts or marks") }
+        for k in 0..t.symbols.len() { if t.symbols[k].0 != text(part(part(c, "table")?, "symbols")?, k)? { wrong.push("another order of the symbols") } }
+        none(wrong)
+    }
+}
+
+/// A few grey dots: a level, and patches of other ones.
+priv fn small_of(v: std.json.Value) -> Luma fails { NotFound } {
+    let (w, h) = (size(v, 0)?, size(v, 1)?)
+    let g = Luma { width: w, height: h, data: Vec.filled(w * h, real(v, 2)?.to_f32()) }
+    for i in 0..at(v, 3)?.len() {
+        let p = at(at(v, 3)?, i)?
+        for y in size(p, 1)?..std.num.min(size(p, 3)?, h) { for x in size(p, 0)?..std.num.min(size(p, 2)?, w) { g.data[y * w + x] = real(p, 4)?.to_f32() } }
+    }
+    g
+}
+
+test "when the map and the console are worth a reading" {
+    provide { std.sys.Host } {
+        let c = case_file("sights")?
+        let runs = part(c, "runs")?
+        let (wrong, count): (Vec<str>, u64) = ([], 0)
+        for i in 0..runs.len() {
+            let run = at(runs, i)?
+            let (map, console) = (MapSight.new(), ConsoleSight.new(real(run, 1)?))
+            for k in 0..at(run, 2)?.len() {
+                let (small, w) = (small_of(at(at(run, 2)?, k)?)?, at(at(run, 3)?, k)?)
+                if text(run, 0)? == "map" {
+                    let got = match map.look(small, real(w, 0)?) {
+                        .None => 0,
+                        .Some(.Gone) => 1,
+                        .Some(.Read) => 2,
+                    }
+                    if yes(w, 2)? { map.shown = true }
+                    if got != size(w, 1)? { wrong.push("run $i look $k: got $got, want ${w.encode()}") }
+                    if got > 0 { count += 1 }
+                } else {
+                    let got = console.look(small, real(w, 0)?, yes(w, 1)?)
+                    if got != yes(w, 2)? { wrong.push("run $i look $k: got $got") }
+                    if got { count += 1 }
+                }
+            }
+        }
+        none(wrong)
+        assert count > 60
+    }
+}
+
+priv fn bit(b: bool) -> str { if b { "1" } else { "0" } }
+
+priv fn news_text(n: News) -> str {
+    match n {
+        .Game { rect } => if rect is .Some(r) { "game ${r.x} ${r.y} ${r.w} ${r.h}" } else { "game none" },
+        .Stash { state } => {
+            let .Some(st) = state else { return "stash none" }
+            let (many, sum) = (0u64, 0i64)
+            for item in st.items {
+                if item is .Some(x) {
+                    many += 1
+                    sum += if x.count is .Some(c) { c.to_i64() } else { -1 }
+                }
+            }
+            let clear = ""
+            for c in st.clear { clear.push(bit(c)) }
+            let hover = if st.hover is .Some(i) { "$i" } else { "-" }
+            "stash ${st.tab} ${_round_to(st.origin.0, 100.0)} ${_round_to(st.origin.1, 100.0)} $many $sum $clear $hover ${st.unseen} ${bit(st.guild)}"
+        }
+        .StashOpen { on } => "stash open ${bit(on)}",
+        .Console { picture, rect } => "console ${scene_sum(picture.picture())} ${rect.x}",
+        .ConsoleOpen { on } => "console open ${bit(on)}",
+        .Crystals { stock } => "crystals ${stock.crystals} ${stock.limit} ${if stock.paid is .Some(p) { bit(p) } else { "-" }}",
+        .CrystalWon => "won",
+        .Panel { on } => "panel ${bit(on)}",
+        .Vault { name } => "vault $name",
+        .Campaign { found } => {
+            let .Some(f) = found else { return "map none" }
+            let marks: Vec<str> = ["${m.kind}${bit(m.open)}" for m in f.marks]
+            "map ${if f.act is .Some(a) { "$a" } else { "-" }} ${std.text.join(marks, " ")}"
+        }
+    }
+}
+
+@timeout(ms: 180000)
+test "a whole evening: what the watcher tells, and when" {
+    provide { std.sys.Host } {
+        let e = Eyes.load("../data")?
+        let c = case_file("watch")?
+        let g = gallery(e, part(c, "scenes")?)?
+        let steps = part(c, "steps")?
+        let w = Watcher.new()
+        let (x0, y0, news) = (100i64, 40i64, 0u64)
+        for i in 0..steps.len() {
+            let r = at(steps, i)?
+            match text(r, 1)? {                                 // what the rest of the program does
+                "fresh" => { w.fresh = true }
+                "again" => { w.again = true }
+                "no console" => { w.want_console = false }
+                "console" => { w.want_console = true }
+                "no map" => { w.want_map = false }
+                "map" => { w.want_map = true }
+                "beacons" => { w.beacons = .Some(Beacons.new()) }
+                "small move" => { x0 += 7 }
+                _ => {}
+            }
+            let cursor = if text(r, 1)? == "mouse" { (x0 + 90, y0 + 130) } else { (5i64, 5i64) }
+            let scene = at(r, 0)?.as_u64()
+            let rect: Option<Area> = if scene.is_some() { .Some(Area { x: x0, y: y0, w: 1280, h: 720 }) } else { .None }
+            let page = g.shots[scene ?? 0].picture()
+            let told: Vec<str> = []
+            let pause = w.look(mut e, rect, cursor, real(r, 2)?,
+                { (x: i64, y: i64, wide: i64, tall: i64) -> Option<Shot> => .Some(_cut(page, x - x0, y - y0, wide, tall)) },
+                { (g: Luma, _h: u64) -> Option<str> => .Some("box${std.compress.deflate.adler32_from(1, g.bytes())}") },
+                { () -> bool => false },
+                { n => told.push(news_text(n)) })
+            let want: Vec<str> = []
+            for k in 0..at(r, 4)?.len() { want.push(text(at(r, 4)?, k)?) }
+            news += told.len()
+            if told != want { g.wrong.push("step $i:\n    got  $told\n    want $want") }
+            if off(pause, real(r, 3)?, 0.001) { g.wrong.push("step $i: a pause of $pause, want ${real(r, 3)?}") }
+        }
+        none(g.wrong)
+        assert news > 60
+    }
+}

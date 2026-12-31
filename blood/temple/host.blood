@@ -1,0 +1,273 @@
+/// The solver's page in a web view of its own: `Temple.open`, `look`, and the answers from `next`.
+///
+/// Everything happens on the thread that made it, which has to hand out its messages (`ui.app.Runner.next` or
+/// `win.Desk.wait_alone` do). An answer ends the thread's sleep like a mouse move does; ask `next` after each turn.
+namespace temple
+
+/// Beyond this a picture is no console.
+priv const LARGEST: u64 = 16384
+priv const WINDOW_CLASS: str = "PoE2OverlayPlanner"
+/// a window with a frame that can be changed in size, always above the game
+priv const STYLE: u32 = 0x00CF0000
+priv const ABOVE: u32 = 0x00000008
+
+@derive(Eq, Show)
+pub enum Event {
+    /// The page is there.
+    Ready
+    /// A plan to draw. While `answer.more` a longer one follows.
+    Plan { answer: Answer }
+    /// No plan: `answer.state` says why. For `State.Changed` the console has to be looked at once more.
+    Problem { answer: Answer }
+    /// The player closed the planner's window; the page runs on without it.
+    PlannerClosed
+    /// The page is gone and does not come back by itself: close this `Temple`. A new one can be opened.
+    Failed { why: str, code: u32 }
+}
+
+pub struct Trouble { pub why: str, pub code: u32 }
+
+pub linear struct Temple {
+    priv room: u64
+    priv window: u64
+    priv ready: bool = false
+    priv queued: bool = false
+    priv count: i64 = 0
+    /// the size of the picture `look` was given last
+    priv shown: bool = false
+}
+
+/// Opens the page. folder: where `temple/`, `temple_bridge.js` and `temple_skin.css` are.
+/// store: `%LOCALAPPDATA%\poe2-stash-overlay`; the web view keeps its files in `temple-web` there.
+/// The page is not there at once: `Ready` comes after half a second or so. A picture may be handed over before.
+pub fn Temple.open(folder: str, store: str) -> Temple needs { win.Os, Web, std.sys.Fs } fails { Trouble } {
+    let bridge = read_text("$folder\\temple_bridge.js")?
+    let skin = read_text("$folder\\temple_skin.css")?
+    let create = find_web_view()?
+    // the web view wants a thread of the old kind; `ui` makes it one as well
+    let com = Web.com_start(0, 2 | 4)
+    if com >= 0x80000000 { fail Trouble { why: "this thread can't have a web view", code: com } }
+    let data = "$store\\temple-web"
+    std.sys.Fs.make_dir_all(data) catch { _ => fail Trouble { why: "no folder for the planner", code: win.Os.error() } }
+    bring_storage(store, data)
+    let window = make_window()?
+    let room = std.hot.box_new<Room>(Room { window, folder: "$folder\\temple", scripts: scripts(bridge, skin) })
+    let _ = win.Os.set_window_word(window, -21, room)
+    let t = Temple { room, window }
+    let answer = Web.web_open(create, win.wide(data), room)
+    if answer >= 0x80000000 {
+        t.close()
+        fail Trouble { why: "the web view did not start", code: answer }
+    }
+    t
+}
+
+/// Ends the page. What it saved is on disk soon after: the browser writes it before it goes.
+pub fn Temple.close(move t: Temple) needs { win.Os, Web } {
+    let Temple { room, window, .. } = move t
+    let (controller, web, env) = std.hot.with_box_mut<Room, (u64, u64, u64)>(room) { mut r =>
+        let had = (r.controller, r.web, r.env)
+        r.closed = true
+        r.controller = 0
+        r.web = 0
+        r.env = 0
+        had
+    }
+    Web.web_close(controller, web, env)
+    let _ = win.Os.set_window_word(window, -21, 0)
+    let _ = win.Os.destroy_window(window)
+    std.hot.box_drop<Room>(room)
+    Web.com_stop()
+}
+
+/// Asks for a plan for the console in this picture: red, green, blue for each of `w * h` points.
+pub fn Temple.look(mut t: Temple, rgb: [u8], w: u64, h: u64) needs { Web } {
+    if w == 0 || h == 0 || w > LARGEST || h > LARGEST || rgb.len() != w * h * 3 { return }
+    let picture = bitmap(rgb, w, h)
+    std.hot.with_box_mut<Room, ()>(t.room) { mut r => r.shot = move picture }
+    if t.ready { t.ask() } else { t.queued = true }
+}
+
+priv fn Temple.ask(mut t: Temple) needs { Web } {
+    t.count += 1
+    t.run("poe2Look(${t.count})")
+}
+
+/// Drop the plan and start the solver page again; the next look waits for it.
+pub fn Temple.refresh(mut t: Temple) needs { Web } {
+    t.forget()
+    t.ready = false
+    t.run("window.poe2Fresh ? poe2Fresh() : location.reload()")
+}
+
+/// Ignore the answer that may still be on its way.
+pub fn Temple.forget(mut t: Temple) {
+    t.count += 1
+    t.queued = false
+}
+
+/// Runs a line of script in the page. Before the page is there nothing happens.
+pub fn Temple.run(t: Temple, script: str) needs { Web } {
+    let web = std.hot.with_box<Room, u64>(t.room) { r => r.web }
+    if web != 0 { let _ = Web.web_run(web, win.wide(script)) }
+}
+
+/// The next thing that happened, none if there is nothing (more). Never waits.
+pub fn Temple.next(mut t: Temple) -> Option<Event> needs { win.Os, Web } {
+    while true {
+        let news = std.hot.with_box_mut<Room, Option<News>>(t.room) { mut r => r.said.pop_front() }
+        match move news {
+            .None => {
+                let _ = win.Os.kill_timer(t.window, 1)
+                return .None
+            }
+            .Some(.Closed) => {
+                t.shown = false
+                return .Some(.PlannerClosed)
+            }
+            .Some(.Broken { why, code }) => return .Some(.Failed { why, code })
+            .Some(.Said { text }) => {
+                match read_line(text) {
+                    .None => ()
+                    .Some(.Ready) => {
+                        t.ready = true
+                        if t.queued {
+                            t.queued = false
+                            t.ask()
+                        }
+                        return .Some(.Ready)
+                    }
+                    // an answer to an older picture is of no use
+                    .Some(.Answer { id, answer }) => if id == t.count {
+                        return if answer.state is .Plan { .Some(.Plan { answer }) } else { .Some(.Problem { answer }) }
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// How many files the page got, and the addresses it was refused (at most fifty). To look for a leak.
+pub fn Temple.asked(t: Temple) -> (u64, Vec<str>) { std.hot.with_box<Room, (u64, Vec<str>)>(t.room) { r => (r.served, r.refused.clone()) } }
+
+/// The number of the browser's process, 0 before there is one. To measure.
+pub fn Temple.process(t: Temple) -> u32 needs { Web } {
+    let web = std.hot.with_box<Room, u64>(t.room) { r => r.web }
+    if web == 0 { 0 } else { Web.web_process(web) }
+}
+
+// ---------- finding the web view ----------
+/// The function that makes a web view, from the library in the runtime's own folder. Microsoft's `WebView2Loader.dll`
+/// does the same: it looks up the folder in the registry and calls this one function.
+priv fn find_web_view() -> u64 needs { win.Os, Web } fails { Trouble } {
+    let key = win.wide("SOFTWARE\\Microsoft\\EdgeUpdate\\ClientState\\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}")
+    // for the whole PC, else for this player alone
+    for root in [0x80000002u64, 0x80000001u64] {
+        let units: Vec<u16> = Vec.filled<u16>(520, 0)
+        let bytes: u32 = 1040
+        // text only, from the part of the registry that 32-bit programs write
+        if Web.registry_text(root, key, win.wide("EBWebView"), 0x00020002, 0, mut units, mut bytes) != 0 { continue }
+        let path = "${win.narrow(units)}\\EBWebView\\x64\\EmbeddedBrowserWebView.dll"
+        let library = Web.load_library(win.wide(path), 0, 0x00000008)
+        if library == 0 { continue }
+        let f = Web.function(library, b"CreateWebViewEnvironmentWithOptionsInternal\0")
+        if f != 0 { return f }
+    }
+    fail Trouble { why: "Microsoft Edge WebView2 is missing", code: win.Os.error() }
+}
+
+priv fn read_text(path: str) -> str needs { std.sys.Fs } fails { Trouble } {
+    let bytes = std.sys.Fs.read(path) catch { _ => fail Trouble { why: "missing: $path", code: 2 } }
+    std.text.from_utf8_lossy(bytes)
+}
+
+/// What the page saved in the Python version: the board, the points in the Atlas and the turn being played. Both web
+/// views are the same browser inside and the page has the same address in both, so the files are simply copied, once,
+/// before the new web view starts for the first time. The old ones stay as they are.
+priv fn bring_storage(store: str, data: str) needs { std.sys.Fs } {
+    if (std.sys.Fs.exists("$data\\EBWebView") ?? true) { return }
+    let from = "$store\\temple\\Local Storage\\leveldb"
+    let to = "$data\\EBWebView\\Default\\Local Storage\\leveldb"
+    let files = std.sys.Fs.list(from) catch { _ => return }
+    std.sys.Fs.make_dir_all(to) catch { _ => return }
+    for f in files {
+        if f.name == "LOCK" { continue }
+        // the running overlay may hold a file; then the page begins without what it knew, as on a new PC
+        let bytes = std.sys.Fs.read("$from\\${f.name}") catch { _ => {
+            std.sys.Fs.remove_tree("$data\\EBWebView") catch { _ => () }
+            return
+        } }
+        std.sys.Fs.write("$to\\${f.name}", bytes) catch { _ => return }
+    }
+}
+
+// ---------- the planner's window ----------
+priv fn make_window() -> u64 needs { win.Os, Web } fails { Trouble } {
+    let class = win.wide(WINDOW_CLASS)
+    let title = win.wide("Temple planner")
+    let here = win.Os.module(0)
+    let _ = win.Os.register_class(win.WindowClass {
+        size: 80, proc: Web.window_proc(), instance: here, name: win.Os.units_address(class), cursor: Web.load_cursor(0, 32512)
+        icon: win.Os.load_image(here, 1, 1, win.Os.metric(11), win.Os.metric(12), 0)
+    })
+    let window = win.Os.create_window(ABOVE, class, win.Os.units_address(title), STYLE, 0, 0, 1400, 1050, 0, 0, here, 0)
+    if window == 0 { fail Trouble { why: "no window for the planner", code: win.Os.error() } }
+    keep(class)
+    keep(title)
+    // like the overlay it stays out of our own pictures
+    let _ = win.Os.set_affinity(window, 0x11)
+    window
+}
+
+@c_fn("temple_window_proc")
+pub fn on_window_message(hwnd: u64, msg: u32, w: u64, l: i64) -> i64 needs { win.Os, Web } {
+    let room = win.Os.window_word(hwnd, -21)
+    if room == 0 { return win.Os.usual_answer(hwnd, msg, w, l) }
+    match msg {
+        0x0113 => {                                             // the timer of `tell`
+            let empty = std.hot.try_with_box<Room, bool>(room) { r => r.said.is_empty() } ?? true
+            if empty { let _ = win.Os.kill_timer(hwnd, w) }
+            0
+        }
+        0x0005 => {                                             // a new size
+            let controller = std.hot.try_with_box<Room, u64>(room) { r => r.controller } ?? 0
+            let size = l.to_u64()
+            if controller != 0 && w != 1 { let _ = Web.web_size(controller, (size & 0xFFFF).to_i32(), (size >> 16 & 0xFFFF).to_i32()) }
+            0
+        }
+        0x0007 => {                                             // the keyboard
+            let controller = std.hot.try_with_box<Room, u64>(room) { r => r.controller } ?? 0
+            if controller != 0 { let _ = Web.web_focus(controller) }
+            0
+        }
+        0x0010 => {                                             // closed by the player: the page stays
+            let _ = Web.show_window(hwnd, 0)
+            tell(room, .Closed)
+            0
+        }
+        _ => win.Os.usual_answer(hwnd, msg, w, l)
+    }
+}
+
+/// Shows the planner over the game, or brings it to the front. x, y, w, h: the page's own area, without the frame.
+pub fn Temple.show_planner(mut t: Temple, at: win.Rect) needs { win.Os, Web } {
+    if !t.shown {
+        let r = win.Box4 { left: at.x.to_i32(), top: at.y.to_i32(), right: (at.x + at.w).to_i32(), bottom: (at.y + at.h).to_i32() }
+        let _ = Web.frame_size(mut r, STYLE, 0, ABOVE)
+        let _ = Web.place_window(t.window, -1, r.left, r.top, r.right - r.left, r.bottom - r.top, 0x0010)
+    }
+    t.shown = true
+    let _ = Web.show_window(t.window, 5)
+    let _ = win.Os.set_foreground(t.window)
+}
+
+/// Hides the planner without a word; the page runs on.
+pub fn Temple.hide_planner(mut t: Temple) needs { Web } {
+    t.shown = false
+    let _ = Web.show_window(t.window, 0)
+}
+
+pub fn Temple.planner_shown(t: Temple) -> bool { t.shown }
+
+priv fn keep<T>(_v: T) {}

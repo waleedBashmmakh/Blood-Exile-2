@@ -1,0 +1,188 @@
+/// Which unique the temple's Ancient Reliquary Vault holds, read from the game's own text box, and the pictures of uniques.
+///
+/// The box is read with the text reader built into Windows (`uniques.Eye`, now in the package `win`). Lines are as it gives
+/// them: (text, left, top, right, bottom).
+namespace trade
+
+/// The box of this room, and not the name of its card in the list beside the board.
+priv fn is_box(line: str) -> bool {
+    let l = std.text.lower(line)
+    for w in ["uniques vault", "reliquary display", "unique item", "hold a ", "hold an ", "holds a ", "holds an "] { if l.contains(w) { return true } }
+    false
+}
+
+priv fn is_noise(line: str) -> bool {
+    let l = std.text.lower(line)
+    for w in ["reliquary", "uniques vault", "unique item", "destabili", "once complete", "once accessible", "room cards", "temple mods"] { if l.contains(w) { return true } }
+    false
+}
+
+/// A name as plain letters and single spaces: `Mjölner` -> `mjolner` (Python: `uniques.plain`). The same as Python for all
+/// Latin letters, spaces and ligatures; signs such as `№` or letters in circles, which Python also takes apart, are left out.
+pub fn plain_name(name: str) -> str {
+    let out: str = ""
+    let gap = false
+    for c in name.chars() { letters(mut out, mut gap, c) }
+    out
+}
+
+priv fn letters(mut out: str, mut gap: bool, c: std.text.Char) {
+    let n: u32 = c
+    if n >= 128 {
+        if n == 0x1FE || n == 0x1FF { return }               // ǿ: Python drops it too
+        let simple = match n {
+            0xF8 | 0xD8 | 0xBA => "o", 0xAA | 0x1E9A => "a", 0x17F | 0x1E9B => "s", 0x13F | 0x140 => "l", 0x149 => "n", 0x132 | 0x133 => "ij",
+            0x1C4 | 0x1C5 | 0x1C6 | 0x1F1 | 0x1F2 | 0x1F3 => "dz", 0x1C7 | 0x1C8 | 0x1C9 => "lj", 0x1CA | 0x1CB | 0x1CC => "nj",
+            0xFB00 => "ff", 0xFB01 => "fi", 0xFB02 => "fl", 0xFB03 => "ffi", 0xFB04 => "ffl", 0xFB05 | 0xFB06 => "st", 0x2122 => "tm",
+            0xA0 | 0xA8 | 0xAF | 0xB4 | 0xB8 | 0x202F | 0x205F | 0x3000 => " ",
+            _ => if (n >= 0x2000 && n <= 0x200A) || (n >= 0x2D8 && n <= 0x2DD) { " " } else { "" },
+        }
+        for s in simple.chars() { letters(mut out, mut gap, s) }
+        if simple.is_empty() {
+            match std.text.decompose(c) {                    // an accent by itself is nothing we keep
+                .Some(.Single(a)) => letters(mut out, mut gap, a),
+                .Some(.Pair(a, b)) => { letters(mut out, mut gap, a); letters(mut out, mut gap, b) },
+                .None => {},
+            }
+        }
+        return
+    }
+    let b = n.to_u8()
+    if b == ' ' || b == '-' {
+        gap = true
+    } else if std.text.is_ascii_alpha(b) {
+        if gap && !out.is_empty() { out.push(" ") }
+        gap = false
+        out.push_byte(std.text.ascii_lower(b))
+    }
+}
+
+/// name -> the file of its picture. data: the data folder.
+pub fn names(data: str) -> Map<str, str> needs { std.sys.Fs } fails { std.sys.IoError, Wrong } {
+    names_in(std.sys.Fs.read(joined(data, "uniques.zip"))?)?
+}
+
+priv fn names_in(zip: [u8]) -> Map<str, str> fails { Wrong } {
+    let file = file_in(zip, "names.json")?
+    std.json.decode_bytes<Map<str, str>>(file) catch { std.json.Bad { .. } => fail Wrong { why: "names.json is broken" } }
+}
+
+/// The item's picture as webp bytes, or `.None`.
+pub fn picture(data: str, name: str) -> Option<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError, Wrong } {
+    let zip = std.sys.Fs.read(joined(data, "uniques.zip"))?
+    let .Some(file) = names_in(zip)?.get_cloned(name) else { return .None }
+    .Some(file_in(zip, file)?)
+}
+
+/// Whether the words of `name` stand in a text of plain letters.
+priv fn has_words(text: str, name: str) -> bool {
+    let at: u64 = 0
+    while true {
+        let from = text.find_from(name, at) ?? return false
+        let to = from + name.len()
+        if (from == 0 || text.byte(from - 1) == ' ') && (to == text.len() || text.byte(to) == ' ') { return true }
+        at = from + 1
+    }
+    false
+}
+
+/// The unique named in the room's text box: its name, "" if the box is open but no known name can be read in it, `.None` if
+/// the box is not open. height: of the game's picture.
+pub fn find(lines: [(str, f64, f64, f64, f64)], known: [str], height: f64) -> Option<str> {
+    let at: u64 = 0
+    while at < lines.len && (!is_box(lines[at].0) || std.text.lower(lines[at].0).contains("sacrifice")) { at += 1 }
+    if at == lines.len { return .None }
+    let (_, left, top, right, bottom) = lines[at]
+    let near: Vec<(str, f64)> = []
+    for l in lines {
+        if l.3 > left - 0.1 * height && l.1 < right + 0.1 * height && top - 0.25 * height < l.2 && l.2 < bottom + 0.45 * height { near.push((l.0.clone(), l.2)) }
+    }
+    near.sort_by { a, b => if a.1 < b.1 { .Less } else if a.1 > b.1 { .Greater } else { .Equal } }
+    let look: Map<str, str> = Map.new()
+    for n in known { look.insert(plain_name(n), n.clone()) }
+    let texts: Vec<str> = []
+    for l in near { texts.push(plain_name(l.0)) }
+    for i in 1..texts.len() { texts.push("${texts[i - 1]} ${texts[i]}") }    // a long name on two lines
+    let whole_name = ""
+    for key in look.keys_view() {
+        if key.len() <= whole_name.len() { continue }
+        for t in texts { if has_words(t, key) { whole_name = key.clone(); break } }
+    }
+    if !whole_name.is_empty() { return look.get_cloned(whole_name) }
+    let tight: Set<str> = Set.new()                          // a stray space inside a word
+    for t in texts { tight.insert(t.replace(" ", "")) }
+    for key in look.keys_view() { if tight.contains(key.replace(" ", "")) { return look.get_cloned(key) } }
+    let best: f64 = 0.84
+    let name: str = ""
+    let i: u64 = 0
+    for t in texts {
+        let quiet = i >= near.len() || !is_noise(near[i].0)
+        i += 1
+        if !quiet { continue }
+        let words = if t.is_empty() { [] } else { t.split(" ") }
+        for key in look.keys_view() {
+            if key.len() < 6 { continue }
+            let n = key.split(" ").len()
+            for from in 0..(if words.len() >= n { words.len() - n + 1 } else { 1 }) {
+                let piece = std.text.join(words.view_of()[from..std.num.min(from + n, words.len())].to_vec(), " ")
+                if likeness_at_most(key, piece) > best {
+                    let like = likeness(key, piece)
+                    if like > best {
+                        best = like
+                        name = look.get_cloned(key) ?? ""
+                    }
+                }
+            }
+        }
+    }
+    .Some(name)
+}
+
+/// What the box says, for the log.
+pub fn text_of(lines: [(str, f64, f64, f64, f64)]) -> str {
+    let out: Vec<str> = []
+    for l in lines { if is_box(l.0) { out.push(l.0.clone()) } }
+    let all = std.text.join(out, " / ")
+    let n: u64 = 0
+    let end: u64 = 0
+    while n < 300 && end < all.len() {                       // letters, not bytes
+        end += 1
+        while !all.is_char_boundary(end) { end += 1 }
+        n += 1
+    }
+    "${all[0..end]}"
+}
+
+/// `SequenceMatcher(None, a, b).ratio()` of Python's difflib, for short texts of plain letters (up to 199).
+priv fn likeness(a: str, b: str) -> f64 {
+    if a.len() + b.len() == 0 { return 1.0 }
+    2.0 * matching(std.bytes.of_str(a), std.bytes.of_str(b)).to_f64() / (a.len() + b.len()).to_f64()
+}
+
+/// `real_quick_ratio()`: never less than the ratio, and cheap.
+priv fn likeness_at_most(a: str, b: str) -> f64 {
+    if a.len() + b.len() == 0 { return 1.0 }
+    2.0 * std.num.min(a.len(), b.len()).to_f64() / (a.len() + b.len()).to_f64()
+}
+
+/// How many letters match: the longest piece both have, then the same left and right of it.
+priv fn matching(a: [u8], b: [u8]) -> u64 {
+    let (from_a, from_b, long) = (0u64, 0u64, 0u64)
+    let before: Vec<u64> = Vec.filled(b.len + 1, 0)          // how long a match ends at each letter of b, for the last letter of a
+    for i in 0..a.len {
+        let left: u64 = 0
+        for j in 0..b.len {
+            let up = before[j + 1]
+            let n: u64 = if a[i] == b[j] { left + 1 } else { 0 }
+            before[j + 1] = n
+            left = up
+            if n > long {
+                long = n
+                from_a = i + 1 - n
+                from_b = j + 1 - n
+            }
+        }
+    }
+    if long == 0 { return 0 }
+    long + matching(a[0..from_a], b[0..from_b]) + matching(a[from_a + long..a.len], b[from_b + long..b.len])
+}

@@ -1,0 +1,110 @@
+/// Prices as the windows say them: today's book, the prices of uniques, and the player's own list.
+namespace app.shop
+
+pub struct Shop {
+    pub book: Option<trade.Book> = .None
+    /// name -> (price in Divine Orbs, the lowest, how many are offered)
+    pub uniques: Map<str, (f64, f64, i64)> = Map.new()
+    /// name -> (base, modifiers, change in 7 days)
+    pub unique_facts: Map<str, (str, Vec<str>, Option<f64>)> = Map.new()
+    pub shelf: trade.Shelf
+    pub unit: str = "divine"
+    /// seconds since 1970, renewed with every tick: drawing cannot ask the clock
+    pub now: f64 = 0.0
+}
+
+/// What the rarer currencies cost before the first prices are here, in Exalted Orbs.
+priv const DIVINE: f64 = 380.0
+
+pub fn short(unit: str) -> str { match unit { "divine" => "div", "exalted" => "ex", "chaos" => "c", _ => "$unit" } }
+
+priv fn rate(s: Shop, unit: str) -> f64 {
+    let usual = match unit { "divine" => 1.0, "exalted" => DIVINE, _ => 15.0 }
+    match s.book { .Some(b) => b.rates.get_cloned(unit) ?? usual, .None => usual }
+}
+
+priv fn rates(s: Shop) -> Map<str, f64> {
+    let out: Map<str, f64> = Map.new()
+    for u in trade.UNITS { out.insert(u.clone(), rate(s, u)) }
+    out
+}
+
+/// An amount in Exalted Orbs as text in the chosen currency.
+pub fn Shop.total(s: Shop, exalted: f64) -> str {
+    let ex = rate(s, "exalted")
+    let small = s.unit == "divine" && exalted < 0.95 * ex                    // "23 ex" says more than "0.1 div"
+    let (value, unit) = trade.readable(exalted / ex, if small { "exalted" } else { s.unit }, rates(s))
+    "${trade.show(.Some(value))} ${short(unit)}"
+}
+
+/// A price as text. The Divine Orb is not said in Divine Orbs.
+pub fn Shop.said(s: Shop, name: str, price: f64) -> str {
+    if name == "Divine Orb" { "${trade.show(.Some(std.f64.round_ties_even(price)))} ex" } else { s.total(price) }
+}
+
+/// What one of these is worth in Exalted Orbs, if it has a price of its own.
+pub fn Shop.worth(s: Shop, name: str) -> Option<f64> {
+    let .Some(b) = s.book else { return .None }
+    .Some((b.divine.get_cloned(name) ?? return .None) * rate(s, "exalted"))
+}
+
+/// (price in Exalted Orbs, change in 7 days in percent) of what has a price of its own.
+pub fn Shop.quote(s: Shop, name: str) -> (Option<f64>, Option<f64>) {
+    let .Some(b) = s.book else { return (.None, .None) }
+    if name == "Divine Orb" {               // everything is counted in it, so its own change is that of the Exalted Orb, turned round
+        let turned = match b.trend.get_cloned("Exalted Orb") { .Some(t) if t > -99.0 => Option.Some((100.0 / (100.0 + t) - 1.0) * 100.0), _ => Option<f64>.None }
+        return (.Some(rate(s, "exalted")), turned)
+    }
+    if b.divine.contains(name) { return (s.worth(name), b.trend.get_cloned(name)) }
+    let .Some(got) = s.uniques.get_view(name) else { return (.None, .None) }
+    let moved = match s.unique_facts.get_view(name) { .Some(f) => f.2, .None => Option<f64>.None }
+    (.Some(got.0 * rate(s, "exalted")), moved)
+}
+
+/// How much of it was traded yesterday, in Exalted Orbs.
+pub fn Shop.volume(s: Shop, name: str) -> Option<f64> {
+    let .Some(b) = s.book else { return .None }
+    let .Some(m) = b.more.get_view(name) else { return .None }
+    .Some(m.2 * rate(s, "exalted"))
+}
+
+/// Everything that can be searched by its name.
+pub fn Shop.names(s: Shop) -> Vec<str> {
+    let out: Vec<str> = []
+    if s.book is .Some(b) { for n in b.divine.keys_view() { out.push(n.clone()) } }
+    for n in s.uniques.keys_view() { out.push(n.clone()) }
+    out
+}
+
+/// "3 h" since a moment.
+pub fn Shop.ago(s: Shop, when: f64) -> str {
+    let past = std.f64.max(0.0, s.now - when)
+    if past < 90.0 { return "now" }
+    if past < 5400.0 { return "${whole(past / 60.0)} min" }
+    if past < 129600.0 { return "${whole(past / 3600.0)} h" }
+    "${whole(past / 86400.0)} days"
+}
+
+pub fn whole(x: f64) -> i64 { std.f64.round_ties_even(x).to_i64() }
+
+/// 12345 -> "12,345"
+pub fn grouped(n: i64) -> str {
+    let digits = "${if n < 0 { -n } else { n }}"
+    let out = if n < 0 { "-" } else { "" }
+    for i in 0..digits.len() {
+        if i > 0 && (digits.len() - i) % 3 == 0 { out.push(",") }
+        out.push(digits[i..i + 1])
+    }
+    out
+}
+
+/// A change as text and its colour.
+pub fn moved(percent: Option<f64>) -> (str, ui.Color) {
+    let .Some(p) = percent else { return ("", app.look.dim()) }
+    let size = if p < 0.0 { -p } else { p }
+    if size < 0.5 { return ("±0%", app.look.dim()) }
+    if p > 0.0 { ("▲ ${grouped(whole(size))}%", app.look.good()) } else { ("▼ ${grouped(whole(size))}%", app.look.warn()) }
+}
+
+/// "12.5" but "12" for whole numbers, as the trade site writes them.
+pub fn amount(x: f64) -> str { if x == std.f64.floor(x) { "${x.to_i64()}" } else { "$x" } }

@@ -1,0 +1,549 @@
+/// How the crafting adviser's window looks.
+namespace app.bench
+
+priv const PAD: f32 = 16.0
+
+priv fn say(m: Msg) -> app.Msg { .Bench { m: m.clone() } }
+
+/// Where a tip goes that belongs to the thing drawn last.
+priv fn hint(mut v: ui.View<app.Msg>, mut tip: str, words: str) { if v.is_hovered(v.last_id()) { tip = words.clone() } }
+
+/// The pictures that are on the screen now.
+pub fn Bench.pictures(b: Bench) -> Vec<str> {
+    let out: Vec<str> = []
+    if !b.open { return out }
+    for j in b.jobs {
+        for w in j.work { for n in w.items { out.push(n.clone()) } }
+        let .Some(p) = j.shown() else { continue }
+        for s in p.steps { steps_pictures(s, mut out) }
+        for s in p.missed { steps_pictures(s, mut out) }
+        for o in p.other { for s in o.1 { steps_pictures(s, mut out) } }
+        for n in p.needs { out.push(n.0.clone()) }
+    }
+    out
+}
+
+priv fn steps_pictures(s: craft.Step, mut out: Vec<str>) {
+    for n in s.items { out.push(n.clone()) }
+    for n in s.miss_items { out.push(n.clone()) }
+}
+
+pub fn draw(b: Bench, shop: app.shop.Shop, pics: app.icons.Shown, mut v: ui.View<app.Msg>) {
+    let tip = if b.say.is_empty() { "" } else { "${b.say}" }
+    let j = b.jobs[b.at]
+    let root = app.look.window(mut v)
+    v.col("root", ui.Box { h: .Fill, style: root }) { mut v =>
+        app.look.loading(mut v, b.loading(), WIDE)
+        head(b, j, mut v, mut tip)
+        app.look.rule(mut v, "under")
+        if b.all { together(b, shop, pics, mut v, mut tip) } else {
+            guide(b, mut v)
+            app.look.rule(mut v, "under2")
+            v.scroll("body", ui.Box { h: .Fill, pad: ui.Insets.xy(PAD, 10.0), gap: 9.0 }) { mut v => one(b, j, shop, pics, mut v, mut tip) }
+        }
+        app.look.rule(mut v, "over")
+        let quiet = tip.is_empty()
+        let words = if !quiet { tip } else if j.step().is_some() { "Point at a picture to read more." } else { "✕ closes this. Ctrl+Alt+A opens it again." }
+        v.col("foot", ui.Box { min_h: 46.0, pad: ui.Insets.xy(PAD, 7.0), justify: .Center }) { mut v =>
+            app.look.say_wide(mut v, "tip", words, 12.5, if b.say_bad && !b.say.is_empty() { app.look.warn() } else if quiet { app.look.dim() } else { app.look.soft() }, false, .Center)
+        }
+    }
+    v.on_drag { e => .Some(.Drag { win: .Bench, phase: app.phase(e.kind) }) }
+}
+
+priv fn head(b: Bench, j: Job, mut v: ui.View<app.Msg>, mut tip: str) {
+    if b.several && b.jobs.len() > 1 { strip(b, mut v) }
+    v.row("head", ui.Box { h: .Fixed(42.0), align: .Center, pad: ui.Insets.xy(PAD, 0.0), gap: 10.0 }) { mut v =>
+        match j.item {
+            .Some(it) if !b.all => {
+                app.look.say(mut v, "base", it.base, 19.0, app.look.bright(), true)
+                app.look.say_wide(mut v, "level", "item level ${it.level}", 13.0, app.look.dim())
+                if j.pool is .Some(p) { slots(j, it, p, mut v, mut tip) }
+            }
+            _ => app.look.say_wide(mut v, "base", if b.all { "All items" } else { "Crafting adviser" }, 19.0, app.look.bright(), true)
+        }
+        app.look.mark(mut v, "several", "⧉", 17.0, 30.0, if b.several { app.look.live() } else { app.look.soft() }, say(.Several))
+        hint(mut v, mut tip, if b.several { "Several items at a time: each Alt+C adds one. Click for one at a time." } else { "One item at a time. Click to work on several: each Alt+C then adds one." })
+        app.look.mark(mut v, "close", "✕", 15.0, 30.0, app.look.soft(), say(.Close))
+    }
+}
+
+/// A small tab for each item, when there are several.
+priv fn strip(b: Bench, mut v: ui.View<app.Msg>) {
+    v.row("strip", ui.Box { pad: ui.Insets { left: PAD, top: 8.0, right: PAD, bottom: 0.0 }, gap: 5.0 }) { mut v =>
+        app.look.chip(mut v, "all", "All", if b.all { .Lit } else { .Quiet }, 13.0, say(.All))
+        for i in 0..b.jobs.len() {
+            let .Some(it) = b.jobs[i].item else { continue }
+            let state = match b.jobs[i].shown() { .Some(p) if p.done => "✓ ", _ => "" }
+            app.look.chip(mut v, "j$i", "$state${it.base}", if !b.all && i == b.at { .Lit } else { .Quiet }, 13.0, say(.Pick { at: i }))
+            app.look.mark(mut v, "x$i", "×", 13.0, 18.0, app.look.dim(), say(.Shut { at: i }))
+        }
+    }
+}
+
+/// Six dots: what is wished for, what is in the way, what is free.
+priv fn slots(j: Job, it: items.Item, pool: items.Pool, mut v: ui.View<app.Msg>, mut tip: str) {
+    let most = if it.rarity == "Magic" { 1u64 } else if it.rarity == "Normal" { 0u64 } else { pool.most.to_u64() }
+    let good: Vec<bool> = Vec.filled(it.affixes.len(), false)
+    if j.plan is .Some(p) {
+        for x in p.there.values_view() { if x < good.len() { good[x] = true } }
+        for x in p.flux.values_view() { if x < good.len() { good[x] = true } }
+    }
+    for side in ["prefix", "suffix"] {
+        let mine: Vec<u64> = [k for k in 0..it.affixes.len() if it.affixes[k].side == side]
+        v.row(side, ui.Box { w: .Hug, gap: 4.0 }) { mut v =>
+            for k in 0..std.num.max(most, mine.len()) {
+                let has = k < mine.len()
+                let ok = has && good[mine[k]]
+                let ink = if ok { app.look.good() } else { ui.Color.from_rgb(0x85858eu32, 1.0) }
+                let st = v.style(ui.Style { corners: .Circle, border: .Some(ink), border_w: 1.3, bg: .Some(if ok { app.look.good() } else if has { ui.Color.from_rgb(0x5f5f68u32, 1.0) } else { ui.Color.clear() }) })
+                v.row_ix(k, ui.Box { w: .Fixed(11.0), h: .Fixed(11.0), style: st }) { mut v => v.on_click(say(.Hush)) }
+                if v.is_hovered(v.scope_id().index(k)) {
+                    tip = if !has { "Free $side" } else { "${it.affixes[mine[k]].text.replace("\n", " / ")}  ($side). ${if ok { "It is what you want." } else { "It is in the way." }}" }
+                }
+            }
+        }
+    }
+}
+
+/// Three steps, the one the player is at lit, and what to do in one sentence.
+priv fn guide(b: Bench, mut v: ui.View<app.Msg>) {
+    let (at, says) = b.now()
+    v.col("guide", ui.Box { pad: ui.Insets.xy(PAD, 8.0), gap: 6.0 }) { mut v =>
+        v.row("steps", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            let names = ["Pick an item", "Say what you want", "Use, then check"]
+            for k in 0..3u64 {
+                let done = k < at
+                let on = k == at
+                let ink = if done { app.look.good() } else if on { app.look.live() } else { app.look.dim() }
+                let st = v.style(ui.Style { font: app.look.face(12.0, true, .Center), color: .Some(if on { app.look.bright() } else { ink }), bg: .Some(if on { app.look.live() } else { ui.Color.clear() }), border: .Some(ink), border_w: 1.5, corners: .Circle })
+                v.col("ring$k", ui.Box { w: .Fixed(21.0), h: .Fixed(21.0), justify: .Center, style: st }) { mut v =>
+                    app.look.say_wide(mut v, "n", if done { "✓" } else { "${k + 1}" }, 12.0, if on { app.look.bright() } else { ink }, true, .Center)
+                }
+                app.look.say(mut v, "name$k", names[k], 13.5, if on { app.look.text() } else { ink }, on)
+                if k < 2 {
+                    let l = v.style(ui.Style { bg: .Some(app.look.dim()) })
+                    v.rect("line$k", ui.Box { w: .Fixed(20.0), h: .Fixed(1.0), style: l })
+                }
+            }
+        }
+        app.look.say_wide(mut v, "says", says, 14.5, if at == 3 { app.look.good() } else { app.look.bright() }, true)
+    }
+}
+
+/// The line for wishes, for the main program: a click into it gives the window the keyboard.
+pub fn field_id() -> ui.Id { ui.key("root").child("body").child("line").child("wish") }
+
+/// One item: the wishes, the last step, what to do now, the way after it, what it takes.
+priv fn one(b: Bench, j: Job, shop: app.shop.Shop, pics: app.icons.Shown, mut v: ui.View<app.Msg>, mut tip: str) {
+    v.row("line", ui.Box { gap: 7.0 }) { mut v =>
+        let st = v.style(ui.Style { bg: .Some(app.look.tile()), border: .Some(app.look.tile_edge()), border_w: 1.0, radius: 6.0, font: app.look.face(15.5), color: .Some(app.look.text()), pad: ui.Insets.xy(10.0, 0.0) })
+        v.field("wish", if j.item.is_some() { "What do you want?  life, fire res 40, 35% movement speed …" } else { "… or type a base, such as Sapphire Ring" }, b.find, ui.FieldSpec { h: .Fixed(36.0), style: st }) { move text => .Bench { m: .Find { text } } }
+        v.on_key(.Enter, ui.Mods {}, say(.Enter))
+        v.on_key(.Escape, ui.Mods {}, say(.Empty))
+        if b.clip { v.on_key(ui.KeyIn.Char { ch: 118u32 }, ui.Mods { cmd: true }, say(.Paste)) }         // `ui` calls Ctrl "cmd" on Windows
+        v.on_input_masked(ui.InputMask.of(.Focus)) { move _ev => .Send(say(.Type)) }
+        app.look.chip(mut v, "picture", "Picture", .Main, 14.0, say(.Picture))
+        hint(mut v, mut tip, "Show me a picture of the item you want: click and draw a box around it on the screen. You can also paste one with Ctrl+V.")
+    }
+    let .Some(it) = j.item else {
+        hello(mut v)
+        return
+    }
+    let .Some(pool) = j.pool else {
+        app.look.say_wide(mut v, "strange", "The adviser knows weapons, armour, jewellery and jewels. This is something else.", 15.0, app.look.warn())
+        return
+    }
+    if !b.find.trim().is_empty() {
+        offers(b, it, pool, mut v)
+        return
+    }
+    wishes(j, it, pool, mut v, mut tip)
+    if j.goals.is_empty() { return }
+    let .Some(p) = j.plan else { return }
+    if !p.trouble.is_empty() {
+        app.look.say_wide(mut v, "trouble", p.trouble, 16.0, app.look.warn())
+        return
+    }
+    if p.done {
+        v.col("done", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            app.look.sign(mut v, "tick", 84.0, .Done, app.look.good())
+            app.look.say(mut v, "word", "Finished: it has all you want", 17.0, app.look.good(), true)
+        }
+        did(j, shop, pics, mut v, mut tip)
+        cheaper(p, shop, mut v, mut tip)
+        return
+    }
+    let .Some(q) = j.shown() else { return }
+    did(j, shop, pics, mut v, mut tip)
+    if j.step() is .Some(s) { now(s, shop, pics, mut v, mut tip) }
+    after(j, q, pics, mut v, mut tip)
+    needs(q, it.base, it.level, shop, pics, mut v, mut tip)
+    let many = p.ways.len() + q.other.len() + p.cheaper.len()
+    if many > 0 {
+        let other = if j.way != "Cheapest" { "  ·  now: ${j.way}" } else if j.alt.is_some() { "  ·  now: your own first step" } else { "" }
+        app.look.chip(mut v, "more", if b.more { "▴ Fewer details" } else { "▾ Other ways and cheaper wishes ($many)$other" }, if other.is_empty() { .Plain } else { .Main }, 13.0, say(.More), true)
+        hint(mut v, mut tip, "Fewer clicks, keeping this item, other good orbs, and what it costs to want a little less")
+    }
+    if b.more {
+        ways(j, p, it, shop, mut v, mut tip)
+        others(j, q, shop, pics, mut v, mut tip)
+        cheaper(p, shop, mut v, mut tip)
+        for i in 0..p.notes.len() { app.look.say_wide(mut v, "note$i", p.notes[i], 12.5, app.look.dim()) }
+    }
+}
+
+priv fn hello(mut v: ui.View<app.Msg>) {
+    v.col("hello", ui.Box { align: .Center, gap: 12.0, pad: ui.Insets.all(16.0) }) { mut v =>
+        app.look.say(mut v, "point", "Point at an item in the game and press", 16.0, app.look.text())
+        v.row("keys", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+            let st = v.style(ui.Style { font: app.look.face(18.0, true, .Center), color: .Some(app.look.bright()), border: .Some(app.look.live()), border_w: 1.4, bg: .Some(app.look.tile()), radius: 7.0, pad: ui.Insets.xy(18.0, 9.0) })
+            v.text("alt", "Alt", st)
+            app.look.say(mut v, "plus", "+", 17.0, app.look.dim())
+            v.text("c", "C", st)
+        }
+    }
+}
+
+/// While typing: what the words could mean. A click takes it.
+priv fn offers(b: Bench, it: items.Item, pool: items.Pool, mut v: ui.View<app.Msg>) {
+    let found = items.suggestions(typed(b.find), pool, it.level, 8)
+    for i in 0..found.len() {
+        let l = found[i].ladder
+        let row = v.style(ui.Style { bg: .Some(app.look.tile()), hover_bg: .Some(app.look.hot()), pressed_bg: .Some(app.look.pressed()), radius: 6.0 })
+        v.row_ix(i, ui.Box { h: .Fixed(32.0), align: .Center, pad: ui.Insets.xy(12.0, 0.0), style: row }) { mut v =>
+            v.on_click(.Bench { m: .Add { key: l.key.clone() } })
+            app.look.say_wide(mut v, "text", l.text().replace("+#", "#"), 15.0, app.look.soft())
+            app.look.say(mut v, "side", l.side, 13.0, app.look.dim())
+        }
+    }
+    app.look.say_wide(mut v, "end", if found.is_empty() { "Nothing on this base is called that." } else { "Enter takes all you wrote; a click takes just one." }, 13.0, if found.is_empty() { app.look.warn() } else { app.look.dim() })
+}
+
+/// Signs in as many rows as they need.
+priv fn flow(mut v: ui.View<app.Msg>, key: str, words: [str], px: f32, extra: f32, put: |mut ui.View<app.Msg>, u64| -> ()) {
+    let wide: Vec<f32> = []
+    for w in words { wide.push(v.measure_text(w, app.look.face(px)) + extra) }
+    let starts = app.cost.rows_of(wide, WIDE - 2.0 * PAD, 6.0)
+    v.col(key, ui.Box { gap: 6.0 }) { mut v =>
+        for r in 0..starts.len() {
+            let end = if r + 1 < starts.len() { starts[r + 1] } else { words.len }
+            v.row_ix(r, ui.Box { gap: 6.0, align: .Center }) { mut v => for i in starts[r]..end { put(mut v, i) } }
+        }
+    }
+}
+
+priv fn wishes(j: Job, it: items.Item, pool: items.Pool, mut v: ui.View<app.Msg>, mut tip: str) {
+    if j.goals.is_empty() && j.spare.is_empty() {
+        app.look.say_wide(mut v, "ask", "Click what you want on it, or write it above:", 14.0, app.look.dim())
+        let names: Vec<str> = []
+        let keys: Vec<str> = []
+        if it.affixes.len() > 1 {
+            names.push("★ All that is on it")
+            keys.push("")
+        }
+        for want in items.POPULAR {
+            for l in pool.ladders.values_view() {
+                if l.texts.len() != 1 || l.texts[0] != want || l.best(it.level).is_none() { continue }
+                let name = "+ ${before_tier(craft.tiny(items.Goal { keys: [l.key.clone()] }, pool))}"
+                if names.contains(name) || names.len() >= 15 { continue }
+                names.push(name)
+                keys.push(l.key.clone())
+            }
+        }
+        flow(mut v, "popular", names, 14.0, 26.0) { mut v, i =>
+            if keys[i].is_empty() { app.look.chip(mut v, "s$i", names[i], .Main, 14.0, say(.Same)) } else { app.look.chip(mut v, "s$i", names[i], .Plain, 14.0, .Bench { m: .Add { key: keys[i].clone() } }) }
+            if v.is_hovered(v.last_id()) { tip = if keys[i].is_empty() { "Use this item as the model: click here, then point at the item you want to change and press Alt+C." } else { "Click to wish for it" } }
+        }
+        return
+    }
+    let have = filled(it, j.goals, pool)
+    if j.plan is .Some(p) { for i in p.flux.keys_view() { if i < have.len() { have[i] = true } } }
+    let names: Vec<str> = [craft.tiny(g, pool) for g in j.goals]
+    flow(mut v, "wishes", names, 14.0, 62.0) { mut v, i =>
+        let st = v.style(ui.Style { bg: .Some(if have[i] { app.look.green_back() } else { app.look.tile() }), border: .Some(if have[i] { app.look.good() } else { app.look.tile_edge() }), border_w: 1.0, radius: 6.0 })
+        let name = before_tier(names[i])
+        let tier = after_tier(names[i])
+        v.row("w$i", ui.Box { w: .Hug, h: .Fixed(29.0), align: .Center, gap: 5.0, pad: ui.Insets { left: 9.0, top: 0.0, right: 3.0, bottom: 0.0 }, style: st }) { mut v =>
+            app.look.say(mut v, "name", "${if have[i] { "✓ " } else { "" }}$name", 14.0, if have[i] { app.look.good() } else { app.look.text() })
+            if !tier.is_empty() {
+                let t = v.style(ui.Style { font: app.look.face(13.5, true, .Center), color: .Some(app.look.bright()), bg: .Some(ui.Color.from_rgb(0x461019u32, 1.0)), hover_bg: .Some(app.look.pressed()), radius: 5.0, pad: ui.Insets.xy(6.0, 2.0) })
+                v.button_box("tier", tier, .Hug, .Hug, t, .Bench { m: .Weaker { at: i } })
+                v.on_right_click(.Bench { m: .Stronger { at: i } })
+                if v.is_hovered(v.last_id()) { tip = "${j.goals[i].label(pool).0}. Click for a weaker tier, right-click for a stronger one. Weaker is cheaper." }
+            }
+            app.look.mark(mut v, "drop", "×", 14.0, 21.0, app.look.dim(), .Bench { m: .Drop { at: i } })
+            if v.is_hovered(v.last_id()) { tip = "Take this wish away" }
+        }
+    }
+    let left: Vec<str> = ["+ ${craft.tiny(g, pool)}" for g in j.spare]
+    if j.goals.len() > 1 { left.insert(0, "clear all") ?? () }
+    let shift = if j.goals.len() > 1 { 1u64 } else { 0u64 }
+    if !left.is_empty() {
+        flow(mut v, "spare", left, 13.0, 24.0) { mut v, i =>
+            if i < shift { app.look.chip(mut v, "clear", left[i], .Quiet, 13.0, say(.Clear)) } else { app.look.chip(mut v, "b$i", left[i], .Quiet, 13.0, .Bench { m: .Back { at: i - shift } }) }
+            if v.is_hovered(v.last_id()) { tip = if i < shift { "Take all wishes away" } else { "Left out. Click to want it." } }
+        }
+    }
+}
+
+/// "Cold Res T3+" -> "Cold Res" and "T3+"
+priv fn before_tier(name: str) -> str { let i = cut(name); name[0..i].trim().clone() }
+priv fn after_tier(name: str) -> str { let i = cut(name); name[i..name.len()].trim().clone() }
+priv fn cut(name: str) -> u64 {
+    let at = name.len()
+    for i in 0..name.len() { if i + 2 < name.len() && name.byte(i) == 32u8 && name.byte(i + 1) == 84u8 && name.byte(i + 2) >= 48u8 && name.byte(i + 2) <= 57u8 { at = i } }
+    at
+}
+
+/// What the last step brought, and all that was done so far.
+priv fn did(j: Job, shop: app.shop.Shop, pics: app.icons.Shown, mut v: ui.View<app.Msg>, mut tip: str) {
+    if j.work.is_empty() { return }
+    let last = j.work[j.work.len() - 1]
+    let words = last.says()
+    let ink = if last.good > 0 { app.look.good() } else if last.good < 0 { app.look.warn() } else { app.look.soft() }
+    let st = v.style(ui.Style { border: .Some(ink), border_w: 1.2, radius: 7.0, bg: .Some(if last.good > 0 { app.look.green_back() } else if last.good < 0 { app.look.red_back() } else { app.look.tile() }) })
+    v.col("did", ui.Box { pad: ui.Insets.xy(12.0, 8.0), gap: 6.0, style: st }) { mut v =>
+        app.look.say_wide(mut v, "says", words, 14.5, ink, true)
+        v.row("row", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            let from_ = if j.work.len() > 11 { j.work.len() - 11 } else { 0u64 }
+            for i in from_..j.work.len() {
+                let w = j.work[i]
+                v.col("d$i", ui.Box { w: .Fixed(24.0), gap: 2.0 }) { mut v =>
+                    v.on_click(say(.Hush))
+                    if w.items.is_empty() { app.look.sign(mut v, "pic", 24.0, .Base, app.look.soft()) } else { app.cost.picture(mut v, "pic", w.items[0], 24.0, pics) }
+                    let dot = v.style(ui.Style { bg: .Some(if w.good > 0 { app.look.good() } else if w.good < 0 { app.look.warn() } else { app.look.dim() }), radius: 1.5 })
+                    v.rect("dot", ui.Box { h: .Fixed(3.0), style: dot })
+                }
+                let id = v.scope_id().child("d$i")
+                if v.is_hovered(id) {
+                    let about = w.says()
+                    tip = if w.title.is_empty() { about } else { "${w.title}: $about" }
+                }
+            }
+            v.space()
+            let spent: f64 = 0.0
+            for w in j.work { spent += w.cost }
+            app.look.say(mut v, "sum", "${j.work.len()} step${if j.work.len() > 1 { "s" } else { "" }}${if spent >= 0.05 { "  ·  about ${shop.total(spent)} so far" } else { "" }}", 12.5, app.look.dim())
+        }
+    }
+}
+
+/// The picture of a step in a frame, with the omens small beside it.
+priv fn step_tile(mut v: ui.View<app.Msg>, key: str, s: craft.Step, size: f32, lit: bool, pics: app.icons.Shown) {
+    let f = app.look.frame(mut v, lit)
+    v.stack(key, ui.Box { w: .Fixed(size), h: .Fixed(size), style: f, pad: ui.Insets.all(size * 0.06) }) { mut v =>
+        if s.items.is_empty() { v.on_click(say(.Hush)) } else { v.on_click(.Bench { m: .CopyName { name: s.items[0].clone() } }) }
+        let inner = size * 0.88
+        if s.items.is_empty() {
+            app.look.sign(mut v, "sign", inner, match s.kind { "reveal" => .Well, "reforge" => .Bench, _ => .Base }, app.look.bright())
+        } else {
+            app.cost.picture(mut v, "pic", s.items[0], inner, pics)
+            let rank = if s.items[0].starts_with("Greater ") && s.items[0].contains("Orb") { "II" } else if s.items[0].starts_with("Perfect ") && s.items[0].contains("Orb") { "III" } else { "" }
+            if !rank.is_empty() { app.look.say(mut v, "rank", rank, std.num.clamp<f32>(size * 0.18, 11.0, 17.0), app.look.bright(), true) }
+            if s.items.len() > 1 {
+                v.col("omen", ui.Box { h: .Fill, w: .Fill, align: .End, justify: .End }) { mut v => app.cost.picture(mut v, "pic", s.items[1], size * 0.42, pics) }
+            }
+        }
+    }
+}
+
+/// The next step, large.
+priv fn now(s: craft.Step, shop: app.shop.Shop, pics: app.icons.Shown, mut v: ui.View<app.Msg>, mut tip: str) {
+    v.row("now", ui.Box { gap: 16.0, align: .Center }) { mut v =>
+        step_tile(mut v, "big", s, 104.0, true, pics)
+        if v.is_hovered(v.scope_id().child("big")) { tip = s.text.clone() }
+        v.col("words", ui.Box { gap: 5.0 }) { mut v =>
+            app.look.say_wide(mut v, "title", s.title, 18.0, app.look.text(), true)
+            if s.items.len() > 1 { app.look.say_wide(mut v, "with", "with ${std.text.join(s.items.slice(1, s.items.len()), " and ")}", 13.5, app.look.bright()) }
+            if !s.want.is_empty() { app.look.say_wide(mut v, "want", std.text.join(s.want, " or "), 14.0, app.look.good()) }
+            if s.chance < 0.995 {
+                v.row("odds", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+                    app.look.chance_bar(mut v, "bar", 210.0, s.chance)
+                    app.look.say(mut v, "percent", craft.percent(s.chance), 16.0, app.look.chance_color(s.chance), true)
+                }
+            } else {
+                app.look.say_wide(mut v, "sure", match s.kind { "reveal" => "Pick the best of three", "restart" => "Cheaper than mending this one", "reforge" => "", _ => if s.want.is_empty() { "Any result is fine" } else { "Certain" } }, 14.0, app.look.dim())
+            }
+            if !s.miss.is_empty() {
+                v.row("miss", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                    app.look.say(mut v, "word", "Missed?", 13.5, app.look.dim())
+                    match s.miss {
+                        "again" => app.look.sign(mut v, "sign", 26.0, .Again, app.look.soft())
+                        "base" => app.look.sign(mut v, "sign", 26.0, .Base, app.look.warn())
+                        _ => if !s.miss_items.is_empty() { app.cost.picture(mut v, "sign", s.miss_items[0], 26.0, pics) }
+                    }
+                    app.look.say_wide(mut v, "then", match s.miss { "again" => "same again", "base" => "new base", _ => std.text.join(s.miss_items, " + ") }, 13.5, app.look.soft())
+                }
+            }
+        }
+    }
+}
+
+/// The rest of the way: tiles with arrows, the end last. Two of them when it can go wrong.
+priv fn after(j: Job, p: craft.Plan, pics: app.icons.Shown, mut v: ui.View<app.Msg>, mut tip: str) {
+    let steps = match j.alt { .Some(k) if k < p.other.len() => p.other[k].1.clone(), _ => p.steps.clone() }
+    let missed = if j.alt.is_none() { p.missed.clone() } else { [] }
+    let rest: Vec<craft.Step> = if !missed.is_empty() && j.branch { missed.clone() } else if steps.len() > 1 { steps.slice(1, steps.len()) } else { [] }
+    if rest.is_empty() && (missed.is_empty() || !j.branch) && steps.len() < 2 && missed.is_empty() { return }
+    app.look.rule(mut v, "line")
+    if missed.is_empty() { app.look.say(mut v, "then", "THEN", 13.0, app.look.bright(), true) } else {
+        v.row("branch", ui.Box { gap: 6.0 }) { mut v =>
+            app.look.chip(mut v, "hit", "If it hits", if j.branch { .Quiet } else { .Good }, 13.0, say(.Branch { bad: false }))
+            app.look.chip(mut v, "miss", "If it misses", if j.branch { .Lit } else { .Quiet }, 13.0, say(.Branch { bad: true }))
+        }
+    }
+    let cells = rest.len() + 1
+    v.col("way", ui.Box { gap: 8.0 }) { mut v =>
+        for r in 0..(cells + 6) / 7 {
+            v.row_ix(r, ui.Box { gap: 6.0 }) { mut v =>
+                for i in r * 7..std.num.min(cells, r * 7 + 7) {
+                    if i == rest.len() && !rest.is_empty() && rest[rest.len() - 1].kind == "restart" { break }
+                    if i > 0 { app.look.say(mut v, "to$i", "→", 16.0, app.look.dim()) }
+                    v.col("s$i", ui.Box { w: .Fixed(64.0), align: .Center, gap: 2.0 }) { mut v =>
+                        if i == rest.len() { app.look.sign(mut v, "end", 60.0, .Done, app.look.good()) } else {
+                            let s = rest[i]
+                            step_tile(mut v, "tile", s, 60.0, false, pics)
+                            if v.is_hovered(v.scope_id().child("tile")) { tip = "${s.title}. ${s.text}" }
+                            let sure = s.chance > 0.995
+                            app.look.say_wide(mut v, "odds", if sure && !s.want.is_empty() { "sure" } else if sure { "any" } else { craft.percent(s.chance) }, 12.5, if sure { app.look.good() } else { app.look.chance_color(s.chance) }, true, .Center)
+                            app.look.say_wide(mut v, "want", if s.want.is_empty() { "" } else { before_tier(s.want[0]) }, 11.0, app.look.dim(), false, .Center)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// How many, as a player would say it.
+pub fn many(n: f64) -> str {
+    if n >= 9.5 { return app.shop.grouped(app.shop.whole(n)) }
+    if n >= 1.95 || (n > 0.94 && n < 1.06) { return "${app.shop.whole(n)}" }
+    if n >= 0.1 { let x = app.shop.whole(n * 10.0); return "${x / 10}.${x % 10}" }
+    "<0.1"
+}
+
+/// Everything it takes on average, like a stash tab.
+priv fn needs(p: craft.Plan, base: str, level: i64, shop: app.shop.Shop, pics: app.icons.Shown, mut v: ui.View<app.Msg>, mut tip: str) {
+    let rows: Vec<(str, f64)> = []
+    if p.bases >= 0.05 { rows.push(("", p.bases)) }
+    for n in p.needs { if n.1 >= 0.05 { rows.push(n.clone()) } }
+    if rows.is_empty() { return }
+    app.look.rule(mut v, "line2")
+    v.row("total", ui.Box { align: .Center }) { mut v =>
+        app.look.say_wide(mut v, "head", "YOU NEED, ON AVERAGE", 13.0, app.look.bright(), true)
+        app.look.say(mut v, "sum", "about ${shop.total(p.total)}", 16.0, app.look.bright(), true)
+    }
+    v.col("needs", ui.Box { gap: 8.0 }) { mut v =>
+        for r in 0..(rows.len() + 8) / 9 {
+            v.row_ix(r, ui.Box { gap: 10.0 }) { mut v =>
+                for i in r * 9..std.num.min(rows.len(), r * 9 + 9) {
+                    let (name, n) = rows[i].clone()
+                    let each = shop.worth(name)
+                    v.col("n$i", ui.Box { w: .Fixed(55.0), gap: 2.0 }) { mut v =>
+                        let f = app.look.frame(mut v, false)
+                        v.stack("tile", ui.Box { w: .Fixed(55.0), h: .Fixed(55.0), style: f, pad: ui.Insets.all(4.0) }) { mut v =>
+                            v.on_click(if name.is_empty() { say(.BasePrice) } else { .Bench { m: .CopyName { name: name.clone() } } })
+                            if name.is_empty() { app.look.sign(mut v, "sign", 46.0, .Base, app.look.text()) } else { app.cost.picture(mut v, "pic", name, 46.0, pics) }
+                            v.col("count", ui.Box { h: .Fill, justify: .End }) { mut v =>
+                                let st = v.style(ui.Style { font: app.look.face(12.0, true), color: .Some(app.look.text()), bg: .Some(ui.Color.from_rgb(0x060608u32, 0.84)), radius: 4.0, pad: ui.Insets.xy(4.0, 0.0) })
+                                v.text("many", many(n), st)
+                            }
+                        }
+                        if v.is_hovered(v.scope_id().child("tile")) {
+                            tip = if name.is_empty() { "New white $base, item level $level or more: about ${many(n)}. I count ${shop.total(p.base_cost)} for each; click to change that." } else {
+                                "$name: about ${many(n)}${match each { .Some(e) => ", ${shop.total(e * n)} together", .None => "" }}. Click copies the name." }
+                        }
+                        app.look.say_wide(mut v, "cost", if name.is_empty() { "bases" } else { match each { .Some(e) => shop.total(e * n), .None => "?" } }, 12.0, app.look.soft(), false, .Center)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The ways to go about it, side by side.
+priv fn ways(j: Job, p: craft.Plan, it: items.Item, shop: app.shop.Shop, mut v: ui.View<app.Msg>, mut tip: str) {
+    if p.ways.is_empty() { return }
+    v.row("ways", ui.Box { gap: 8.0 }) { mut v =>
+        way(mut v, "Cheapest", "Costs least on average", p, j.way == "Cheapest", it, shop, mut tip)
+        for w in p.ways { way(mut v, w.0, if w.0 == "Fewer clicks" { "Dearer orbs, less work" } else { "Does not give this very item up unless it has to" }, w.1, j.way == w.0, it, shop, mut tip) }
+    }
+}
+
+priv fn way(mut v: ui.View<app.Msg>, name: str, about: str, p: craft.Plan, on: bool, it: items.Item, shop: app.shop.Shop, mut tip: str) {
+    let uses = app.shop.grouped(app.shop.whole(p.clicks))
+    let st = v.style(ui.Style { bg: .Some(if on { app.look.pressed() } else { app.look.tile() }), hover_bg: .Some(app.look.hot()), border: .Some(if on { app.look.live() } else { app.look.tile_edge() }), hover_border: .Some(app.look.live()), border_w: if on { 1.5 } else { 1.0 }, radius: 7.0 })
+    v.col(name, ui.Box { pad: ui.Insets.xy(6.0, 5.0), gap: 1.0, style: st }) { mut v =>
+        v.on_click(.Bench { m: .Way { name: name.clone() } })
+        app.look.say_wide(mut v, "name", name, 14.0, if on { app.look.bright() } else { app.look.soft() }, on, .Center)
+        app.look.say_wide(mut v, "cost", "${shop.total(p.total)}  ·  $uses uses", 12.0, if on { app.look.text() } else { app.look.dim() }, false, .Center)
+    }
+    if v.is_hovered(v.scope_id().child(name)) { tip = "$about: about ${shop.total(p.total)} and $uses uses.${if it.rarity == "Normal" { "" } else { " This item gets there ${craft.percent(p.own)} of the time." }}" }
+}
+
+/// Other good things to do now, with what they cost more.
+priv fn others(j: Job, p: craft.Plan, shop: app.shop.Shop, pics: app.icons.Shown, mut v: ui.View<app.Msg>, mut tip: str) {
+    if p.other.is_empty() { return }
+    v.row("others", ui.Box { gap: 7.0, align: .Center }) { mut v =>
+        app.look.say(mut v, "word", "Also good", 13.0, app.look.dim())
+        if j.alt.is_some() {
+            app.look.chip(mut v, "best", "best", .Good, 12.5, say(.Or { at: .None }))
+        }
+        for k in 0..p.other.len() {
+            if j.alt == .Some(k) || p.other[k].1.is_empty() { continue }
+            let s = p.other[k].1[0]
+            let f = app.look.frame(mut v, false)
+            v.row("o$k", ui.Box { w: .Hug, align: .Center, gap: 6.0, pad: ui.Insets.xy(6.0, 2.0), style: f }) { mut v =>
+                v.on_click(.Bench { m: .Or { at: .Some(k) } })
+                if !s.items.is_empty() { app.cost.picture(mut v, "pic", s.items[0], 30.0, pics) }
+                app.look.say(mut v, "cost", if p.other[k].0 >= 0.5 { "+${shop.total(p.other[k].0)}" } else { "as good" }, 12.5, if p.other[k].0 < 0.5 { app.look.good() } else { app.look.soft() })
+            }
+            if v.is_hovered(v.scope_id().child("o$k")) { tip = "${s.title}${if s.items.len() > 1 { " with ${s.items[1]}" } else { "" }}. ${s.text}" }
+        }
+    }
+}
+
+priv fn cheaper(p: craft.Plan, shop: app.shop.Shop, mut v: ui.View<app.Msg>, mut tip: str) {
+    if p.cheaper.is_empty() { return }
+    app.look.rule(mut v, "line3")
+    app.look.say(mut v, "cheap", "CHEAPER", 13.0, app.look.bright(), true)
+    let words: Vec<str> = []
+    for i in 0..p.cheaper.len() {
+        let what = p.cheaper[i].0.clone()
+        let first = std.text.ascii_upper_str(what[0..1].clone())
+        words.push("$first${what[1..what.len()]}  →  ${shop.total(p.cheaper[i].1)}")
+    }
+    flow(mut v, "less", words, 13.0, 26.0) { mut v, i =>
+        app.look.chip(mut v, "l$i", words[i], .Plain, 13.0, .Bench { m: .Less { at: i } })
+        if v.is_hovered(v.last_id()) { tip = "About ${shop.total(p.cheaper[i].1)} instead of ${shop.total(p.total)}. Click to do that." }
+    }
+}
+
+/// All items: the next step of each.
+priv fn together(b: Bench, shop: app.shop.Shop, pics: app.icons.Shown, mut v: ui.View<app.Msg>, mut tip: str) {
+    v.scroll("jobs", ui.Box { h: .Fill, pad: ui.Insets.xy(PAD, 10.0), gap: 7.0 }) { mut v =>
+        let total: f64 = 0.0
+        for i in 0..b.jobs.len() {
+            let j = b.jobs[i]
+            let .Some(it) = j.item else { continue }
+            let f = app.look.frame(mut v, false)
+            v.row_ix(i, ui.Box { align: .Center, gap: 12.0, pad: ui.Insets.all(6.0), style: f }) { mut v =>
+                v.on_click(.Bench { m: .Pick { at: i } })
+                let says = match j.shown() { .Some(p) if p.done => "Finished", .Some(p) if !p.trouble.is_empty() => p.trouble.clone(), _ => match j.step() { .Some(s) => s.title.clone(), .None => if j.busy { "Working it out …" } else { "Say what you want on it" } } }
+                if j.step() is .Some(s) && !s.items.is_empty() { app.cost.picture(mut v, "pic", s.items[0], 42.0, pics) } else { app.look.sign(mut v, "pic", 42.0, if says == "Finished" { .Done } else { .Base }, if says == "Finished" { app.look.good() } else { app.look.soft() }) }
+                v.col("words", ui.Box { gap: 2.0 }) { mut v =>
+                    app.look.say_wide(mut v, "base", it.base, 15.0, app.look.text(), true)
+                    app.look.say_wide(mut v, "says", says, 12.5, app.look.soft())
+                }
+                if j.shown() is .Some(p) && !p.done {
+                    total += p.total
+                    app.look.say(mut v, "cost", shop.total(p.total), 14.0, app.look.bright(), true)
+                }
+            }
+        }
+        if total > 0.0 { app.look.say_wide(mut v, "sum", "Together about ${shop.total(total)}", 16.0, app.look.bright(), true, .Right) }
+        if tip.is_empty() { tip = "Click an item to go on with it." }
+    }
+}

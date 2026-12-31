@@ -1,0 +1,436 @@
+namespace craft
+
+/// All ways to craft one kind of base at one item level towards a set of wishes.
+/// It keeps no pool, facts or prices: they are handed in again where they are needed.
+pub struct Maker {
+    pub click: f64
+    pub ilvl: i64
+    pub goals: Vec<items.Goal>
+    pub base_cost: f64
+    /// prefixes, and as many suffixes, on a rare
+    pub most: i64
+    /// how many places are lost to locked modifiers nobody wants
+    pub dead: i64
+    /// what losing the item costs, when that is worked out on its own
+    pub fresh: Option<f64>
+    /// why there is no way at all; nothing else is filled in then
+    pub trouble: str = ""
+    priv has_crafted: bool
+    /// places for prefixes and suffixes, without what is locked and unwanted
+    priv room: [i64; 2]
+    /// per wish: 0 prefix, 1 suffix
+    priv sides: Vec<u64> = []
+    priv floors: Vec<Floor> = []
+    /// per wish: how often a random modifier is a weak one of its kind, which keeps the good one out
+    priv weak: Vec<f64> = []
+    /// per wish: the others that the same modifier would fill
+    priv shared: Vec<Vec<u64>> = []
+    /// per wish: what a Flux can do for it
+    pub turn: Vec<Option<Turn>> = []
+    /// wishes that may be there as a wrong element
+    pub turned: Vec<u64> = []
+    /// per wish: whether it can roll at all
+    priv rolls: Vec<bool> = []
+    /// per wish: the usual level of what fills it, and how much of the pool is below that
+    priv levels: Vec<i64> = []
+    priv under: Vec<f64> = []
+    priv sure: Vec<Sure> = []
+    /// per wish: which of `pool.abyss` and `pool.blood` fill it
+    priv deep: Vec<Vec<bool>> = []
+    priv vials: Vec<Vec<bool>> = []
+
+    // ---------- the states, see states.blood
+    priv may_lock: bool = false
+    priv start_locked: Vec<u64> = []
+    priv special: Vec<Special> = []
+    priv never: u64 = 0
+    /// wishes that may be the crafted one
+    pub cand: Vec<u64> = []
+    priv lockable: Vec<u64> = []
+    priv locks: i64 = 1
+    priv states: Vec<State> = []
+    /// how many states there are; each has three more nodes behind it, places in between where a modifier is added
+    pub count: u64 = 0
+    pub nodes: u64 = 0
+    /// the node of a new base for a lost one, and the one where all wishes are there
+    pub again: u64 = 0
+    pub done: u64 = 0
+    /// the white base
+    pub zero: u64 = 0
+    /// the item at hand
+    pub begin: Option<u64> = .None
+    /// all wishes as bits
+    pub full: u64 = 0
+    priv blocks: Vec<u32> = []
+    priv at: Vec<u32> = []
+    priv tail: u64 = 0
+    /// per state: the wishes there as bits, and whether a side is open (1 prefix, 2 suffix)
+    pub mask: Vec<u8> = []
+    pub open: Vec<u8> = []
+
+    // ---------- what can happen, see build.blood: a node has pairs, a pair (one use in one state) has outcomes
+    pub uses: Vec<Use> = []
+    priv first: Vec<u32> = []
+    priv pu: Vec<u16> = []
+    priv row: Vec<u32> = []
+    priv cost: Vec<f64> = []
+    priv stay: Vec<f64> = []
+    priv b: Vec<u32> = []
+    priv p: Vec<f64> = []
+    /// the same as `p`, half as large, once it is solved
+    priv slim: Vec<f32> = []
+
+    // ---------- the answer, see solve.blood
+    /// per node: what it costs from here, on average
+    pub V: Vec<f64> = []
+    /// per node: the best pair, or NONE
+    priv best: Vec<u32> = []
+}
+
+priv const NONE: u32 = 4294967295
+
+/// The weights at one lowest level.
+struct Floor {
+    level: i64
+    /// of all prefixes, of all suffixes
+    all: [f64; 2]
+    /// what one other modifier takes out of the pool
+    mean: [f64; 2]
+    /// per wish: what fills it, all of its family, and what a Flux can turn into it
+    w: Vec<f64>
+    fam: Vec<f64>
+    turn: Vec<f64>
+}
+
+/// A wrong element that can be turned into the wished one.
+pub struct Turn {
+    pub element: str
+    pub price: f64
+    /// the elements it can be made from
+    pub others: Vec<str>
+    pub times: i64
+}
+
+/// An Essence or the like that gives a wish for certain or nearly.
+struct Sure { goal: u64, name: str, swap: bool, chance: f64 }
+
+const SIDES: [str; 2] = ["prefix", "suffix"]
+
+/// Adds up as Python's `sum` does with floats: what rounding loses is carried along (Neumaier).
+fn sum(xs: [f64]) -> f64 {
+    let total: f64 = 0.0
+    let lost: f64 = 0.0
+    for x in xs {
+        let t = total + x
+        if std.f64.abs(total) >= std.f64.abs(x) { lost += (total - t) + x } else { lost += (x - t) + total }
+        total = t
+    }
+    total + lost
+}
+
+/// What all these cost with the click, or `.None` when one of them has no price.
+fn cost_of(price: Map<str, f64>, click: f64, names: [str]) -> Option<f64> {
+    let out: f64 = 0.0
+    for n in names {
+        let .Some(p) = price.get_cloned(n) else { return .None }
+        out += p
+    }
+    .Some(out + click)
+}
+
+/// Which of two numbers comes first, for sorting.
+fn before(a: f64, b: f64) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+fn overlap(a: [str], b: [str]) -> bool {
+    for x in a {
+        for y in b { if x == y { return true } }
+    }
+    false
+}
+
+/// The odds and the ways to a set of wishes. When it cannot be done, `trouble` says why, and there is nothing to solve.
+/// dead: prefixes and suffixes lost to locked modifiers. Fails when the pool does not know a wish.
+pub fn Maker.new(pool: items.Pool, facts: items.Facts, ilvl: i64, goals: [items.Goal], price: Map<str, f64>, base_cost: f64, dead: [i64; 2], crafted: bool, fresh: Option<f64>, click: f64) -> Maker fails { Lost } {
+    let m = Maker {
+        click, ilvl, goals: goals.to_vec(), base_cost, most: pool.most, dead: dead[0] + dead[1], fresh, has_crafted: crafted
+        room: [pool.most - dead[0], pool.most - dead[1]]
+    }
+    for g in goals {
+        let side = g.side(pool)
+        if side == "" { fail Lost { why: "A wish this base cannot have." } }
+        m.sides.push(if side == "prefix" { 0 } else { 1 })
+    }
+    let fams = m.weigh(pool, price)
+    m.routes(pool, price, fams)
+    m
+}
+
+/// A modifier that can roll, as flat numbers.
+@derive(Copy)
+struct Roll {
+    id: u64
+    level: i64
+    tier: i64
+    weight: f64
+    side: u64
+    /// which families it is of, as a number of its own
+    kind: u64
+}
+
+/// All that can roll on a base at an item level, ladder after ladder, the best first in each.
+struct Rolls {
+    mods: Vec<Roll>
+    /// where each ladder starts, and the end
+    first: Vec<u64>
+    /// the families of each kind
+    kinds: Vec<Vec<str>>
+}
+
+fn Rolls.of(pool: items.Pool, ilvl: i64) -> Rolls {
+    let out = Rolls { mods: [], first: [0], kinds: [] }
+    let known: Map<str, ()> = Map.new()
+    for l in pool.ladders.values_view() {
+        for x in l.mods {
+            let kind = known.ensure(std.text.join(x.family, "."), ())
+            if kind == out.kinds.len() { out.kinds.push(x.family.clone()) }
+            if x.level <= ilvl { out.mods.push(Roll { id: x.id, level: x.level, tier: x.tier, weight: x.weight, side: if x.side == "prefix" { 0 } else { 1 }, kind }) }
+        }
+        out.first.push(out.mods.len())
+    }
+    out
+}
+
+/// What can come from currency with this lowest level. The game: "except if a specific Modifier type would be
+/// excluded entirely", so the best of a ladder stays when all of it is below.
+fn Rolls.from(r: Rolls, level: i64) -> Vec<Roll> {
+    let out: Vec<Roll> = []
+    for l in 0..r.first.len() - 1 {
+        let ladder = r.mods.view_of()[r.first[l]..r.first[l + 1]]
+        let any = false
+        for x in ladder { if x.level >= level { out.push(x); any = true } }
+        if !any && ladder.len() > 0 { out.push(ladder[0]) }
+    }
+    out
+}
+
+/// For every floor: how likely each wish is, and how much is left of the pool when it is already there.
+/// Returns the families of each wish.
+fn Maker.weigh(mut m: Maker, pool: items.Pool, price: Map<str, f64>) -> Vec<Vec<str>> {
+    let n = m.goals.len()
+    let ilvl = m.ilvl
+    let rolls = Rolls.of(pool, ilvl)
+    let fams: Vec<Vec<str>> = []
+    let accept: Vec<Vec<Roll>> = []
+    for g in m.goals {
+        let fam: Vec<str> = []
+        let good: Vec<Roll> = []
+        for l in g.ladders(pool) {
+            for x in l.mods {
+                for f in x.family { if !fam.contains(f) { fam.push(f.clone()) } }
+                if x.level <= ilvl && g.met_by(x, pool) { for y in rolls.mods { if y.id == x.id { good.push(y) } } }
+            }
+            for x in l.special {
+                for f in x.family { if !fam.contains(f) { fam.push(f.clone()) } }
+            }
+        }
+        fams.push(move fam)
+        accept.push(move good)
+    }
+    // a wrong element can be turned into the right one
+    let keys: Vec<(str, str)> = []
+    for e in items.ELEMENTS {
+        if pool.resistance(e) is .Some(l) { keys.push((e.clone(), l.key.clone())) }
+    }
+    let named: Vec<(u64, str)> = []
+    let several = false
+    for i in 0..n {
+        if m.goals[i].keys.len() > 1 { several = true }
+        for k in keys { if m.goals[i].keys.len() == 1 && m.goals[i].keys[0] == k.1 { named.push((i, k.0.clone())) } }
+        m.turn.push(.None)
+    }
+    let others: Vec<str> = []
+    for k in keys {
+        let mine = false
+        for x in named { if x.1 == k.0 { mine = true } }
+        if !mine { others.push(k.0.clone()) }
+    }
+    if named.len() > 0 && others.len() > 0 && !several {
+        for x in named {
+            if price.get_cloned(flux_of(x.1)) is .Some(p) {
+                let times: i64 = if named.len() == 1 { 1 } else { 2 }       // beside another resistance it turns the wrong one half of the time
+                m.turn[x.0] = .Some(Turn { element: x.1.clone(), price: p * times.to_f64(), others: others.clone(), times })
+                m.turned.push(x.0)
+            }
+        }
+    }
+    let some: Vec<f64> = []         // what is added up next
+    for level in [0i64, 35, 40, 44, 50, 70] {
+        let every = rolls.from(level)
+        let f = Floor { level, all: [0.0, 0.0], mean: [0.0, 0.0], w: [], fam: [], turn: [] }
+        for side in 0..2u64 {
+            some.clear()
+            let by = Vec.filled<f64>(rolls.kinds.len(), 0.0)
+            let order: Vec<u64> = []
+            for x in every {
+                if x.side != side { continue }
+                some.push(x.weight)
+                if !order.contains(x.kind) { order.push(x.kind) }
+                by[x.kind] += x.weight
+            }
+            let all = sum(some)
+            f.all[side] = if all == 0.0 { 0.000000001 } else { all }
+            some.clear()
+            for k in order { some.push(by[k] * by[k]) }
+            f.mean[side] = sum(some) / f.all[side]
+        }
+        for i in 0..n {
+            some.clear()
+            for x in accept[i] { if every.find_index({ y => y.id == x.id }).is_some() { some.push(x.weight) } }
+            f.w.push(sum(some))
+            some.clear()
+            for x in every { if x.side == m.sides[i] && overlap(rolls.kinds[x.kind], fams[i]) { some.push(x.weight) } }
+            f.fam.push(sum(some) / m.goals[i].keys.len().to_f64())         // of several, one is there
+            some.clear()
+            if m.turn[i] is .Some(t) {
+                for o in t.others {
+                    let .Some(l) = pool.resistance(o) else { continue }
+                    let any = false
+                    for x in l.mods { if x.level >= level && x.level <= ilvl { any = true } }
+                    for x in l.mods {               // the best first
+                        if x.level > ilvl || any && x.level < level { continue }
+                        if x.tier <= m.goals[i].tier { some.push(x.weight) }
+                        if !any { break }           // when nothing reaches the floor, only the best can come
+                    }
+                }
+            }
+            f.turn.push(sum(some))
+        }
+        m.floors.push(move f)
+    }
+    let common = rolls.from(35)
+    // a random modifier can be a weak one of a wished kind, and then it keeps the good one out: how often that is
+    for i in 0..n {
+        let k = m.goals[i].keys.len().to_f64()
+        let side = m.sides[i]
+        let share: Vec<f64> = []
+        for f in [0u64, 1] {
+            some.clear()
+            for j in 0..n { if m.sides[j] == side { some.push(m.floors[f].w[j]) } }
+            share.push((m.floors[f].fam[i] - m.floors[f].w[i] / k) / std.f64.max(m.floors[f].all[side] - sum(some), 1.0))
+        }
+        m.weak.push(std.f64.min(std.f64.max(sum(share) / 2.0, 0.0), 0.6))
+        // two wishes that the same modifier would fill: one roll fills only one of them
+        m.shared.push([j for j in 0..n if j != i && m.goals[j].keys == m.goals[i].keys])
+        m.rolls.push(accept[i].len() > 0)
+        let by: Vec<f64> = [x.level.to_f64() * x.weight for x in accept[i]]
+        let of: Vec<f64> = [x.weight for x in accept[i]]
+        let level: i64 = if of.len() > 0 { std.f64.round_ties_even(sum(by) / sum(of)).to_i64() } else { 65 }
+        m.levels.push(level)
+        m.under.push(share_below(common, level))
+    }
+    fams
+}
+
+/// How much of what can roll is below a level.
+fn share_below(rolls: [Roll], level: i64) -> f64 {
+    let w: f64 = 0.0
+    let b: f64 = 0.0
+    for x in rolls {
+        w += x.weight
+        if x.level < level { b += x.weight }
+    }
+    if w != 0.0 { b / w } else { 1.0 }
+}
+
+/// Essences, bones and the like that can give a wish for certain or nearly, and what makes the whole impossible.
+fn Maker.routes(mut m: Maker, pool: items.Pool, price: Map<str, f64>, fams: [Vec<str>]) {
+    let n = m.goals.len()
+    for i in 0..n {
+        let best: Vec<(bool, bool, f64, str, f64)> = []        // swaps, certain, price for one, name, chance
+        for e in pool.essences {
+            let hits: Vec<f64> = [x.p for x in e.out if m.goals[i].met_by(x.mod, pool)]
+            let p = sum(hits)
+            if p == 0.0 { continue }
+            let .Some(c) = cost_of(price, m.click, [e.name.clone()]) else { continue }
+            let sure = p > 0.99
+            let at = best.find_index { x => x.0 == e.swap && x.1 == sure }
+            if at is .Some(k) {
+                if c / p < best[k].2 { best[k] = (e.swap, sure, c / p, e.name.clone(), p) }
+            } else {
+                best.push((e.swap, sure, c / p, e.name.clone(), p))
+            }
+        }
+        for x in best { m.sure.push(Sure { goal: i, name: x.3.clone(), swap: x.0, chance: x.4 }) }
+        m.deep.push([m.goals[i].met_by(x, pool) for x in pool.abyss])
+        m.vials.push([m.goals[i].met_by(x, pool) for x in pool.blood])
+    }
+    let deep: Vec<bool> = [x.contains(true) for x in m.deep]
+    let vial: Vec<bool> = [x.contains(true) for x in m.vials]
+    for i in 0..n {
+        let sure = m.sure.find_index { s => s.goal == i }
+        if !(m.rolls[i] || deep[i] || vial[i] || sure.is_some()) && m.trouble == "" { m.trouble = m.why(pool, i) }
+    }
+    for side in 0..2u64 {
+        let many: i64 = 0
+        for s in m.sides { if s == side { many += 1 } }
+        let name = if side == 0 { "prefixes" } else { "suffixes" }
+        if many > m.most { m.trouble = "That is $many $name, and an item has room for ${m.most}. Take one away." }
+    }
+    if m.trouble == "" {
+        let seen: Vec<str> = []
+        let twice: Vec<str> = []
+        for i in 0..n {
+            if m.shared[i].len() > 0 { continue }
+            for f in fams[i] { if seen.contains(f) { twice.push(f.clone()) } else { seen.push(f.clone()) } }
+        }
+        if twice.len() > 0 {
+            // the first wish that has one of them says which
+            let which: u64 = 0
+            let found = false
+            for i in 0..n {
+                if found || m.shared[i].len() > 0 { continue }
+                for k in 0..twice.len() { if !found && fams[i].contains(twice[k]) { which = k; found = true } }
+            }
+            let two: Vec<(str, str)> = [m.goals[i].label(pool) for i in 0..n if fams[i].contains(twice[which])]
+            m.trouble = "“${two[0].0}” and “${two[1].0}” can never be on one item together. Take one away."
+        }
+    }
+    let only: Vec<u64> = [i for i in 0..n if !m.rolls[i]]
+    if only.len() > 1 && m.trouble == "" {
+        for i in only {
+            let any = false
+            for l in m.goals[i].ladders(pool) { if l.mods.len() > 0 { any = true } }
+            if any { m.trouble = m.why(pool, i); break }
+        }
+    }
+    let abyss: u64 = 0
+    let crafted: u64 = 0
+    let blood: u64 = 0
+    for i in only {
+        if deep[i] { abyss += 1 }
+        if !deep[i] && !vial[i] { crafted += 1 }
+        if vial[i] && !deep[i] { blood += 1 }
+    }
+    if m.trouble == "" && abyss > 1 { m.trouble = "Two of these come only from the Abyss, and an item takes one Desecrated modifier." }
+    if m.trouble == "" && crafted > 1 { m.trouble = "Two of these come only from Essences or Alloys, and an item takes one Crafted modifier." }
+    if m.trouble == "" && blood > 1 { m.trouble = "Two of these come only from Bloodvials, and an item takes one." }
+}
+
+/// Why a wish cannot be had.
+fn Maker.why(m: Maker, pool: items.Pool, i: u64) -> str {
+    let g = m.goals[i]
+    let lads = g.ladders(pool)
+    let name = g.label(pool).0
+    let low: i64 = -1
+    for l in lads {
+        for x in l.mods { if x.tier <= g.tier && (low < 0 || x.level < low) { low = x.level } }
+    }
+    if low > m.ilvl {
+        let out = "“$name” needs item level $low; this item is ${m.ilvl}."
+        if lads[0].best(m.ilvl) is .Some(b) { out.push(" The best it can get is T${b.tier}.") }
+        return out
+    }
+    "There is no way to put “$name” on this base that can be bought right now."
+}

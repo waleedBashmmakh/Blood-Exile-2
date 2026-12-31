@@ -1,0 +1,38 @@
+/// The Windows layer: the game window, pictures of the screen, shortcuts, clipboard, tray, text reading.
+/// Everything goes through Blood's FFI; there is no C file.
+/// Who uses it: `Dep { name: "win", allow_ffi: true }`, and `provide { win.Windows } { .. }` once in `main`.
+/// `trial/` and `loop/` are packages of their own: a library's folder can't hold programs.
+Package {
+    name: "win"
+    ffi: Ffi {
+        symbols: [
+            "win_*", "@indirect", "RtlMoveMemory",
+            // kernel32
+            "GetModuleHandleW", "GetLastError", "GetCurrentProcessId", "GetCurrentThread", "SetThreadPriority", "GetProcessTimes", "Sleep",
+            "GlobalAlloc", "GlobalFree", "GlobalLock", "GlobalUnlock", "GlobalSize",
+            "CreateFileW", "WriteFile", "CloseHandle", "DeleteFileW",
+            // user32: windows and messages
+            "RegisterClassExW", "CreateWindowExW", "DestroyWindow", "DefWindowProcW", "GetWindowLongPtrW", "SetWindowLongPtrW",
+            "PeekMessageW", "TranslateMessage", "DispatchMessageW", "PostMessageW", "SendMessageW", "RegisterWindowMessageW",
+            "MsgWaitForMultipleObjectsEx", "SetTimer", "KillTimer",
+            "GetForegroundWindow", "SetForegroundWindow", "GetWindowTextW", "GetClassNameW", "GetClientRect", "ClientToScreen",
+            "GetWindowThreadProcessId", "FindWindowExW", "GetTopWindow", "GetWindow", "IsWindowVisible", "IsIconic", "GetWindowRect", "DwmGetWindowAttribute", "WindowFromPoint", "SetWindowDisplayAffinity",
+            // user32: keyboard, mouse, screens
+            "GetCursorPos", "GetAsyncKeyState", "SendInput", "RegisterHotKey", "UnregisterHotKey", "SystemParametersInfoW",
+            "EnumDisplayMonitors", "GetMonitorInfoW", "SetProcessDpiAwarenessContext", "GetDpiForMonitor",
+            // user32: clipboard, menu, icon
+            "AddClipboardFormatListener", "RemoveClipboardFormatListener", "OpenClipboard", "CloseClipboard", "EmptyClipboard",
+            "GetClipboardData", "SetClipboardData", "IsClipboardFormatAvailable",
+            "CreatePopupMenu", "DestroyMenu", "InsertMenuItemW", "TrackPopupMenuEx", "EndMenu",
+            "GetMenuItemCount", "GetMenuItemID", "GetMenuState", "GetMenuStringW", "GetSubMenu",
+            "CreateIconFromResourceEx", "LoadImageW", "DestroyIcon", "GetSystemMetrics", "DrawIconEx",
+            // gdi32
+            "GetDC", "ReleaseDC", "PrintWindow", "CreateCompatibleDC", "DeleteDC", "CreateDIBSection", "SelectObject", "DeleteObject",
+            "BitBlt", "GdiFlush", "SetDIBitsToDevice", "GetGuiResources", "GetCurrentProcess",
+            // shell32, combase
+            "Shell_NotifyIconW", "ShellExecuteW",
+            "CoIncrementMTAUsage", "RoGetActivationFactory", "WindowsCreateString", "WindowsDeleteString", "WindowsGetStringRawBuffer",
+        ]
+        windows: Link { libs: ["user32", "gdi32", "shell32", "shcore", "dwmapi", "ole32", "runtimeobject"] }
+    }
+}

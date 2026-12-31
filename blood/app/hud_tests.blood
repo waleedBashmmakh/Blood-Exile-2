@@ -1,0 +1,414 @@
+/// What the windows over the game show and where, against the Python version (cases/hud.json, made with its own widgets).
+/// The states of the stash are made up here and there by the same rules.
+namespace app.hud_tests
+
+@derive(std.Json) struct StashCase {
+    slots: Vec<u64> = []
+    labels: str = ""
+    stash: Vec<i64> = []
+    bar: Vec<i64>
+    says: Vec<str>
+    inks: Vec<str>
+    button: Vec<i64> = []
+    on: bool = false
+    list: Vec<str> = []
+    open: str = ""
+    item: Vec<std.json.Value> = []
+}
+@derive(std.Json) struct CoreCase { what: str, args: Vec<i64>, code: str, core: Vec<i64>, kept: Vec<i64>, paid: bool, beacons: bool }
+@derive(std.Json) struct VaultCase { at: Vec<i64>, rows: Vec<Vec<str>> }
+@derive(std.Json) struct MapCase { act: u64, marks: Vec<std.json.Value>, title: str, rows: Vec<str>, notes: Vec<str>, seen: Map<str, str>, missing: Vec<str> = [] }
+@derive(std.Json) struct TrackCase { steps: Vec<str>, tabs: Map<str, Map<str, i64>> }
+@derive(std.Json) struct Cases { stash: Vec<StashCase>, tips: Vec<Vec<str>>, cores: Vec<CoreCase>, vaults: Vec<VaultCase>, maps: Vec<MapCase>, widths: Vec<std.json.Value>, tracks: TrackCase }
+
+fn cases() -> Cases needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad } { std.json.decode_bytes<Cases>(std.sys.Fs.read("app/cases/hud.json")?)? }
+fn layouts() -> Vec<eyes.Layout> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, eyes.BadData } { eyes.layouts_from(std.sys.Fs.read_text("../data/layouts.json")?)? }
+fn about() -> Map<str, str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } { std.json.decode<Map<str, str>>(std.sys.Fs.read_text("../data/about.json")?)? }
+
+const HIGH: [u64; 6] = [1080, 720, 1440, 1600, 2160, 1050]
+const AT: [(i64, i64); 4] = [(0, 0), (1920, -200), (0, 0), (7, 31)]
+const UNITS: [str; 3] = ["divine", "exalted", "chaos"]
+
+fn ends(r: win.Rect) -> Vec<i64> { [r.x, r.y, r.w, r.h] }
+fn game(c: u64) -> win.Rect { win.Rect { x: AT[c % 4].0, y: AT[c % 4].1, w: (HIGH[c % 6] * 16 / 9).to_i64(), h: HIGH[c % 6].to_i64() } }
+
+fn stash_state(c: u64, all: [eyes.Layout]) -> eyes.StashState {
+    let i = c % all.len
+    let s = eyes.scale_for(HIGH[c % 6])
+    let slots = all[i].slots.view_of()
+    let found: Vec<Option<eyes.Item>> = []
+    for k in 0..slots.len {
+        let name: str = match slots[k].name { .Some(own) => own.clone(), .None => ["Divine Orb", "Chaos Orb", "Exalted Orb"][(k + c) % 3].clone() }
+        found.push(match (k * 31 + c * 17) % 12 {
+            n if n <= 5 => .Some(eyes.Item { name: .Some(name), count: .Some((k * k + c * 3) % 40 + 1) })
+            6 => .Some(eyes.Item { name: .Some(name), count: .None })
+            7 => .Some(eyes.Item { name: .None, count: .Some(3) })
+            8 => .Some(eyes.Item { name: .Some("Unheard Of"), count: .Some(2) })
+            _ => .None
+        })
+    }
+    eyes.StashState {
+        tab: all[i].tab.clone(), layout: i, origin: (eyes.ORIGIN.0 * s, (eyes.ORIGIN.1 + ((c % 3) * 26).to_f64()) * s), scale: s, items: found
+        clear: [(k * 13 + c) % 9 != 0 for k in 0..slots.len], hover: if c % 5 == 4 { .None } else { .Some((c * 11) % slots.len) }
+        unseen: if c % 3 == 0 { c % 5 } else { 0 }, guild: c % 11 == 10
+    }
+}
+
+fn shop(move b: Option<trade.Book>) -> app.shop.Shop { app.shop.Shop { shelf: trade.Shelf { path: "", rows: [] }, now: 1000000.0, book: b } }
+
+test "every tab of the stash: labels, line, button, list and item as in Python" {
+    provide { std.sys.Host } {
+        let (want, all, words) = (cases()?, layouts()?, about()?)
+        assert want.stash.len() == 52
+        for c in 0..want.stash.len() {
+            let w = want.stash[c]
+            let b = app.hud_sample.prices(all)
+            let kept = app.hud_sample.tracker(all, b)
+            b.when = 1000000.0 - [300.0f64, 3000.0, 50000.0][c / 2 % 3]
+            let store = shop(if c % 13 == 12 { .None } else { .Some(b) })
+            let h = app.hud.Hud.new()
+            h.choice = app.hud.Choice {
+                unit: UNITS[c % 3].clone(), labels: c % 4 != 1, missing: c % 5 != 2, track: c % 7 != 6, overall: c % 2 == 0
+                league: if c % 17 == 16 { "Other" } else { "Runes of Aldur" }
+            }
+            h.failed = c % 26 == 12
+            h.rect = .Some(game(c))
+            let st = stash_state(c, all)
+            let s = st.scale
+            h.on_stash(.Some(st), app.hud.Known { layouts: all.view_of(), shop: store, tracker: kept, about: words, zone: 0 })
+
+            let labels: Vec<app.hud.Label> = match h.stash { .Some(x) => x.labels.clone(), .None => [] }
+            std.test.assert_eq("case $c", [l.slot for l in labels], w.slots)
+            std.test.assert_eq("case $c", std.text.join([if l.missing { "?${l.text}" } else { l.text.clone() } for l in labels], "|"), w.labels)
+            if h.stash is .Some(x) && !w.stash.is_empty() {
+                std.test.assert_eq("case $c", [x.at.x, x.at.y] == [w.stash[0], w.stash[1]] && x.panel == w.stash[2].to_f64() && x.at.h == w.stash[3], true)
+            }
+            let .Some(bar) = h.bar else { assert false; return }
+            std.test.assert_eq("case $c", ends(bar.at), w.bar)
+            let short = app.shop.short(bar.unit)
+            let says: Vec<str> = [if bar.overall.is_some() { "This tab" } else { "Total" }, bar.total.clone(), short.clone()]
+            if bar.overall is .Some(o) {
+                says.push("All tabs")
+                says.push(o.clone())
+                says.push(short.clone())
+            }
+            says.push(bar.line.clone())
+            std.test.assert_eq("case $c", says, w.says)
+            std.test.assert_eq("case $c ${bar.ink}", (if bar.warn { "Warn" } else { "Bright" }) == w.inks[1] && "${bar.ink}" == "Ink.${w.inks[w.inks.len() - 1]}", true)
+
+            std.test.assert_eq("case $c", (match h.button { .Some(x) => ends(x.at), .None => Vec<i64>.new() }), w.button)
+            std.test.assert_eq("case $c", (match h.button { .Some(x) => x.on, .None => false }), w.on)
+            let list: Vec<str> = []
+            if h.stash is .Some(x) { if x.list is .Some(tabs) {
+                list.push("All stash tabs")
+                list.push(app.shop.short(tabs.unit))
+                for r in tabs.rows {
+                    list.push(r.tab.clone())
+                    list.push(match r.worth { .Some(x) => x.clone(), .None => "not opened yet" })
+                    std.test.assert_eq("case $c ${r.tab}", r.open, (r.tab == w.open && r.worth.is_some()))
+                }
+                list.push("Total")
+                list.push("${tabs.total} ${app.shop.short(tabs.unit)}")
+            } }
+            std.test.assert_eq("case $c", list, w.list)
+            let item: Vec<app.hud.Line> = match h.stash { .Some(x) => x.item.clone(), .None => [] }
+            std.test.assert_eq("case $c", item.len(), w.item.len())
+            for i in 0..item.len() {
+                let l = item[i]
+                let v = w.item[i]
+                std.test.assert_eq("case $c line $i: ${l.text}", v.at(0)?.as_str() == .Some(l.text.clone()) && v.at(1)?.as_f64() == .Some(app.hud.letter(l.px * s)), true)
+                std.test.assert_eq("case $c line $i: ${l.ink}", v.at(2)?.as_bool() == .Some(l.bold) && "${l.ink}" == "Ink.${v.at(3)?.as_str() ?? ""}", true)
+            }
+        }
+    }
+}
+
+test "what the game's item box covers, while the mouse goes about" {
+    provide { std.sys.Host } {
+        let (want, all) = (cases()?, layouts()?)
+        assert want.tips.len() == all.len()
+        for c in 0..want.tips.len() {
+            let tip = app.hud.Tip.new()
+            let st = stash_state(c, all)
+            let (origin, s, n) = (st.origin, st.scale, st.items.len())
+            let slots = all[c].slots.view_of()
+            for t in 0..want.tips[c].len() {
+                let over = (c * 11 + t / 8 * 5) % n
+                if t % 3 == 0 {
+                    st = stash_state(c + 13 * (t / 6), all)
+                    st.origin = origin
+                    st.scale = s
+                    st.hover = .Some(over)
+                }
+                let r = eyes.slot_rect(slots[over], origin, s)
+                let (x, y): (f64, f64) = if t % 8 < 6 { (r.x + 3.0, r.y + 3.0) } else { (5000.0, 5000.0) }
+                let got = tip.look(st, slots, t / 3 + 1, x, y, 10.0 + t.to_f64() * 0.15)
+                std.test.assert_eq("tab $c look $t", std.text.join(["$i" for i in got], " "), want.tips[c][t])
+            }
+        }
+    }
+}
+
+/// tests/test_overlay.py, UnderTheTip: ten rows of three slots.
+struct Rows { tip: app.hud.Tip, slots: Vec<eyes.Slot>, turn: u64 }
+fn Rows.look(mut r: Rows, i: Option<u64>, now: f64, clear: [bool], hover: Option<u64>, empty: Option<u64>) -> Vec<u64> {
+    r.turn += 1
+    let st = eyes.StashState { tab: "T", layout: 0, origin: (0.0, 0.0), scale: 1.0, items: [if Option.Some(n) == empty { Option<eyes.Item>.None } else { Option.Some(eyes.Item { name: .Some("x"), count: .Some(1) }) } for n in 0..30u64], clear: clear.to_vec(), hover, unseen: 0, guild: false }
+    let (x, y): (f64, f64) = match i { .Some(k) => (r.slots[k].x + 5.0, r.slots[k].y + 5.0), .None => (5000.0, 5000.0) }
+    r.tip.look(st, r.slots, r.turn, x, y, now)
+}
+fn rows() -> Rows { Rows { tip: app.hud.Tip.new(), slots: [eyes.Slot { name: .Some("$n"), x: ((n % 3) * 100).to_f64(), y: ((n / 3) * 100).to_f64(), w: 78.0, h: 78.0 } for n in 0..30u64], turn: 0 } }
+fn lines(got: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in got { if !out.contains(i / 3) { out.push(i / 3) } }
+    out
+}
+
+test "only what is under the box goes" {
+    let r = rows()
+    let clear: Vec<bool> = Vec.filled(30, true)
+    assert r.look(.None, 1.0, clear, .None, .None) == []
+    assert lines(r.look(.Some(25), 2.0, clear, .None, .None)) == [4, 5, 6, 7]           // at once, only the rows above it
+    let covered: Vec<bool> = [!(i >= 18 && i < 24) for i in 0..30u64]                    // the box turns out to hide two rows
+    let _ = r.look(.Some(25), 2.2, covered, .Some(25), .None)
+    assert lines(r.look(.Some(25), 2.4, covered, .Some(25), .None)) == [6, 7]
+    let odd = covered.clone()
+    odd[28] = false                                                                    // a slot elsewhere that can't be made out
+    assert lines(r.look(.Some(25), 2.45, odd, .Some(25), .None)) == [6, 7]
+    let away = r.look(.None, 2.5, covered, .Some(25), .None)
+    assert away == r.look(.Some(25), 2.6, covered, .Some(25), .None)
+    assert r.look(.None, 3.2, clear, .None, .None) == []
+}
+
+test "an empty slot hides nothing" {
+    let r = rows()
+    let clear: Vec<bool> = Vec.filled(30, true)
+    for t in 0..6u64 { assert r.look(.Some(25), 5.0 + t.to_f64() / 10.0, clear, .Some(25), .Some(25)) == [] }
+    let first = r.look(.Some(22), 6.0, clear, .None, .Some(25))
+    assert !first.is_empty() && first == r.look(.Some(22), 6.05, clear, .None, .Some(25))     // an item next to it still makes room
+    let covered = clear.clone()
+    covered[19] = false                                                                // something does lie over a number: that one goes
+    let got: Vec<u64> = []
+    for t in 0..3u64 { got = r.look(.Some(25), 7.0 + t.to_f64() / 10.0, covered, .Some(25), .Some(25)) }
+    assert got == [19]
+}
+
+fn kept(c: Option<(i64, i64)>) -> Vec<i64> { match c { .Some((n, m)) => [n, m], .None => [] } }
+
+test "the soul core follows the game" {
+    provide { std.sys.Host } {
+        let want = cases()?
+        let h = app.hud.Hud.new()
+        h.rect = .Some(win.Rect { x: 0, y: 0, w: 1920, h: 1080 })
+        let mouse = (9000i64, 9000i64)
+        for i in 0..want.cores.len() {
+            let w = want.cores[i]
+            let on = !w.args.is_empty() && w.args[0] == 1
+            match w.what {
+                "won" => { let had = h.choice.crystals; assert h.on_crystal_won() == (had != h.choice.crystals) }
+                "read" => h.on_crystals(eyes.Stock { crystals: w.args[0].to_u64(), limit: w.args[1].to_u64(), paid: match w.args[2] { -1 => .None, 0 => .Some(false), _ => .Some(true) } })
+                "go" => {
+                    let _ = h.on_place(.Some(w.code.clone()), w.args[1])
+                    std.test.assert_eq("step $i", h.minds_beacons(false, .Some(w.code.clone())), w.beacons)
+                    std.test.assert_eq("step $i", !h.minds_beacons(true, .Some(w.code.clone())), true)
+                }
+                "panel" => h.on_panel(on)
+                "stash" => h.on_stash_open(on)
+                "bag" => h.on_bag(on)
+                "console" => h.on_console_open(on)
+                "show" => { h.choice.show_crystals = on; h.draw_crystals() }
+                "game" => { h.rect = .Some(win.Rect { x: w.args[0], y: w.args[1], w: w.args[2], h: w.args[3] }); h.draw_crystals() }
+                "mouse" => mouse = (w.args[0], w.args[1])
+                _ => { assert false; }
+            }
+            let _ = h.follow_mouse(mouse.0, mouse.1, 0.0, [])
+            let there = h.panes()
+            let got: Vec<i64> = [0]
+            if there.len() == 1 && h.core is .Some(c) {
+                assert there[0].pane == .Aside && !there[0].clicks
+                got = [1, c.tries, c.filled, if c.full { 1 } else { 0 }, there[0].at.x, there[0].at.y, there[0].at.w, there[0].at.h]
+            }
+            std.test.assert_eq("step $i ${w.what} $got", got, w.core)
+            std.test.assert_eq("step $i ${w.what}", kept(h.choice.crystals) == w.kept && h.choice.run_paid == w.paid, true)
+        }
+        assert h.looks() == .Some(90)
+    }
+}
+
+test "the uniques of the vaults" {
+    provide { std.sys.Host } {
+        let (want, all) = (cases()?, layouts()?)
+        let names = ["", "Mageblood", "", "Unknown Thing", "Atziri's Acuity", "Mageblood", "Trash"]
+        for c in 0..want.vaults.len() {
+            let store = shop(if c == 6 { .None } else { .Some(app.hud_sample.prices(all)) })
+            if c < 7 {
+                store.uniques.insert("Atziri's Acuity", (12.0, 12.0, 25))
+                store.uniques.insert("Mageblood", (310.0, 420.0, 1204))
+                store.uniques.insert("Trash", (0.0001, 0.0002, 1234567))
+            }
+            let h = app.hud.Hud.new()
+            h.rect = .Some(win.Rect { h: HIGH[c % 6].to_i64(), w: 1920, ..game(c) })
+            h.choice.unit = UNITS[c % 3].clone()
+            h.no_uniques = c == 8
+            if c != 5 { h.on_console_open(true) }
+            for i in 0..(if c < 6 { c + 1 } else { 7 }) { h.on_vault(names[i], store) }
+            let rows: Vec<Vec<str>> = match h.vault { .Some(v) => [[r.name.clone(), r.price.clone(), r.note.clone()] for r in v.rows], .None => [] }
+            std.test.assert_eq("case $c", rows, want.vaults[c].rows)
+            std.test.assert_eq("case $c", (match h.vault { .Some(v) => ends(v.at), .None => Vec<i64>.new() }), want.vaults[c].at)
+        }
+    }
+}
+
+fn person(n: u64) -> Option<book.Character> {
+    let (level, zones, points): (i64, Vec<(str, u64)>, Vec<(str, i64)>) = match n {
+        0 => return .None
+        1 => (12, [("G1_1", 0), ("G1_2", 0), ("G1_11", 0), ("G1_12", 0), ("G1_13_1", 0), ("G1_town", 0)], [("G1_town", 2)])
+        2 => (23, [("G1_1", 0), ("G1_11", 0), ("G1_13_1", 0), ("G1_town", 0), ("G2_4_1", 2)], [("G1_town", 2), ("G1_town", 2), ("G2_4_1", 2)])
+        _ => (70, [("G1_11", 0), ("G1_13_1", 0), ("G1_town", 0), ("G5_4", 3), ("G2_1", 1)], [("G1_town", 2), ("G5_4", 2), ("G2_1", 1)])
+    }
+    let c = book.Character { name: .Some("Me"), level, points }
+    for (z, n) in zones { c.zones.insert(z.clone(), n) }
+    .Some(c)
+}
+fn one(me: Option<book.Character>) -> Option<view book.Character> { match me { .Some(c) => .Some(c), .None => .None } }
+fn told(r: eyes.Row) -> str { "${r.state}|${r.name}|${r.area}|${r.reward}" }
+
+test "the list beside the campaign map" {
+    provide { std.sys.Host } {
+        let want = cases()?
+        let (table, bonuses) = (eyes.table("../data")?, book.bonuses("../data")?)
+        assert want.maps.len() == 48
+        for c in 0..want.maps.len() {
+            let w = want.maps[c]
+            let me = person(c % 4)
+            let h = app.hud.Hud.new()
+            let r = game(c)
+            h.rect = .Some(r)
+            let marks: Vec<eyes.Mark> = [eyes.Mark { kind: m.at(0)?.as_str() ?? "", open: m.at(1)?.as_bool() ?? false, x: m.at(2)?.as_f64() ?? 0.0, y: m.at(3)?.as_f64() ?? 0.0, r: 14.0 } for m in w.marks]
+            let open = marks.count({ m => m.open })
+            let new = h.on_map(.Some(eyes.Found { act: if w.act == 0 { .None } else { .Some(w.act) }, marks }), table, bonuses, one(me))
+            let .Some(m) = h.map else { assert false; return }
+            std.test.assert_eq("case $c ${m.title} ${m.notes}", m.title == w.title && m.notes == w.notes, true)
+            std.test.assert_eq("case $c", [told(x) for x in m.rows], w.rows)
+            std.test.assert_eq("case $c", (h.choice.seen.get_cloned("Me") ?? Map.new()) == w.seen && new == !w.seen.is_empty(), true)
+            // the window holds the list and all rings, and stays inside the game
+            std.test.assert_eq("case $c ${m.at}", m.at.x >= r.x && m.at.y >= r.y && m.at.x + m.at.w <= r.x + r.w && m.at.y + m.at.h <= r.y + r.h, true)
+            std.test.assert_eq("case $c", m.rings.len() == open && m.rings.all({ g => (g.r - 14.0 * 1.45).abs() < 1.0e-9 && g.x + (m.at.x - r.x).to_f64() >= 100.0 - 1.0e-9 }), true)
+            std.test.assert_eq("case $c", (m.corner.0 + (m.at.x - r.x).to_f64() - (r.w.to_f64() - 24.0 * m.s)).abs() < 1.0e-6 && (m.corner.1 + (m.at.y - r.y).to_f64() - 150.0 * m.s).abs() < 1.0e-6, true)
+            assert !h.on_map(.None, table, bonuses, one(me)) && h.map.is_none()
+            if !w.missing.is_empty() {
+                h.show_missing(bonuses, one(me))
+                let .Some(all) = h.map else { assert false; return }
+                let says: Vec<str> = [all.title.clone()]
+                for x in all.rows { says.push(told(x)) }
+                for x in all.notes { says.push(x.clone()) }
+                std.test.assert_eq("case $c", says, w.missing)
+                h.show_missing(bonuses, one(me))
+                assert h.map.is_none() && !h.listed                  // the same key closes it
+            }
+        }
+    }
+}
+
+test "the window of the list is wide enough for its letters" {
+    provide { std.sys.Host } {
+        for w in cases()?.widths {
+            let (text, normal, bold) = (w.at(0)?.as_str() ?? "", w.at(1)?.as_f64() ?? 9999.0, w.at(2)?.as_f64() ?? 9999.0)
+            std.test.assert_eq(text, app.hud.at_most(text, 16.0) >= normal, true)
+            std.test.assert_eq(text, app.hud.at_most(text, 20.0) >= bold * 20.0 / 16.0, true)
+        }
+    }
+}
+
+/// What the stash looks like at step n.
+fn doing(n: u64, all: [eyes.Layout]) -> Option<eyes.StashState> {
+    if n % 47 > 42 { return .None }
+    let tab = (n / 18) % 4
+    let slots = all[tab].slots.view_of()
+    let found: Vec<Option<eyes.Item>> = []
+    for k in 0..slots.len {
+        if k >= 3 { found.push(.None); continue }
+        let more = if k == 1 { n / (if n < 60 { 3 } else { 11 }) } else { 0 }
+        found.push(.Some(eyes.Item { name: slots[k].name.clone(), count: if k == 2 && n % 29 == 7 { .None } else { .Some(5 + k + more) } }))
+    }
+    .Some(eyes.StashState { tab: all[tab].tab.clone(), layout: tab, origin: eyes.ORIGIN, scale: 1.0, items: found, clear: Vec.filled(slots.len, true), hover: .None, unseen: if n % 18 < 2 { 1 } else { 0 }, guild: n > 60 && n < 66 })
+}
+
+test "a tab is stored once it stands still, and a change when the tab is left" {
+    provide { std.sys.Host } {
+        let (want, all) = (cases()?.tracks, layouts()?)
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let t = book.Tracker.new(folder.join("tracker.json")?)
+        t.set_book("Runes of Aldur", app.hud_sample.prices(all).divine, book.Rates { exalted: 380.0, chaos: 12.5 })
+        let keeper = app.hud.Keeper.new()
+        let c = app.hud.Choice { league: "Runes of Aldur" }
+        assert want.steps.len() == 140
+        for n in 0..want.steps.len() {
+            let now = 1000000.0 + n.to_f64() * 0.22
+            let stored: u64 = 0
+            if keeper.tick(mut t, now)? { stored += 1 }
+            c.track = !(n >= 120 && n < 126)
+            if keeper.track(doing(n, all), c, mut t, now)? { stored += 1 }
+            let due = match keeper.due { .Some(d) => "${((d - 1000000.0) * 100.0).round_ties_even().to_i64()}", .None => "-" }
+            std.test.assert_eq("step $n", "$stored $due", want.steps[n])
+        }
+        let .Some(l) = t.league("Runes of Aldur") else { assert false; return }
+        assert l.tabs.len() == want.tabs.len()
+        for (tab, held) in want.tabs.entries() { std.test.assert_eq(tab, match l.tabs.get_view(tab) { .Some(x) => x.items == held, .None => false }, true) }
+    }
+}
+
+fn seen(h: app.hud.Hud) -> Vec<app.hud.Pane> { [w.pane for w in h.panes()] }
+
+test "all news of the watcher find their place" {
+    provide { std.sys.Host } {
+        let (all, words) = (layouts()?, about()?)
+        let (table, bonuses) = (eyes.table("../data")?, book.bonuses("../data")?)
+        let b = app.hud_sample.prices(all)
+        let kept = app.hud_sample.tracker(all, b)
+        let store = shop(.Some(b))
+        let k = app.hud.Known { layouts: all.view_of(), shop: store, tracker: kept, about: words, zone: 0 }
+        let h = app.hud.Hud.new()
+        h.choice.league = "Runes of Aldur"
+        h.choice.overall = true
+        assert !h.hear(.Stash { state: .Some(stash_state(0, all)) }, k, table, bonuses, .None) && seen(h) == []        // the game is not in front
+        assert !h.hear(.Game { rect: .Some(eyes.Area { x: 0, y: 0, w: 1920, h: 1080 }) }, k, table, bonuses, .None)
+        assert seen(h) == [.Stash, .Bar, .Stashes] && h.looks() == .Some(30)
+        for w in h.panes() { assert w.clicks == (w.pane is .Bar || w.pane is .Stashes) }
+        let _ = h.hear(.Stash { state: .None }, k, table, bonuses, .None)
+        assert seen(h) == [] && h.looks() == .None                  // nothing to show: no window at all
+        assert h.hear(.Crystals { stock: eyes.Stock { crystals: 7, limit: 60, paid: .None } }, k, table, bonuses, .None) && seen(h) == [.Aside]
+        assert h.hear(.CrystalWon, k, table, bonuses, .None) && h.choice.crystals == .Some((8, 60))
+        for on in [true, false] {
+            let _ = h.hear(.StashOpen { on }, k, table, bonuses, .None)
+            assert h.core.is_none() == on
+        }
+        for on in [true, false] {
+            let _ = h.hear(.Panel { on }, k, table, bonuses, .None)
+            assert h.core.is_none() == on
+        }
+        let _ = h.hear(.ConsoleOpen { on: true }, k, table, bonuses, .None)
+        assert seen(h) == []
+        let _ = h.hear(.Vault { name: "Mageblood" }, k, table, bonuses, .None)
+        assert seen(h) == [.Aside] && h.vault.is_some() && h.core.is_none()
+        let _ = h.hear(.ConsoleOpen { on: false }, k, table, bonuses, .None)
+        assert h.vault.is_none() && seen(h) == [.Aside]
+        let marks: Vec<eyes.Mark> = [eyes.Mark { kind: "lute", open: true, x: 500.0, y: 500.0, r: 14.0 }]
+        let me = person(1)
+        assert h.hear(.Campaign { found: .Some(eyes.Found { act: .Some(1), marks }) }, k, table, bonuses, one(me)) && seen(h) == [.Aside, .Map]
+        let _ = h.hear(.Game { rect: .None }, k, table, bonuses, .None)
+        assert seen(h) == []
+        let _ = h.hear(.Game { rect: .Some(eyes.Area { x: 0, y: 0, w: 1920, h: 1080 }) }, k, table, bonuses, .None)
+        assert seen(h) == [.Aside]                                   // the map has to be seen again, the core comes back by itself
+    }
+}
+
+test "a window is asked for in points of its screen" {
+    let m = win.Monitor { area: win.Rect { x: 1920, y: -200, w: 3840, h: 2160 }, work: win.Rect { x: 1920, y: -200, w: 3840, h: 2160 }, scale: 1.5, primary: false }
+    let w = app.hud.Wanted { pane: .Bar, at: win.Rect { x: 1980, y: 1000, w: 900, h: 45 }, clicks: true }
+    let spec = w.spec(m, false)
+    let .OverlayHud { size, origin, ignores_mouse, .. } = spec.kind else { assert false; return }
+    assert size == ui.Size.new(600.0, 30.0) && origin == .Some(ui.app.Point.new(1960.0, 600.0)) && !ignores_mouse
+    assert spec.screen_share_private && !w.spec(m, true).screen_share_private
+}

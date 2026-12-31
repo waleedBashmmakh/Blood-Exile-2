@@ -1,0 +1,339 @@
+/// The answers of sheet.py (cases/sheet.json, made by cases.py), and what the Python tests check.
+namespace book
+
+/// A list of rows: how many, a checksum of all, and four letters of one for each of the first ones.
+@derive(std.Json)
+struct Rows { count: u64, sums: str, sha: str }
+@derive(std.Json)
+struct PartCase { title: str, about: str, areas: str, count: u64, sums: str, sha: str }
+@derive(std.Json)
+struct PageCase { id: str, group: str, title: str, about: str, pic: str, areas: str, parts: Vec<PartCase> }
+@derive(std.Json)
+struct PoolCase { id: str, title: str, count: u64, sums: str, sha: str }
+@derive(std.Json)
+struct RowCase { page: str, at: u64, row: str }
+@derive(std.Json)
+struct SearchCase { words: str, extra: Vec<Vec<str>>, limit: u64, count: u64, sums: str, sha: str, groups: Vec<str> }
+@derive(std.Json)
+struct PanelCase { panel: str, code: Option<str>, page: str }
+@derive(std.Json)
+struct MomentCase {
+    code: Option<str>, level: i64 = 0, panel: Option<str> = .None, me: Option<i64> = .None, held: Map<str, i64> = Map.new(), bonuses: Vec<Vec<str>> = [], missing: u64 = 0, dear: Vec<str> = [], sha: str
+}
+@derive(std.Json)
+struct TriesCase { need: Vec<Vec<str>>, held: Map<str, i64>, got: Vec<i64> }
+@derive(std.Json)
+struct AskedCase { which: Vec<str>, room: u64, text: str }
+@derive(std.Json)
+struct StashCase { marks: Map<str, str>, asked: Vec<AskedCase>, rows: Rows, waystones: Rows }
+@derive(std.Json)
+struct TurnCase { mod: str, now: str, sha: str, found: str, texts: str }
+@derive(std.Json)
+struct SheetCases {
+    order: Vec<str>
+    pages: Vec<PageCase>
+    pools: Vec<PoolCase>
+    full: Vec<RowCase>
+    topics: Map<str, Vec<str>>
+    parts: Map<str, u64>
+    searches: Vec<SearchCase>
+    places: Map<str, Vec<str>>              // page -> its areas; every other one: ""
+    strange: Vec<str>
+    safe: Rows
+    fights: Map<str, str>
+    keys: Map<str, str>
+    panels: Vec<PanelCase>
+    moments: Vec<MomentCase>
+    tries: Vec<TriesCase>
+    penalties: Vec<i64>
+    stash: Vec<StashCase>
+    turned: Vec<TurnCase>
+    divine: Map<str, f64>
+    worth: Rows
+    brief: Rows
+    briefs: Rows
+    strange_texts: Vec<str>
+    short: Map<str, str>
+    plain: Map<str, str>
+    items: Map<str, Vec<str>>
+}
+
+fn sheet_cases() -> SheetCases needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
+    std.json.decode_bytes<SheetCases>(std.sys.Fs.read("book/cases/sheet.json")?)?
+}
+
+fn record(r: Row) -> str {
+    let ways: Vec<str> = [std.text.join(["${x.0} ${x.1}" for x in way], "+") for way in r.need]
+    let parts: Vec<str> = [r.title.clone(), r.text.clone(), r.item.clone(), "${r.times}", r.value.clone(), r.tag.clone(), if r.head { "1" } else { "0" }, r.go.clone(), r.copy.clone(), r.mark.clone(), r.page.clone(), r.under.clone()
+        r.kind.clone(), r.sign.clone(), r.pic.clone(), std.text.join(r.pics, "|"), r.short.clone(), r.areas.clone(), std.text.join(ways, "/"), std.text.join(r.warn, "|"), if r.priced { "1" } else { "0" }, "${r.few}"]
+    for i in 0..r.rows.len() { parts.push(record(r.rows[i])) }
+    std.text.join(parts, "\u{1f}")
+}
+
+/// Blocks as rows, each with the kind of its block in front.
+fn flat(blocks: [Block]) -> Vec<str> {
+    let out: Vec<str> = []
+    for b in blocks {
+        match b.kind {
+            .Row => out.push("Row\u{1f}${record(b.rows[0])}")
+            .Card => out.push("Card\u{1f}${record(b.rows[0])}")
+            _ => {
+                out.push("${match b.kind { .Pics => "Pics", .Chips => "Chips", _ => "Topics" }}\u{1f}${b.rows.len()}")
+                for r in b.rows { out.push(record(r)) }
+            }
+        }
+    }
+    out
+}
+
+fn sha(rows: [str], long: u64 = 16) -> str { std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(std.text.join(rows.to_vec(), "\u{1e}"))))[0..long].clone() }
+
+fn records(rows: [Row]) -> Vec<str> { [record(r) for r in rows] }
+
+fn rows_of(p: Page) -> Vec<Row> {
+    let out: Vec<Row> = []
+    p.each { r => out.push(r.clone()) }
+    out
+}
+
+fn four(s: str) -> str {
+    let n = std.hash.crc32(std.bytes.of_str(s)).to_u64()
+    let out = ""
+    for shift in [12u64, 8, 4, 0] { out.push_byte(std.enc.hex_digit_lower((n >> shift) & 15)) }
+    out
+}
+
+/// Compares rows one by one as far as they are stored, then all of them together.
+fn same_rows(label: str, got: [str], count: u64, sums: str, all: str) needs { std.test.Asserts } {
+    for i in 0..sums.len() / 4 {
+        if i >= got.len { break }
+        let want = sums[i * 4..i * 4 + 4].clone()
+        if four(got[i]) != want { std.test.assert_eq("$label: row $i is «${got[i]}»", four(got[i]), want) }
+    }
+    std.test.assert_eq("$label: how many rows", got.len, count)
+    std.test.assert_eq("$label: all rows", sha(got), all.clone())
+}
+
+/// The sheet of the player's own files, with these marks.
+fn sheet_with(marks: Map<str, str>) -> Sheet needs { std.sys.Fs } fails { std.sys.IoError, Unreadable } { Sheet.new(DATA, marks.clone())? }
+
+test "every page has the parts and rows Python makes" {
+    provide { std.sys.Host } {
+        let c = sheet_cases()?
+        let s = sheet_with(Map.new())?
+        std.test.assert_eq("order", s.order.clone(), c.order.clone())
+        assert c.pages.len() == c.order.len() && c.pools.len() == 74
+        for p in c.pages {
+            let .Some(got) = s.page(p.id) else { std.test.assert_eq("page", p.id.clone(), "") ; continue }
+            std.test.assert_eq("${p.id}: head", [got.id.clone(), got.group.clone(), got.title.clone(), got.about.clone(), got.pic.clone(), got.areas.clone()], [p.id.clone(), p.group.clone(), p.title.clone(), p.about.clone(), p.pic.clone(), p.areas.clone()])
+            std.test.assert_eq("${p.id}: parts", [q.title.clone() for q in got.parts], [q.title.clone() for q in p.parts])
+            for k in 0..p.parts.len() {
+                let q = p.parts[k]
+                std.test.assert_eq("${p.id}/${q.title}: head", [got.parts[k].about.clone(), got.parts[k].areas.clone()], [q.about.clone(), q.areas.clone()])
+                same_rows("${p.id}/${q.title}", flat(got.parts[k].blocks), q.count, q.sums, q.sha)
+            }
+        }
+        for f in c.full { if s.page(f.page) is .Some(p) { std.test.assert_eq("${f.page} ${f.at}", record(rows_of(p)[f.at]), f.row.clone()) } }
+        for tab in TABS { std.test.assert_eq(tab, s.topics(tab), c.topics.get(tab) ?? []) }
+        c.parts.for_each { name, k => std.test.assert_eq(name, s.part(name), k) }
+        assert s.page("nothing").is_none() && s.page("pool:900").is_none() && s.page("pool:x").is_none()
+    }
+}
+
+test "the modifiers of every kind of base" {
+    provide { std.sys.Host } {
+        let c = sheet_cases()?
+        let s = sheet_with(Map.new())?
+        for p in c.pools {
+            let .Some(got) = s.page(p.id) else { std.test.assert_eq("pool", p.id.clone(), ""); continue }
+            std.test.assert_eq(p.id, [got.id.clone(), got.group.clone(), got.title.clone()], [p.id.clone(), "-", p.title.clone()])
+            same_rows(p.title, flat(got.parts[0].blocks), p.count, p.sums, p.sha)
+        }
+    }
+}
+
+test "searches find the same rows in the same order and groups" {
+    provide { std.sys.Host } {
+        let c = sheet_cases()?
+        assert c.searches.len() >= 60
+        let s = sheet_with(Map.new())?
+        for q in c.searches {
+            let extra: Vec<Row> = [Row { title: e[0].clone(), text: e[1].clone(), item: e[2].clone(), value: e[3].clone(), tag: e[4].clone(), kind: e[5].clone() } for e in q.extra]
+            same_rows("«${q.words}»", records(s.search(q.words, extra, q.limit)), q.count, q.sums, q.sha)
+            std.test.assert_eq("«${q.words}» in groups", ["${g.name}|${g.count}|${sha(records(g.rows))}" for g in s.groups(q.words, extra)], q.groups.clone())
+        }
+    }
+}
+
+test "the page and the boss of every area and panel" {
+    provide { std.sys.Host } {
+        let c = sheet_cases()?
+        let s = sheet_with(Map.new())?
+        let pages: Map<str, str> = Map.new()
+        c.places.for_each { page, codes => for x in codes { pages.insert(x.clone(), page.clone()) } }
+        let codes = s.facts.areas.keys()
+        assert codes.len() > 400
+        for x in c.strange { codes.push(x.clone()) }
+        let quiet: Vec<str> = []
+        for code in codes {
+            std.test.assert_eq(code, s.page_for(.Some(code.clone())), pages.get(code) ?? "")
+            std.test.assert_eq("$code: boss", match s.boss_at(code) { .Some(b) => b.title.clone(), .None => "" }, c.fights.get(code) ?? "")
+            std.test.assert_eq("$code: key", match s.key_from(code) { .Some(b) => b.title.clone(), .None => "" }, c.keys.get(code) ?? "")
+            if safe(code) { quiet.push(code.clone()) }
+        }
+        same_rows("hideouts and towns", quiet, c.safe.count, c.safe.sums, c.safe.sha)
+        for p in c.panels { std.test.assert_eq("${p.panel} in ${p.code ?? "no area"}", s.page_for(p.code.clone(), .Some(p.panel.clone())), p.page.clone()) }
+        assert s.page_for(.None) == ""
+        for i in 0..c.penalties.len() { std.test.assert_eq("penalty $i", s.penalty(i.to_i64() - 1), c.penalties[i]) }
+    }
+}
+
+/// What each special tab can hold (data/layouts.json).
+fn tabs() -> Map<str, Vec<str>> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let out: Map<str, Vec<str>> = Map.new()
+    let all = std.json.Value.parse(std.sys.Fs.read_text("$DATA/layouts.json")?)?
+    for i in 0..all.len() {
+        let .Some(tab) = all.at_view(i) else { continue }
+        let names: Vec<str> = []
+        if tab.get_view("slots") is .Some(slots) { for k in 0..slots.len() { if slots.at_view(k) is .Some(x) { if x.get_view("name") is .Some(n) { if n.as_str() is .Some(name) { if !name.is_empty() { names.push(name.clone()) } } } } } }
+        if tab.get_view("tab") is .Some(t) { if t.as_str() is .Some(name) { out.insert(name.clone(), move names) } }
+    }
+    out
+}
+
+test "the first page, wherever the player is and whatever is open" {
+    provide { std.sys.Host } {
+        let c = sheet_cases()?
+        let s = sheet_with(Map.new())?
+        let held = tabs()?
+        assert c.moments.len() > 150 && held.len() > 8
+        for i in 0..c.moments.len() {
+            let q = c.moments[i]
+            let a = Around {
+                level: q.level, panel: q.panel.clone(), items: match q.panel { .Some(p) => held.get(p) ?? [], .None => [] }, me: q.me, held: q.held.clone(), dear: q.dear.clone()
+                bonuses: [(b[0].clone(), b[1].clone(), b[2].clone()) for b in q.bonuses]
+                missing: [Row { title: "Bonus $k", text: "Act 1", value: "2 passive points", sign: "plus" } for k in 0..q.missing]
+            }
+            let h = s.now(q.code.clone(), a)
+            let told: Vec<str> = [h.title.clone(), h.about.clone(), h.page.clone()]
+            for x in flat(h.blocks) { told.push(x.clone()) }
+            told.push("below")
+            for x in flat(h.below) { told.push(x.clone()) }
+            std.test.assert_eq("moment $i: ${q.code ?? "nowhere"}, ${q.panel ?? "nothing open"}: ${h.title} ${h.about}", sha(told, 12), q.sha.clone())
+        }
+    }
+}
+
+test "how often the keys in the stash are enough" {
+    provide { std.sys.Host } {
+        for q in sheet_cases()?.tries {
+            let need: Vec<Vec<(i64, str)>> = [[amount_of(x) for x in way] for way in q.need]
+            let got = tries(need, q.held)
+            std.test.assert_eq("tries", "${got.0} ${got.1} ${got.2}", "${q.got[0]} ${q.got[1]} ${q.got[2]}")
+        }
+    }
+}
+
+test "marks change the texts for the stash and the rows" {
+    provide { std.sys.Host } {
+        let c = sheet_cases()?
+        for i in 0..c.stash.len() {
+            let q = c.stash[i].clone()
+            let s = sheet_with(q.marks)?
+            for a in q.asked { std.test.assert_eq("marks $i, ${a.which.len()} kinds in ${a.room}", stash_search(s, a.which, a.room), a.text.clone()) }
+            same_rows("marks $i, texts", records(s.texts), q.rows.count, q.rows.sums, q.rows.sha)
+            if s.pages.get_view("waystones") is .Some(p) { same_rows("marks $i, waystones", records(rows_of(p)), q.waystones.count, q.waystones.sums, q.waystones.sha) }
+        }
+        let s = sheet_with(Map.new())?
+        for i in 0..c.turned.len() {
+            let t = c.turned[i].clone()
+            std.test.assert_eq("turn $i of ${t.mod}", s.next_mark(t.mod), t.now.clone())
+            if s.pages.get_view("waystones") is .Some(p) { std.test.assert_eq("turn $i: rows", sha(records(rows_of(p))), t.sha.clone()) }
+            std.test.assert_eq("turn $i: search", sha(records(s.search("critical deadly"))), t.found.clone())
+            std.test.assert_eq("turn $i: texts", sha(records(s.texts)), t.texts.clone())
+        }
+    }
+}
+
+test "everything with a price" {
+    provide { std.sys.Host } {
+        let c = sheet_cases()?
+        same_rows("worth", records(worth_rows(sheet_with(Map.new())?, c.divine)), c.worth.count, c.worth.sums, c.worth.sha)
+    }
+}
+
+test "texts in few words" {
+    provide { std.sys.Host } {
+        let c = sheet_cases()?
+        let s = sheet_with(Map.new())?
+        same_rows("strange", [brief(t) for t in c.strange_texts], c.brief.count, c.brief.sums, c.brief.sha)
+        let all: Vec<str> = []
+        for id in s.order { if s.pages.get_view(id) is .Some(p) { p.each { r => all.push(brief(r.text)) } } }
+        for x in s.facts.items.values_view() { all.push(brief(x.text)) }
+        for x in s.facts.gems.values_view() { all.push(brief(x.text)) }
+        assert all.len() > 5000
+        same_rows("all texts there are", all, c.briefs.count, c.briefs.sums, c.briefs.sha)
+        c.short.for_each { from, to => std.test.assert_eq("short «$from»", short(from), to.clone()) }
+        c.plain.for_each { from, to => std.test.assert_eq("plain «$from»", plain(from), to.clone()) }
+        c.items.for_each { from, to => std.test.assert_eq("items «$from»", [n.name.clone() for n in items_in(from)], to.clone()) }
+    }
+}
+
+// ---------- what the Python tests check ----------
+test "every part of the facts is there" {
+    provide { std.sys.Host } {
+        let f = facts(DATA)?
+        assert f.words.len() > 800 && f.items.len() > 550 && f.waystone.len() > 20 && f.tablets.len() > 80 && f.chaos.len() > 35 && f.sekhemas.len() > 80 && f.content.len() > 100
+        assert f.atlas.len() > 350 && f.instil.len() > 900 && f.keystones.len() > 30 && f.shapes.len() > 300 && f.troops.len() > 60 && f.areas.len() > 400 && f.gems.len() > 900
+        assert [p.1 for p in f.penalty] == [0, -10, -20, -30, -40, -50, -60]
+    }
+}
+
+test "every waystone modifier can be searched, and finds only itself" {
+    provide { std.sys.Host } {
+        let every = facts(DATA)?.waystone
+        let marks: Map<str, str> = Map.new()
+        for w in every { marks.insert(w.mod.clone(), "fine") }
+        let s = sheet_with(marks)?
+        for w in every {
+            s.marks.insert(w.mod.clone(), "deadly")
+            let found = stash_search(s)
+            let asked = found[2..found.len() - 1].clone()
+            let hits: Vec<str> = []
+            for o in every { if (o.texts.any { t => std.text.lower(t).contains(asked) }) { hits.push(o.mod.clone()) } }
+            std.test.assert_eq(asked, hits, [w.mod.clone()])
+            s.marks.insert(w.mod.clone(), "fine")
+        }
+    }
+}
+
+test "links lead to pages, and every boss has drops and a key that exists" {
+    provide { std.sys.Host } {
+        let s = sheet_with(Map.new())?
+        for id in s.order {
+            let .Some(p) = s.page(id) else { continue }
+            assert id == "worth" || !rows_of(p).is_empty()
+            for r in rows_of(p) {
+                if r.go.is_empty() { continue }
+                let .Some(to) = s.page(r.go) else { std.test.assert_eq("${r.title} leads to", r.go.clone(), "a page"); continue }
+                if r.go.contains("/") { assert to.parts[s.part(r.go)].title == without(r.go, "${to.id}/") }
+            }
+        }
+        assert s.boss_count() == 14
+        for i in 0..s.boss_count() {
+            assert !s.boss(i).drops().is_empty()
+            for way in s.boss(i).need { for x in way { assert s.facts.items.contains(x.1) } }
+        }
+    }
+}
+
+test "a search finds the thing itself first, and nothing got lost" {
+    provide { std.sys.Host } {
+        let s = sheet_with(Map.new())?
+        for f in [("divine orb", "Divine Orb"), ("whittling", "Omen of Whittling"), ("culling strike", "Culling Strike"), ("breachlord sac", "Breachlord Sac")] { std.test.assert_eq(f.0, s.search(f.0)[0].title.clone(), f.1.clone()) }
+        for words in ["aberration", "triskelion makoru", "twisted empyrean", "easiest pinnacle"] { assert s.search(words).any { r => r.title == "The Aberration" } }
+        // what was written by hand for the sheet before this one is still found, with all its words
+        for line in std.sys.Fs.read_text("../tests/sheet_entries.txt")?.lines() { if s.search(line, [], 1).is_empty() { std.test.assert_eq("found", "", line.clone()) } }
+        for id in s.order { if s.page(id) is .Some(p) && p.group != "-" { assert s.search(p.title, [], 400).any { r => r.go == id } } }
+    }
+}

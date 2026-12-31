@@ -1,0 +1,26 @@
+namespace win
+
+test "the structs are as long as Windows expects" {
+    // from the headers of Windows, compiled for 64 bits
+    assert std.mem.size_of<Point>() == 8 && std.mem.size_of<Box4>() == 16 && std.mem.size_of<Message>() == 48
+    assert std.mem.size_of<WindowClass>() == 80 && std.mem.size_of<Press>() == 40 && std.mem.size_of<BitmapHead>() == 40
+    assert std.mem.size_of<MonitorInfo>() == 40 && std.mem.size_of<MenuItem>() == 80 && std.mem.size_of<TrayData>() == 976
+    assert std.mem.size_of<FloatRect>() == 16
+}
+
+test "text to Windows and back" {
+    for s in ["", "Exalted Orb", "Divine Orb \u{2264} 5 \u{1F600}", "\u{062A}"] {
+        let u = wide(s)
+        assert u[u.len() - 1] == 0 && narrow(u) == s
+    }
+    let two: [u16; 5] = [65, 66, 0, 67, 0]
+    assert narrow(two) == "AB"
+    provide { Windows } {
+        let u = wide("abc")
+        let back: [u16; 3] = [0; 3]
+        Os.copy_units_out(mut back, Os.units_address(u), 6)
+        keep(u)
+        let same: [u16; 3] = [97, 98, 99]
+        assert back == same
+    }
+}

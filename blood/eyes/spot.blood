@@ -1,0 +1,328 @@
+/// Where on the screen the item under the mouse lies (spot.py). Looks at one picture, when an item is copied.
+///
+/// The bag and the stash are grids of equal squares, and the game's files say how many squares an item takes. Which of
+/// them the mouse is on is told by the item's picture: it runs over the lines inside the item, never over those around it.
+///
+/// `find` is also a function of mapreader.py, so here it is eyes.spot.find.
+namespace eyes
+
+pub const CELL: f64 = 78.0                      // a square of the bag and of the stash, in the units of reader.blood
+priv const STASH: (f64, f64) = (23.8, 186.0)    // where the first square begins
+priv const BAG: (f64, f64) = (962.2, 873.3)     // the same for the bag, counted from the right edge
+
+/// A grid of squares, in pixels.
+@derive(Copy, Eq, Show)
+pub struct Squares { pub left: f64, pub top: f64, pub cols: u64, pub rows: u64, pub cell: f64 }
+
+/// All grids there can be: the bag, then the stash with large and small squares, outside and inside a folder.
+pub fn grids(w: u64, h: u64) -> Vec<Squares> {
+    let s = scale_for(h)
+    let c = CELL * s
+    let found = [Squares { left: w.to_f64() - BAG.0 * s, top: BAG.1 * s, cols: 12, rows: 5, cell: c }]
+    for shift in [0.0f64, FOLDER_SHIFT] {
+        let (x, y) = (STASH.0 * s, (STASH.1 + shift) * s)
+        found.push(Squares { left: x, top: y, cols: 12, rows: 12, cell: c })
+        found.push(Squares { left: x, top: y, cols: 24, rows: 24, cell: c / 2.0 })
+    }
+    found
+}
+
+/// How bright the brightest colour of each pixel is.
+priv fn _brightest(p: Picture) -> Grey {
+    let data: Vec<u8> = Vec.filled(p.width * p.height, 0u8)
+    let to = data.view_of_mut()
+    for y in 0..p.height {
+        let x: u64 = 0
+        if p.order == .Bgra {
+            let row = p.bytes[y * p.stride..y * p.stride + p.width * 4]
+            while x + 32 <= p.width {
+                let a = _most(std.simd.u8x32.load(row, x * 4))
+                let b = _most(std.simd.u8x32.load(row, x * 4 + 32))
+                let c = _most(std.simd.u8x32.load(row, x * 4 + 64))
+                let d = _most(std.simd.u8x32.load(row, x * 4 + 96))
+                _pack(a, b, c, d, mut to, y * p.width + x)
+                x += 32
+            }
+        } else {
+            let row = p.bytes[y * p.stride..y * p.stride + p.width * 3]
+            while x + 16 <= p.width {
+                let (r, g, b) = _sixteen(row, x * 3)
+                std.simd.u8x16.store_slice(std.simd.u8x16.max(r, std.simd.u8x16.max(g, b)), mut to, y * p.width + x)
+                x += 16
+            }
+        }
+        while x < p.width {
+            let (r, g, b) = p.at(x, y)
+            to[y * p.width + x] = std.num.max(r, std.num.max(g, b))
+            x += 1
+        }
+    }
+    Grey { width: p.width, height: p.height, data }
+}
+
+@inline(always)
+priv fn _most(v: simd<u8, 32>) -> simd<u8, 32> {
+    let none = std.simd.u8x32.splat(0)
+    let g = std.simd.u8x32.alignr(v, none, 1)
+    let r = std.simd.u8x32.alignr(v, none, 2)
+    let m = std.simd.u8x32.select(v > g, v, g)
+    std.simd.u8x32.select(m > r, m, r)
+}
+
+/// The median of each column, of the rows from y0 up to y1.
+priv fn _median_down(g: Grey, y0: u64, y1: u64) -> Vec<f64> {
+    let n = (y1 - y0).to_u32()
+    if n == 0 { return [] }
+    // counting is quick, but 256 counters for every column at once do not fit where the processor finds them quickly
+    let out: Vec<f64> = Vec.with_capacity(g.width)
+    let many: Vec<u32> = Vec.filled(16 * 256, 0u32)
+    let x: u64 = 0
+    while x < g.width {
+        let wide = std.num.min(16, g.width - x)
+        for i in 0..many.len() { many[i] = 0 }
+        for y in y0..y1 {
+            let row = g.data.view_of()[y * g.width + x..y * g.width + x + wide]
+            for c in 0..wide { many[c * 256 + row[c].to_u64()] += 1 }
+        }
+        for c in 0..wide { out.push(_middle(many, c * 256, n)) }
+        x += wide
+    }
+    out
+}
+
+/// The median of each row, of the columns from x0 up to x1.
+priv fn _median_across(g: Grey, x0: u64, x1: u64) -> Vec<f64> {
+    let n = (x1 - x0).to_u32()
+    if n == 0 { return [] }
+    let out: Vec<f64> = Vec.with_capacity(g.height)
+    let many: Vec<u32> = Vec.filled(256, 0u32)
+    for y in 0..g.height {
+        for i in 0..many.len() { many[i] = 0 }
+        for v in g.data.view_of()[y * g.width + x0..y * g.width + x1] { many[v.to_u64()] += 1 }
+        out.push(_middle(many, 0, n))
+    }
+    out
+}
+
+/// How clearly the lines of a grid can be seen, where it really begins, and the medians it was seen in.
+priv struct Fit { clear: f64, left: f64, top: f64, down: Vec<f64>, over: Vec<f64> }
+
+/// Looks a few pixels around.
+priv fn _line_fit(g: Grey, x0: f64, y0: f64, cols: u64, rows: u64, c: f64) -> Fit {
+    let (a, b) = _within(std.num.max(0, _round(y0)), _round(y0 + rows.to_f64() * c), g.height)
+    let (d, f) = _within(std.num.max(0, _round(x0)), _round(x0 + cols.to_f64() * c), g.width)
+    let (down, over) = (_median_down(g, a, b), _median_across(g, d, f))
+    let (across_clear, dx) = _best_lines(down, x0, cols, c)
+    let (down_clear, dy) = _best_lines(over, y0, rows, c)
+    Fit { clear: std.f64.min(across_clear, down_clear), left: x0 + dx, top: y0 + dy, down, over }
+}
+
+/// The offset at which `count` - 1 lines stand out most from what lies beside them.
+priv fn _best_lines(mean: [f64], at: f64, count: u64, c: f64) -> (f64, f64) {
+    let (best, off) = (-1e9f64, 0.0f64)
+    let n = mean.len().to_i64()
+    if count < 2 { return (best, off) }
+    for i in 0..21 {
+        let d = i.to_f64() * 0.5 - 5.0
+        if _round(at + d + c) < 6 || _round(at + d + (count - 1).to_f64() * c) + 7 >= n { continue }
+        let sum: f64 = 0.0
+        for k in 1..count {
+            let on = _round(at + d + k.to_f64() * c).to_u64()
+            let line = std.f64.max(mean[on], std.f64.max(mean[on - 1], mean[on + 1]))
+            sum += line - std.f64.min(mean[on + 6], mean[on - 6])
+        }
+        let clear = sum / (count - 1).to_f64()
+        if clear >= best {
+            best = clear
+            off = d
+        }
+    }
+    (best, off)
+}
+
+/// Whether the bag is open. look: (left, top, width, height) in the game's picture -> that part of it, or .None.
+pub fn bag_open(look: (i64, i64, i64, i64) -> Option<Shot>, w: u64, h: u64) -> bool {
+    let b = grids(w, h)[0]
+    let (x, y) = ((b.left - 12.0).to_i64(), (b.top - 12.0).to_i64())
+    let .Some(part) = look(x, y, std.num.min(w.to_i64() - x, (b.cols.to_f64() * b.cell + 26.0).to_i64()), (b.rows.to_f64() * b.cell + 26.0).to_i64()) else { return false }
+    let g = _brightest(part.picture())
+    let fit = _line_fit(g, b.left - x.to_f64(), b.top - y.to_f64(), b.cols, b.rows, b.cell)
+    if fit.clear < 1.5 { return false }
+    // a real grid shows nearly all of its lines, each brighter than both of its sides; a scene has a few by chance
+    let (count, shown) = (0u64, 0u64)
+    _count_lines(_median_down(g, 0, g.height), fit.left, b.cols, b.cell, mut count, mut shown)
+    _count_lines(_median_across(g, 0, g.width), fit.top, b.rows, b.cell, mut count, mut shown)
+    count > 10 && shown.to_f64() >= 0.6 * count.to_f64()
+}
+
+priv fn _count_lines(mean: [f64], at: f64, lines: u64, c: f64, mut count: u64, mut shown: u64) {
+    for k in 1..lines {
+        let i = _round(at + k.to_f64() * c)
+        if i < 6 || i >= mean.len().to_i64() - 6 { continue }
+        let on = i.to_u64()
+        count += 1
+        if std.f64.max(mean[on - 1], std.f64.max(mean[on], mean[on + 1])) - std.f64.max(mean[on - 5], mean[on + 5]) > 1.0 { shown += 1 }
+    }
+}
+
+/// The item's place in the game's picture, or .None when that is not certain. size: its squares (across, down). slots:
+/// places of their own, such as the one for crafting in the Currency tab.
+pub fn eyes.spot.find(rgb: Picture, cursor: (f64, f64), size: (u64, u64), slots: [Rect]) -> Option<Rect> {
+    let (x, y) = cursor
+    for r in slots { if r.x <= x && x < r.x + r.w && r.y <= y && y < r.y + r.h { return .Some(r) } }
+    let best: Option<(f64, Squares, Picture, f64, f64)> = .None
+    for q in grids(rgb.width, rgb.height) {
+        let (wide, tall) = (q.cols.to_f64() * q.cell, q.rows.to_f64() * q.cell)
+        if !(q.left <= x && x < q.left + wide && q.top <= y && y < q.top + tall) { continue }
+        let (ox, oy) = (std.num.max(0, (q.left - 12.0).to_i64()), std.num.max(0, (q.top - 12.0).to_i64()))
+        let part = rgb.part(ox, oy, (q.left + wide + 14.0).to_i64(), (q.top + tall + 14.0).to_i64())       // only this part matters
+        let fit = _line_fit(_brightest(part), q.left - ox.to_f64(), q.top - oy.to_f64(), q.cols, q.rows, q.cell)
+        // a quarter tab has the lines of a normal one too
+        let better = if best is .Some(b) { fit.clear > b.0 * 1.15 } else { true }
+        if fit.clear > 2.5 && better { best = .Some((fit.clear, Squares { left: fit.left, top: fit.top, ..q }, part, ox.to_f64(), oy.to_f64())) }
+    }
+    let .Some((_, q, part, ox, oy)) = best else { return .None }
+    let c = q.cell
+    let (col, row) = (std.f64.floor((x - ox - q.left) / c).to_i64(), std.f64.floor((y - oy - q.top) / c).to_i64())
+    let (cols, rows, many, high) = (q.cols.to_i64(), q.rows.to_i64(), size.0.to_i64(), size.1.to_i64())
+    if col < 0 || col >= cols || row < 0 || row >= rows { return .None }
+    let places: Vec<(i64, i64)> = []
+    for i in std.num.max(0, col - many + 1)..std.num.min(cols - many, col) + 1 {
+        for j in std.num.max(0, row - high + 1)..std.num.min(rows - high, row) + 1 { places.push((i, j)) }
+    }
+    if places.len() == 0 { return .None }
+    let at = places[0]
+    if places.len() > 1 {
+        let ground: Vec<Option<Ground>> = Vec.filled(q.cols * q.rows, .None)
+        let most = std.f64.NEG_INFINITY
+        for p in places {
+            // all squares of an item have the same ground, and none of them is empty
+            let (empty, red, blue) = (0u64, 0u64, 0u64)
+            for a in 0..many {
+                for b in 0..high {
+                    let k = ((p.0 + a) * rows + p.1 + b).to_u64()
+                    if ground[k].is_none() { ground[k] = .Some(_ground(part, q.left + (p.0 + a).to_f64() * c, q.top + (p.1 + b).to_f64() * c, c)) }
+                    match ground[k] {
+                        .Some(.Empty) => { empty += 1 }
+                        .Some(.Red) => { red += 1 }
+                        .Some(.Blue) => { blue += 1 }
+                        _ => {}
+                    }
+                }
+            }
+            let odd = empty + std.num.min(red, blue)
+            let fits = _fits(part, q.left + p.0.to_f64() * c, q.top + p.1.to_f64() * c, size.0, size.1, c) - 3.0 * odd.to_f64()
+            if fits > most {
+                most = fits
+                at = p
+            }
+        }
+    }
+    .Some(Rect { x: ox + q.left + at.0.to_f64() * c, y: oy + q.top + at.1.to_f64() * c, w: many.to_f64() * c, h: high.to_f64() * c })
+}
+
+@derive(Copy, Eq)
+priv enum Ground { Unknown, Empty, Red, Blue }
+
+/// What colour lies behind the item in a square: seen best in its corners.
+priv fn _ground(rgb: Picture, x: f64, y: f64, c: f64) -> Ground {
+    let (m, k) = (c * 0.07, c * 0.2)
+    let middle: Vec<(f64, f64, f64)> = []
+    for a in [m, c - m - k] {
+        for b in [m, c - m - k] {
+            let q = rgb.part(_round(x + a), _round(y + b), _round(x + a + k), _round(y + b + k))
+            if q.width * q.height > 0 { middle.push(_middle_colour(q)) }
+        }
+    }
+    if middle.len() == 0 { return .Unknown }
+    // the three darkest corners
+    middle.sort_by { (a: (f64, f64, f64), b: (f64, f64, f64)) -> Ordering => _order(a.0 + a.1 + a.2, b.0 + b.1 + b.2, 0, 0, 0.0, 0.0) }
+    let n = std.num.min(3, middle.len())
+    let (reds, greens, blues) = ([middle[i].0 for i in 0..n], [middle[i].1 for i in 0..n], [middle[i].2 for i in 0..n])
+    let (red, green, blue) = (_median(mut reds), _median(mut greens), _median(mut blues))
+    if green > 30.0 { return .Unknown }             // the item covers it all: this square tells nothing
+    if red > blue + 12.0 { return .Red }
+    if blue > red + 8.0 { return .Blue }
+    if std.f64.max(red, std.f64.max(green, blue)) < 30.0 { .Empty } else { .Unknown }
+}
+
+/// Where in a piece of the picture the item's own picture is, not its ground: width, height, and 1 or 0 for each pixel.
+priv struct Art { w: u64, h: u64, on: Vec<u8> }
+
+/// How much of row y is art, from x0 up to x1. 0 where there is nothing to look at.
+priv fn _share_across(a: Art, y: u64, x0: i64, x1: i64) -> f64 {
+    let (from_, to) = _within(x0, x1, a.w)
+    if from_ == to { return 0.0 }
+    let sum: u64 = 0
+    for x in from_..to { sum += a.on[y * a.w + x].to_u64() }
+    sum.to_f64() / (to - from_).to_f64()
+}
+
+priv fn _share_down(a: Art, x: u64, y0: i64, y1: i64) -> f64 {
+    let (from_, to) = _within(y0, y1, a.h)
+    if from_ == to { return 0.0 }
+    let sum: u64 = 0
+    for y in from_..to { sum += a.on[y * a.w + x].to_u64() }
+    sum.to_f64() / (to - from_).to_f64()
+}
+
+/// How far the art runs over a line at `at` (upright or level). It looks just beside the line, m pixels far, so that the
+/// line itself, e pixels thick on each side, does not count.
+priv fn _along(a: Art, at: f64, m: i64, e: i64, upright: bool) -> f64 {
+    let k = _round(at)
+    let (across, along) = if upright { (a.w.to_i64(), a.h.to_i64()) } else { (a.h.to_i64(), a.w.to_i64()) }
+    let sum: f64 = 0.0
+    if k + e + 1 >= across { return sum }
+    for i in m.to_u64()..(along - m).to_u64() {
+        let (x0, x1) = (std.num.max(0, k - m), std.num.max(1, k - e))
+        sum += if upright { _share_across(a, i, x0, x1) * _share_across(a, i, k + e + 1, k + m + 1) }
+            else { _share_down(a, i, x0, x1) * _share_down(a, i, k + e + 1, k + m + 1) }
+    }
+    sum
+}
+
+/// How well the picture of one item fills these squares: over the inner lines, not over the outer ones, in the middle.
+priv fn _fits(rgb: Picture, x: f64, y: f64, many: u64, high: u64, c: f64) -> f64 {
+    let (x0, y0, x1, y1) = (_round(x), _round(y), _round(x + many.to_f64() * c), _round(y + high.to_f64() * c))
+    let (m, e) = (std.num.max(3, _round(c * 0.05)), std.num.max(1, _round(c * 0.02)))      // how far to look beside a line, and how thick it is
+    let p = rgb.part(std.num.max(0, x0 - m), std.num.max(0, y0 - m), x1 + m + 1, y1 + m + 1)
+    let art = Art { w: p.width, h: p.height, on: Vec.with_capacity(p.width * p.height) }
+    for yy in 0..p.height {
+        for xx in 0..p.width {
+            let (r, g, b) = p.at(xx, yy)
+            // squares are black, deep blue or deep red
+            art.on.push(if std.num.min(r, std.num.min(g, b)) > 26 || std.num.max(r, std.num.max(g, b)) > 100 { 1 } else { 0 })
+        }
+    }
+    let (w, h, side) = (art.w.to_i64(), art.h.to_i64(), m.to_f64())
+    if w <= 2 * m || h <= 2 * m { return -1e9 }
+    let inner: f64 = 0.0
+    for k in 1..many { inner += _along(art, side + k.to_f64() * c, m, e, true) }
+    for k in 1..high { inner += _along(art, side + k.to_f64() * c, m, e, false) }
+    let outer = _along(art, side, m, e, true) + _along(art, side + many.to_f64() * c, m, e, true)
+        + _along(art, side, m, e, false) + _along(art, side + high.to_f64() * c, m, e, false)
+    let (bw, bh) = ((w - 2 * m).to_u64(), (h - 2 * m).to_u64())
+    let (total, xs, ys) = (0u64, 0u64, 0u64)
+    for yy in 0..bh {
+        for xx in 0..bw {
+            if art.on[(yy + m.to_u64()) * art.w + xx + m.to_u64()] == 1 {
+                total += 1
+                xs += xx
+                ys += yy
+            }
+        }
+    }
+    if total == 0 { return -1e9 }
+    let off = std.f64.hypot(xs.to_f64() / total.to_f64() - bw.to_f64() / 2.0, ys.to_f64() / total.to_f64() - bh.to_f64() / 2.0)
+    let empty: u64 = 0
+    for r in 0..high {
+        for k in 0..many {
+            let (a, b) = _within(_round(r.to_f64() * c), _round((r + 1).to_f64() * c), bh)
+            let (d, f) = _within(_round(k.to_f64() * c), _round((k + 1).to_f64() * c), bw)
+            let on: u64 = 0
+            for yy in a..b { for xx in d..f { on += art.on[(yy + m.to_u64()) * art.w + xx + m.to_u64()].to_u64() } }
+            if b > a && f > d && on.to_f64() / ((b - a) * (f - d)).to_f64() < 0.012 { empty += 1 }
+        }
+    }
+    (inner - outer * 1.4) / c - off / c * 1.1 - empty.to_f64() * 0.15
+}

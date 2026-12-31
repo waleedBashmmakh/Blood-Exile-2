@@ -1,0 +1,11 @@
+/// The pattern of the main program, small enough to read in one go. A package of its own because a library's folder
+/// can't hold programs; it has to be named in `workspace.blood` ("win/loop").
+Package {
+    name: "win.loop"
+    entry: "win.loop.main"
+    deps: [
+        Dep { name: "win", allow_ffi: true }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+    ]
+}

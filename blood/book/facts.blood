@@ -1,0 +1,369 @@
+/// The facts of the game, read from data/sheet.json.gz (tools/update_sheet.mjs makes it from the
+/// game's own files), and the bonuses of the campaign from data/bonuses.json. Only the parts the pages
+/// are made of; what crafting and trade need is skipped here and read by their own packages.
+namespace book
+
+@derive(Eq, Show)
+pub struct Item { pub kind: str, pub text: str }
+
+@derive(Eq, Show)
+pub struct Area { pub name: str, pub level: i64, pub act: i64, pub bosses: Vec<str> }
+
+/// A modifier of a waystone. `texts`: how it reads on the item, with # for the numbers.
+@derive(Eq, Show)
+pub struct Waystone { pub mod: str, pub name: str, pub text: str, pub gives: Vec<str>, pub texts: Vec<str> }
+
+@derive(Eq, Show)
+pub struct Tablet { pub group: str, pub kind: str, pub text: str }
+
+/// A choice in the Trial of Chaos; `steps`: its text each time it gets worse.
+@derive(Eq, Show)
+pub struct Trial { pub name: str, pub steps: Vec<str> }
+
+@derive(Eq, Show)
+pub struct Note { pub name: str, pub kind: str, pub text: str }
+
+@derive(Eq, Show)
+pub struct Instil { pub name: str, pub text: str, pub how: Vec<u64>, pub only: bool }
+
+@derive(Eq, Show)
+pub struct Shape { pub runes: Vec<u64>, pub what: str, pub count: i64, pub level: i64, pub low: i64, pub high: i64 }
+
+@derive(Eq, Show)
+pub struct Troop { pub name: str, pub side: str, pub tags: Vec<str>, pub props: Vec<str>, pub res: Vec<str>, pub about: str }
+
+@derive(Eq, Show)
+pub struct Bone { pub name: str, pub low: i64, pub high: i64 }
+
+/// A sentence with # where its numbers go, and those numbers from lowest to highest.
+@derive(Eq, Show)
+pub struct Sentence { pub text: str, pub ranges: Vec<(f64, f64)> }
+
+/// One tier of a modifier. `slot`: prefix or suffix.
+@derive(Eq, Show)
+pub struct Tier { pub slot: str, pub level: i64, pub family: str, pub parts: Vec<Sentence> }
+
+/// The bases that share their modifiers. `mods`: places in `Affixes.mods`.
+@derive(Eq, Show)
+pub struct Group { pub cls: str, pub tags: Vec<str>, pub mods: Vec<u64> }
+
+pub struct Affixes {
+    pub mods: Vec<Tier> = []
+    pub groups: Vec<Group> = []
+    /// base -> its group
+    pub bases: Map<str, u64> = Map.new()
+}
+
+pub struct Facts {
+    pub patch: str = ""
+    pub made: str = ""
+    pub words: Vec<Item> = []               // kind: the term
+    pub items: Map<str, Item> = Map.new()
+    pub tiers: Vec<(str, i64)> = []
+    pub bones: Vec<Bone> = []
+    pub reforge: Vec<(str, str)> = []
+    pub waystone: Vec<Waystone> = []
+    pub tablets: Vec<Tablet> = []
+    pub chaos: Vec<Trial> = []
+    pub sekhemas: Vec<Note> = []
+    pub rooms: Vec<(str, str)> = []
+    pub content: Vec<(str, str)> = []
+    pub atlas: Vec<Note> = []               // kind: the tree
+    pub emotions: Vec<str> = []
+    pub instil: Vec<Instil> = []
+    pub keystones: Vec<(str, str)> = []
+    pub runes: Vec<str> = []
+    pub shapes: Vec<Shape> = []
+    pub troops: Vec<Troop> = []
+    pub traits: Map<str, str> = Map.new()
+    /// (area level from which it counts, percent)
+    pub penalty: Vec<(i64, i64)> = []
+    /// Areas where nothing attacks, by the name the log uses.
+    pub friendly: Set<str> = Set.new()
+    pub areas: Map<str, Area> = Map.new()
+    pub gems: Map<str, Item> = Map.new()
+    pub affixes: Affixes = Affixes {}
+}
+
+const MOST: u64 = 64_000_000        // more than this never comes out of sheet.json.gz
+
+/// Reads the facts. `data`: the folder with sheet.json.gz.
+pub fn facts(data: str) -> Facts needs { std.sys.Fs } fails { std.sys.IoError, Unreadable } {
+    let path = std.path.join(data, "sheet.json.gz")
+    let packed = std.sys.Fs.read(path)?
+    let raw = std.compress.gzip.decompress(packed, MOST) catch { e => { fail Unreadable { file: path, why: "$e" } } }
+    read_facts(raw) catch { e => { fail Unreadable { file: path, why: "$e" } } }
+}
+
+// ---------- reading ----------
+priv fn read_facts(raw: [u8]) -> Facts fails { std.json.Bad } {
+    let p = std.json.Pull.new(raw)
+    let f = Facts {}
+    p.enter_object()?
+    while p.next_field_key()? is .Some(k) {
+        let key = std.text.from_utf8_lossy(k)
+        match key {
+            "patch" => { f.patch = p.read_str()? }
+            "made" => { f.made = p.read_str()? }
+            "words" => {
+                p.enter_array()?
+                while row(mut p)? {
+                    f.words.push(Item { kind: text(mut p)?, text: text(mut p)? })
+                    rest(mut p)?
+                }
+            }
+            "items" => { f.items = items(mut p)? }
+            "tiers" => {
+                p.enter_array()?
+                while row(mut p)? {
+                    f.tiers.push((text(mut p)?, number(mut p)?))
+                    rest(mut p)?
+                }
+            }
+            "bones" => {
+                p.enter_array()?
+                while row(mut p)? {
+                    f.bones.push(Bone { name: text(mut p)?, low: number(mut p)?, high: number(mut p)? })
+                    rest(mut p)?
+                }
+            }
+            "reforge" => { f.reforge = pairs(mut p)? }
+            "waystone" => {
+                p.enter_array()?
+                while row(mut p)? {
+                    let mod = text(mut p)?
+                    let name = text(mut p)?
+                    skip(mut p, 1)?
+                    f.waystone.push(Waystone { mod, name, text: text(mut p)?, gives: texts(mut p)?, texts: texts(mut p)? })
+                    rest(mut p)?
+                }
+            }
+            "tablets" => {
+                p.enter_array()?
+                while row(mut p)? {
+                    let group = text(mut p)?
+                    skip(mut p, 1)?
+                    f.tablets.push(Tablet { group, kind: text(mut p)?, text: text(mut p)? })
+                    rest(mut p)?
+                }
+            }
+            "chaos" => {
+                p.enter_array()?
+                while row(mut p)? {
+                    f.chaos.push(Trial { name: text(mut p)?, steps: texts(mut p)? })
+                    rest(mut p)?
+                }
+            }
+            "sekhemas" => {
+                p.enter_array()?
+                while row(mut p)? {
+                    f.sekhemas.push(Note { name: text(mut p)?, kind: text(mut p)?, text: text(mut p)? })
+                    rest(mut p)?
+                }
+            }
+            "rooms" => { f.rooms = pairs(mut p)? }
+            "content" => { f.content = pairs(mut p)? }
+            "atlas" => {
+                p.enter_array()?
+                while row(mut p)? {
+                    f.atlas.push(Note { kind: text(mut p)?, name: text(mut p)?, text: text(mut p)? })
+                    rest(mut p)?
+                }
+            }
+            "emotions" => { f.emotions = strings(mut p)? }
+            "instil" => {
+                p.enter_array()?
+                while row(mut p)? {
+                    f.instil.push(Instil { name: text(mut p)?, text: text(mut p)?, how: places(mut p)?, only: number(mut p)? != 0 })
+                    rest(mut p)?
+                }
+            }
+            "keystones" => { f.keystones = pairs(mut p)? }
+            "runes" => { f.runes = strings(mut p)? }
+            "shapes" => {
+                p.enter_array()?
+                while row(mut p)? {
+                    f.shapes.push(Shape { runes: places(mut p)?, what: text(mut p)?, count: number(mut p)?, level: number(mut p)?, low: number(mut p)?, high: number(mut p)? })
+                    rest(mut p)?
+                }
+            }
+            "troops" => {
+                p.enter_array()?
+                while row(mut p)? {
+                    f.troops.push(Troop { name: text(mut p)?, side: text(mut p)?, tags: texts(mut p)?, props: texts(mut p)?, res: texts(mut p)?, about: text(mut p)? })
+                    rest(mut p)?
+                }
+            }
+            "traits" => {
+                p.enter_object()?
+                while p.next_field_key()? is .Some(n) {
+                    let name = std.text.from_utf8_lossy(n)
+                    f.traits.insert(move name, p.read_str()?)
+                }
+            }
+            "penalty" => {
+                p.enter_array()?
+                while row(mut p)? {
+                    f.penalty.push((number(mut p)?, number(mut p)?))
+                    rest(mut p)?
+                }
+            }
+            "friendly" => { for code in move strings(mut p)? { f.friendly.insert(move code) } }
+            "areas" => {
+                p.enter_object()?
+                while p.next_field_key()? is .Some(n) {
+                    let code = std.text.from_utf8_lossy(n)
+                    p.enter_array()?
+                    let area = Area { name: text(mut p)?, level: number(mut p)?, act: number(mut p)?, bosses: texts(mut p)? }
+                    rest(mut p)?
+                    f.areas.insert(move code, move area)
+                }
+            }
+            "gems" => { f.gems = items(mut p)? }
+            "affixes" => { f.affixes = affixes(mut p)? }
+            _ => p.skip_value()?
+        }
+    }
+    f
+}
+
+priv fn affixes(mut p: std.json.Pull) -> Affixes fails { std.json.Bad } {
+    let a = Affixes {}
+    p.enter_object()?
+    while p.next_field_key()? is .Some(k) {
+        let key = std.text.from_utf8_lossy(k)
+        match key {
+            "mods" => {
+                p.enter_array()?
+                while row(mut p)? {
+                    skip(mut p, 1)?
+                    a.mods.push(Tier { slot: text(mut p)?, level: number(mut p)?, family: text(mut p)?, parts: sentences(mut p)? })
+                    rest(mut p)?
+                }
+            }
+            "groups" => {
+                p.enter_array()?
+                while row(mut p)? {
+                    a.groups.push(Group { cls: text(mut p)?, tags: texts(mut p)?, mods: places(mut p)? })
+                    rest(mut p)?
+                }
+            }
+            "bases" => {
+                p.enter_object()?
+                while p.next_field_key()? is .Some(n) {
+                    let name = std.text.from_utf8_lossy(n)
+                    p.enter_array()?
+                    let group = number(mut p)?.to_u64()
+                    rest(mut p)?
+                    a.bases.insert(move name, group)
+                }
+            }
+            _ => p.skip_value()?
+        }
+    }
+    a
+}
+
+priv fn sentences(mut p: std.json.Pull) -> Vec<Sentence> fails { std.json.Bad } {
+    let out: Vec<Sentence> = []
+    next(mut p)?
+    p.enter_array()?
+    while row(mut p)? {
+        let part = Sentence { text: text(mut p)?, ranges: [] }
+        next(mut p)?
+        p.enter_array()?
+        while row(mut p)? {
+            part.ranges.push((real(mut p)?, real(mut p)?))
+            rest(mut p)?
+        }
+        out.push(move part)
+        rest(mut p)?
+    }
+    out
+}
+
+/// Goes to the next value of the list the reader is in; there has to be one.
+priv fn next(mut p: std.json.Pull) fails { std.json.Bad } {
+    if p.next_elem_kind()? is .None {
+        fail std.json.Bad { at: p.offset(), expected: "one more value", found: std.json.Token.CloseList }
+    }
+}
+
+priv fn skip(mut p: std.json.Pull, count: u64) fails { std.json.Bad } {
+    for _ in 0..count {
+        next(mut p)?
+        p.skip_value()?
+    }
+}
+
+/// Leaves the list the reader is in, whatever more it holds.
+priv fn rest(mut p: std.json.Pull) fails { std.json.Bad } {
+    while p.next_elem_kind()? is .Some(_) { p.skip_value()? }
+}
+
+priv fn text(mut p: std.json.Pull) -> str fails { std.json.Bad } {
+    next(mut p)?
+    p.read_str()?
+}
+
+priv fn number(mut p: std.json.Pull) -> i64 fails { std.json.Bad } {
+    next(mut p)?
+    p.read_i64()?
+}
+
+priv fn real(mut p: std.json.Pull) -> f64 fails { std.json.Bad } {
+    next(mut p)?
+    p.read_f64()?
+}
+
+priv fn strings(mut p: std.json.Pull) -> Vec<str> fails { std.json.Bad } {
+    let out: Vec<str> = []
+    p.enter_array()?
+    while p.next_elem_kind()? is .Some(_) { out.push(p.read_str()?) }
+    out
+}
+
+priv fn texts(mut p: std.json.Pull) -> Vec<str> fails { std.json.Bad } {
+    next(mut p)?
+    strings(mut p)?
+}
+
+/// Whole numbers that point into another list.
+priv fn places(mut p: std.json.Pull) -> Vec<u64> fails { std.json.Bad } {
+    let out: Vec<u64> = []
+    next(mut p)?
+    p.enter_array()?
+    while p.next_elem_kind()? is .Some(_) { out.push(p.read_u64()?) }
+    out
+}
+
+priv fn pairs(mut p: std.json.Pull) -> Vec<(str, str)> fails { std.json.Bad } {
+    let out: Vec<(str, str)> = []
+    p.enter_array()?
+    while row(mut p)? {
+        out.push((text(mut p)?, text(mut p)?))
+        rest(mut p)?
+    }
+    out
+}
+
+/// {name: [kind, text]}
+priv fn items(mut p: std.json.Pull) -> Map<str, Item> fails { std.json.Bad } {
+    let out: Map<str, Item> = Map.new()
+    p.enter_object()?
+    while p.next_field_key()? is .Some(n) {
+        let name = std.text.from_utf8_lossy(n)
+        p.enter_array()?
+        let item = Item { kind: text(mut p)?, text: text(mut p)? }
+        rest(mut p)?
+        out.insert(move name, move item)
+    }
+    out
+}
+
+/// Goes into the next list in a list of lists; false after the last one.
+priv fn row(mut p: std.json.Pull) -> bool fails { std.json.Bad } {
+    if p.next_elem_kind()? is .None { return false }
+    p.enter_array()?
+    true
+}

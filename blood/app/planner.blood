@@ -1,0 +1,99 @@
+/// Joins the temple planner to the program: `temple.Keeper` says what is to be done, this does it.
+namespace app.planner
+
+/// What the windows need to know.
+pub struct Sight {
+    /// the proposal and its buttons are on the screen
+    pub view: bool = false
+    pub bar: bool = false
+    pub answer: Option<temple.Answer> = .None
+}
+
+pub linear struct Planner {
+    pub keep: temple.Keeper
+    priv page: Option<temple.Temple>
+    /// the newest picture of the console
+    priv shot: Option<eyes.Shot>
+    /// where `temple/` is, and where the page keeps its files
+    priv folder: str
+    priv store: str
+}
+
+pub fn Planner.new(folder: str, store: str, wanted: bool) -> Planner {
+    Planner { keep: temple.Keeper.new(wanted), page: .None, shot: .None, folder: folder.replace("/", "\\"), store: store.replace("/", "\\") }
+}
+
+pub fn Planner.sight(p: Planner) -> Sight { Sight { view: p.keep.view_visible(), bar: p.keep.bar_visible(), answer: p.keep.view.clone() } }
+
+/// There is a new picture of the console.
+pub fn Planner.console(mut p: Planner, move shot: eyes.Shot, now: u64) -> Vec<temple.Task> {
+    p.shot = .Some(move shot)
+    p.keep.on_console(now)
+}
+
+/// Does what the keeper wants. `again` and `fresh` tell the watcher to look once more, or from nothing.
+pub fn Planner.carry(mut p: Planner, tasks: [temple.Task], rect: Option<win.Rect>, now: u64, look: std.sync.Sink<app.watch.Order>) -> bool needs { win.Windows, temple.Web, std.sys.Fs } {
+    let news = false
+    for t in tasks {
+        match t {
+            .Open => {
+                let made = try temple.Temple.open(p.folder, p.store)
+                match move made {
+                    .Ok(page) => {
+                        let old = std.mem.replace(mut p.page, .Some(move page))
+                        if move old is .Some(o) { o.close() }
+                    }
+                    .Err(e) => {
+                        let more = p.keep.failed(e.why)
+                        if more.contains(.Draw) { news = true }
+                    }
+                }
+            }
+            .Close => {
+                let old = std.mem.replace(mut p.page, .None)
+                if move old is .Some(o) { o.close() }
+            }
+            .LookAgain => { let _ = look.send(.Again) }
+            .ReadAnew => { let _ = look.send(.Fresh) }
+            .Draw => news = true
+            .Look | .Forget | .Refresh | .ShowPlanner => p.page_does(t, rect)
+        }
+    }
+    let _ = now
+    news
+}
+
+priv fn Planner.page_does(mut p: Planner, t: temple.Task, rect: Option<win.Rect>) needs { win.Windows, temple.Web } {
+    let open = std.mem.replace(mut p.page, .None)
+    let .Some(page) = move open else { return }
+    match t {
+        .Look => if p.shot is .Some(s) { page.look(s.bytes, s.width, s.height) }
+        .Forget => page.forget()
+        .Refresh => page.refresh()
+        .ShowPlanner => page.show_planner(temple.view.planner(rect ?? win.work_area()))
+        _ => ()
+    }
+    p.put_back(move page)
+}
+
+/// The page was only lent.
+priv fn Planner.put_back(mut p: Planner, move page: temple.Temple) needs { win.Windows, temple.Web } {
+    let old = std.mem.replace(mut p.page, .Some(move page))
+    if move old is .Some(o) { o.close() }
+}
+
+/// What the page said since the last time.
+pub fn Planner.events(mut p: Planner, now: u64) -> Vec<temple.Task> needs { win.Windows, temple.Web } {
+    let out: Vec<temple.Task> = []
+    let open = std.mem.replace(mut p.page, .None)
+    if move open is .Some(page) {
+        while page.next() is .Some(e) { out.append_move(p.keep.on_event(move e, now)) }
+        p.put_back(move page)
+    }
+    out
+}
+
+pub fn Planner.close(move p: Planner) needs { win.Windows, temple.Web } {
+    let Planner { page, .. } = move p
+    if move page is .Some(o) { o.close() }
+}

@@ -1,16 +1,30 @@
 # PoE2 Stash Overlay
 
-A cheat sheet for all of Path of Exile 2 over the game, live prices on your currency stash tabs, an explanation of every item you copy, and proposals for the rooms of the Vaal temple. It works by looking at the screen and at the game's log.
+Live prices for Path of Exile 2 over the game, on your currency stash tabs and for single items, a crafting adviser that leads you step by step, your temple runs at a glance, and proposals for the rooms of the Vaal temple. It works by looking at the screen and at the game's log.
 
 ## What it does
 
-**Cheat sheet.** Press Ctrl+Alt+G, or click the small ? at the left edge of the game. The sheet opens on the page for where you are: the boss and the bonuses of the area, the trial you are in, the temple, or the stash tab that is open. You can click and scroll in it while the game keeps the keyboard. Ctrl+Alt+F opens it ready to type; the search looks through everything at once, about 5,000 entries.
+**Cheat sheet.** Press Ctrl+Alt+G. A narrow window opens at the left edge, beside the stash if that is open, and shows what helps right where you are: in a map its boss, the Waystone modifiers that kill you and what you may meet; before a boss only that boss, with how to fight it, its key and its drops with prices; in a trial its modifiers, the worst first; at home the bosses you have keys for, search texts for the stash to copy, and the campaign bonuses you still lack; with a stash tab open the items of that tab by price. When you walk on, this first page follows. Anything else you read stays, and a small button says where you are now. The window stays open until you close it (✕, Esc or the same keys) and keeps its size and place.
 
-It covers the first steps in maps, Waystone modifiers, tablets, Atlas symbols and passives, all pinnacle bosses with keys and drops, every league mechanic, Runeshape combinations, Conquerors of Wraeclast with its troops and Forgemarks, both trials, crafting, omens, essences, instilling, runes, the modifiers and tiers of every item type, defences, gems, keystones, stash search texts and a dictionary of the game's own terms. Prices on it are live, and the dearest drop, omen or rune reward stands first.
+Six tabs hold the rest: Now, Endgame, Mechanics, Trials, Craft and Character. Every topic is two clicks away. Click a row, a picture or a chip and it opens where it stands, with all the game says about it, how its price moved in seven days, how many you have in the stash, and a button that copies its name. Click the mark of a Waystone modifier to say how it feels to your character: Danger, Careful, Fine or Good. The search texts for the stash follow your marks.
 
-**Copied items.** Point at an item and press Ctrl+C. A card shows its price, or its modifiers with their tiers, what the best tier would be and which item level it needs, and how many modifiers still fit. A Waystone is judged by its dangerous modifiers; click a modifier on the Waystone page to mark it good, fine, careful or deadly for your character. "Similar on the trade site" opens a search in your browser. Ctrl+Alt+C is more exact, because then the game itself names the tiers; with Ctrl+C alone they are worked out from the numbers.
+Ctrl+Alt+F opens it ready to type. The search looks through everything at once, about 5,700 entries: items, bosses, modifiers, mechanics, gems and every term of the game. What you typed stays until you clear it. You can click and scroll in the sheet while the game keeps the keyboard; only a click into the search field takes it. "Use the cheat sheet" in the tray menu, under "Cheat sheet", turns it off, and its shortcuts with it.
 
-**New areas.** When you enter an area with something to take or a boss, one line tells you for a few seconds.
+**Prices.** Point at an item and press Alt+E, or Ctrl+C. Gear and uniques show what people ask for one like it on the official trade site: the green signs are what an offer must have, and a click switches each on or off. Currency and everything else from the Currency Exchange shows its price, a chart of the days before, the change in 7 days and how much was traded. A click on an offer opens it where it stands, with all its modifiers; the ones your item has too are ticked. The wheel goes on to dearer offers. "Trade site ↗" opens the same search on the official trade website in your browser. The window stays until you close it, with ✕ or Ctrl+Alt+P; it never goes by itself. Only while another program covers the game does it step aside. ‹ leads back to the item before.
+
+"My items" (Ctrl+Alt+P) is your own list: what you starred and what you looked up lately, with today's price and how it moved, and a search over all exchange items and uniques. The tray menu has a switch for each of the two keys. In maps Alt+E is taken only while your bag is open, because E is a skill as well. Ctrl+E, the key of PoE Overlay II, counts as the same question: both windows open, and ours stays. To see only ours, take the key away there.
+
+**Crafting adviser.** Point at an item and press Alt+C (or Ctrl+Alt+C). A line at the top always says what to do next. Say what you want on it: write it ("life, 2 res, 35% movement speed"), click it, or show a picture of an item you like (the camera button, Ctrl+V, or drop a file). What the picture shows appears as small signs: take away what you don't need with ×, make it weaker or stronger with a click on the tier; weak modifiers are read too, but left out until you click them.
+
+The adviser then shows in pictures what to use now, how likely it is to work, what to do when it misses, the way after that, and everything you need on average with today's prices. After each step press Alt+C on the item again: the window says what the step brought, whether you wanted it and what you spent so far, and the advice changes with it. "Other ways and cheaper wishes" unfolds more than one way: the cheapest, one with fewer clicks, one that keeps the item you have, other good things to use now, and what it would cost to want a little less. Point at any picture to read more. Up to six wishes work. Ctrl+Alt+A shows and hides it.
+
+The item itself gets a frame in your bag, stash tab or the crafting place of the Currency tab, with the next orb and its chance on the corner, and a green tick when it is finished. The frame goes when the item is moved or covered, and comes back when it is there again. "Frame on the item I craft" in the tray menu turns it off.
+
+The two small sheets at the top switch between one item and several. With several, each Alt+C adds an item with its own wishes, way and frame, and "All" shows the next step of each and one list of what they need together.
+
+The adviser works only in friendly places: your hideout, towns, the Well of Souls, the Vaal Ruins and the like. When you enter any other area it closes, and the process that does its arithmetic ends, so all its memory is free; your items and wishes are remembered.
+
+It weighs orbs, omens, Essences, Alloys, Abyssal bones, Forgemarks, Bloodvials, Fluxes, the Fracturing Orb and new bases against each other for every state the item can be in, by the rules in the game's own texts. The game does not publish how often each modifier comes; those odds are what players measured (poe2db.tw), and the window says so where only estimates exist. Costs are averages: bad luck costs more. In simulated crafting the real averages were within about 15% of what it promised. It does not count catalysts with the Omen of Catalysing Exaltation, corrupting or sanctifying.
 
 **Stash.** Open a special stash tab and every slot shows what the stack is worth. Point at a slot and the numbers under the game's own box make way, while a box beside the stash shows the price of one and what the item does. Empty slots get a blue frame and in blue the price of one, so you see what you do not own yet ("Mark items I don't own" in the tray menu turns it off). The bar under the tab shows the total, with buttons for Divine, Exalted and Chaos. The numbers change only when something in the tab changes, or when new prices arrive.
 
@@ -20,7 +34,7 @@ It knows these tabs: Currency, Essences, Delirium, Breach, Ritual, Expedition, A
 
 The tracker updates a tab when you open it. It leaves out the guild stash, items without a price, and tabs that are not on the list above. Two tabs of the same kind look alike to it, so keep one of each kind. It files everything under the league picked in the tray menu.
 
-**Crystals.** Each temple run uses 6 Energised Crystals. The overlay reads the counter under Run Temple whenever the console is open and keeps a small line at the bottom of the screen: crystals, temple runs left, and how many more the next run needs. Crystals you pick up in maps are counted the next time you open the console.
+**Crystals.** Each temple run uses 6 Energised Crystals. Atziri's Soul Core beside the minimap carries the number of runs you have, and the ring around it fills with every crystal for the next one. Without a run the core is dark; the ring turns green when you can hold no more crystals. The overlay reads the counter and the large button whenever the Temple Console is open: a run that is paid for and waits counts as one try until you enter the temple. In maps it watches the Vaal Beacons on the game's own map, small or large, and adds a crystal when the golden triangle beside you turns grey. A crystal a tablet gives on top cannot be seen there; the next look at the console puts that right. The ring goes away while the world map or another large panel, the bag or a stash is open or the mouse is near; "Temple tries in the ring by the minimap" in the tray menu turns it off.
 
 **Reliquary Vault.** In the Temple Console, point at an Ancient Reliquary Vault. The unique it holds appears at the top left with its picture and the price of a normal copy that is not corrupted. The last three stay in view, so you can compare. Windows' own text reader reads the box; it works offline.
 
@@ -28,7 +42,7 @@ The tracker updates a tab when you open it. It leaves out the guild stash, items
 
 **What am I missing.** Ctrl+Alt+M lists the missing bonuses of all acts at once, for the character you played last. Passive points come from the log file the game writes (`logs/Client.txt`). That file does not mention buffs, so for those it uses the areas you never entered and what your campaign maps showed.
 
-**Temple.** Open the Temple Console and the whole proposed path appears on the board as small circles, with the icon of each room and its number. Gold circles are the cards to place now. Smaller ones come later and depend on the cards you draw. The proposal stays the same while you place its cards. It is worked out again after a map changed the temple, or if you place something else. "Open planner" opens the full planner over the game, where you pick the strategy and enter your Atlas points once.
+**Temple.** Open the Temple Console and the whole proposed path appears on the board as small circles, with the icon of each room and its number. Red circles are the cards to place now. Smaller white ones come later and depend on the cards you draw. The proposal stays the same while you place its cards. It is worked out again after a map changed the temple, or if you place something else. "Open planner" opens the full planner over the game, where you pick the strategy and enter your Atlas points once.
 
 ## Install and run
 
@@ -40,9 +54,12 @@ It needs 64-bit Windows 10 (version 2004) or 11, and the game in windowed or bor
 
 | Keys (only while the game is in front) | |
 |---|---|
-| Ctrl+Alt+G | cheat sheet |
+| Ctrl+Alt+G | cheat sheet: what helps right here |
 | Ctrl+Alt+F | cheat sheet, ready to type |
-| Ctrl+C on an item | explain it |
+| Alt+E or Ctrl+C on an item | what it costs |
+| Ctrl+Alt+P | prices: your own list and the search |
+| Alt+C or Ctrl+Alt+C on an item | crafting adviser for that item; again after every step |
+| Ctrl+Alt+A | show or hide the crafting adviser |
 | Ctrl+Alt+U | next currency |
 | Ctrl+Alt+H | show or hide the slot prices |
 | Ctrl+Alt+T | temple planner |
@@ -50,18 +67,18 @@ It needs 64-bit Windows 10 (version 2004) or 11, and the game in windowed or bor
 | Ctrl+Alt+R | read the temple again from nothing (also the Refresh button) |
 | Ctrl+Alt+M | missing passive points and buffs |
 
-"One key for the cheat sheet" in the tray menu adds F1 to F11 as a second way to open it. Esc closes it. The ?, the item card and the area line can each be turned off there.
+"One key for it" in the tray menu of the cheat sheet adds F1 to F11 as a second way to open it. Esc clears the search first, then closes the sheet. The small ? at its bottom lists all keys.
 
 ## How current it is
 
 - Prices come from poe.ninja every 10 minutes, for the league you picked.
-- The facts are read from the game's own files, version 1.0.1. The line at the bottom of the sheet says which version they are from, and turns orange when your game is newer.
+- The facts are read from the game's own files, version 1.0.1. The line at the bottom of the sheet says which version they are from, and turns light red when your game is newer.
 - What the files do not say, such as where a boss key comes from, was checked against at least two player sources for 1.0 and 1.0.1. The list of supplies in the campaign has only one source.
 - How to renew the facts after a patch is under "After a patch".
 
 ## What the marks mean
 
-- An orange total with `≥`: some slots are covered, unreadable or have no price, so the real total is higher. Covered slots are counted once the tooltip is gone.
+- A light red total with `≥`: some slots are covered, unreadable or have no price, so the real total is higher. Covered slots are counted once the tooltip is gone.
 - `–` on a slot: poe.ninja has no price for it.
 - The bar shows the league and the time of the prices. They are renewed every 10 minutes.
 
@@ -69,13 +86,14 @@ It needs 64-bit Windows 10 (version 2004) or 11, and the game in windowed or bor
 
 - It takes a picture of the screen while the game is in front. Pictures stay in memory and are never saved or sent.
 - It reads the game's log. It looks only at the lines about the game's version, areas, levels and passive points, skips chat, and sends nothing of it anywhere.
-- It looks at the clipboard only when something is copied while the game is in front, and only uses a text that begins like an item of the game. "Explain items I copy" in the tray menu turns this off.
 - The overlay is left out of screen shares and recordings. "Visible in screen share" in the tray menu changes that; share the whole screen then, because sharing only the game window never includes other windows.
-- It does not read the game's memory, open the game process, change game files, or send keys or clicks to the game.
+- It looks at what you copy only while the game is in front, and only keeps the text of an item. (Ctrl+C and Ctrl+Alt+C are the game's own keys for copying the item under the mouse.) With "Prices of what I copy" turned off it looks only while Ctrl and Alt are held down. Pictures you give the adviser are read on your PC by Windows' own text reader and not kept.
+- It does not read the game's memory, open the game process, change game files, or click in the game. It presses a key in one case only: when you press Alt+E or Alt+C, it presses the game's own Ctrl+C once, so that the game copies the item under the mouse. "Price of the item under the mouse" in the tray menu turns that off.
 - It needs no login and no administrator rights, and opens no port.
 - There is no telemetry: nothing about you, your stash or your use of the app is collected or sent.
-- It contacts two places only: `poe.ninja` for prices, and this GitHub repository to see if there is a newer version. The temple planner has no internet access. The trade site is opened by your browser, and only when you click the button for it.
+- It contacts three places only: `poe.ninja` for prices and the pictures of items, the public trade search of `pathofexile.com` when you ask what an item costs (the item's modifiers are in the question, nothing about you; no login, and never faster than the site allows), and this GitHub repository to see if there is a newer version. The trade search is not an official interface for programs: Grinding Gear Games may change or close it. The temple planner has no internet access.
 - As with any web request, those sites see your IP address.
+- The list of items you looked up is in a file on your PC.
 - The tracker keeps item names, amounts and values in a file on your PC, never pictures. "Keep stash history" in the tray menu turns it off.
 - Settings, the stash history and the last prices are in `%LOCALAPPDATA%\poe2-stash-overlay`. Delete that folder to reset.
 
@@ -102,7 +120,7 @@ Start the game once so that its log names the new version, then:
     npm install --prefix . --ignore-scripts pathofexile-dat
     node update_sheet.mjs "D:/SteamLibrary/steamapps/common/Path of Exile 2"
 
-It needs Node.js 22 or newer and takes a few seconds. It reads the game's files and the public item lists of pathofexile.com, and writes `data/sheet.json.gz`. The advice is plain text in `data/guide.txt`; the first lines there explain how it is written. Run the tests afterwards: they notice pages that lost their data.
+It needs Node.js 22 or newer and takes about a minute. It reads the game's files, the public item lists of pathofexile.com and the measured odds on poe2db.tw, and writes `data/sheet.json.gz`. The advice is plain text in `data/guide.txt`; the first lines there explain how it is written. Run the tests afterwards: they notice pages that lost their data.
 
 ## Make a release
 
@@ -120,11 +138,16 @@ GitHub builds the package from the source, tells it which repository it came fro
 | `overlay.py` | The app: overlay windows, tray, shortcuts |
 | `watcher.py` | Looks at the screen and reports what is open |
 | `reader.py` | Finds the tab and reads the stack sizes |
-| `sheet.py`, `sheet_view.py` | The cheat sheet: its pages and search, and its windows |
-| `itemcheck.py` | Reads a copied item, finds its tiers and dangers, and makes the trade search |
+| `sheet.py`, `sheet_view.py` | The cheat sheet: its pages and search, and its window |
+| `crafting.py`, `craft_worker.py` | The crafting adviser: the odds, the cheapest way, and its words; it runs in a process of its own |
+| `market.py`, `price_view.py` | What a single item costs, and the window for it |
+| `board.py` | What the windows with pictures share |
+| `itemtext.py` | Reads copied items, pictures and wishes in plain words |
+| `craft_view.py` | The adviser's window and the frame on the item |
+| `spot.py` | Finds the item under the mouse in the bag or stash |
 | `look.py` | Colours, letters and the see-through window all parts share |
 | `history.py` | Reads passive points, visited areas and the current area from the game's log |
-| `crystals.py` | Reads the console's crystal counter |
+| `crystals.py` | Counts the tries at the temple: the console's counter and button, and the beacons on the game's map |
 | `uniques.py` | Reads which unique a Reliquary Vault holds |
 | `mapreader.py` | Finds the bonus symbols on the campaign map |
 | `screen.py` | The Windows calls: screen picture, game window, shortcuts |
@@ -133,14 +156,18 @@ GitHub builds the package from the source, tells it which repository it came fro
 | `update.py` | Looks for a newer version in this repository |
 | `temple.py`, `temple_bridge.js`, `temple_skin.css` | Run the temple planner and pass it the screen picture |
 | `temple/` | [a-temple-solver](https://github.com/HonorCodes/a-temple-solver) by HonorCodes, commit `2e22ff1`, with one placement rule added in `engine.mjs`, MPL-2.0 (`temple/LICENSE`) |
+| `data/core.png` | The picture of the temple runs: the game's own Atziri's Soul Core |
 | `data/guide.txt` | The pages and the advice of the cheat sheet, as plain text |
 | `data/sheet.json.gz` | The facts of the cheat sheet, made from the game's files |
 | `data/` | Also slot positions, the list of campaign bonuses, and small pictures of what it has to recognise |
 | `tests/` | `python -m unittest discover tests` (the tests that need screen pictures are skipped without them) |
 | `tools/update_sheet.mjs`, `tools/gamedata.mjs` | Run after every patch: renews the facts of the cheat sheet |
-| `tools/update_icons.py` | Run after a new league adds items |
+| `tools/update_icons.py`, `tools/update_craft_icons.py` | Run after a new league adds items |
+| `tests/craft_simulator.py` | Rolls items by the adviser's advice to check its promises |
 | `tools/update_layouts.mjs` | Run if a patch moves the stash slots |
 | `tools/update_about.mjs` | Run if a patch changes what the items do |
 | `tools/update_glyphs.py` | Run if a patch changes the lettering |
 | `tools/update_map.mjs`, `tools/update_map_icons.py` | Run if a patch changes the map symbols |
+| `tools/update_marks.py` | Run if a patch changes the beacons on the game's map or the plaque of its large panels |
 | `tools/build.py`, `tools/package/` | Build the package |
+| `blood/` | The same overlay written anew in the language [Blood](https://blood-lang.org). Its tests pass, but it has not been tried over the game yet, and the package does not contain it. `blood/AGENTS.md` says how to build it |

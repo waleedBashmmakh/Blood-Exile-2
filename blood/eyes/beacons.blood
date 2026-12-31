@@ -1,0 +1,488 @@
+/// The Vaal Beacons on the game's own map, and the golden plaque of a panel over the whole screen (crystals.py).
+///
+/// In maps nothing on the screen tells how many crystals there are, but on the game's own map the golden triangle of a
+/// Vaal Beacon turns grey the moment its crystal is taken.
+namespace eyes
+
+priv const ICON: f64 = 24.444444444444443       // 22 / 0.9: how large the game draws an icon, in the units of reader.blood
+priv const CORNER: (f64, f64) = (211.1, 210.0)  // where the player stands on the small map, from the right and from the top
+priv const WHOLE: f64 = 775.6                   // the same on the large one, from the top
+priv const THERE: f64 = 0.80                    // a real icon has more than 0.81, anything else on the map less than 0.77
+
+/// Which of the game's two maps.
+@derive(Copy, Eq, Show)
+pub enum Where { Corner, Whole }
+
+/// How far from the player a beacon is that can be used.
+priv fn _reach_of(w: Where) -> f64 {
+    match w {
+        .Corner => 80.0,
+        .Whole => 150.0,
+    }
+}
+
+/// The marks of data/marks.npz, and what was made of them for the sizes in use.
+priv struct Marks {
+    beacon: Vec<u8>,            // two icons of 64 x 64, red, green, blue and opacity: with the crystal and without
+    plaque: Vec<u8>,            // both ends of the golden plaque, 75 x 56 each
+    searches: Vec<Search>,
+    plaques: Vec<Plaque>,
+}
+
+priv fn marks_new(raw: [u8]) -> Marks fails { BadData } {
+    let z = _npz(raw)?
+    let beacon = _take(mut z, "beacon", "|u1")?
+    let plaque = _take(mut z, "plaque", "|u1")?
+    if beacon.bytes.len() != 2 * 64 * 64 * 4 || plaque.bytes.len() != 2 * 56 * 75 { fail BadData { what: "marks.npz has other sizes" } }
+    Marks { beacon: std.mem.take(mut beacon.bytes), plaque: std.mem.take(mut plaque.bytes), searches: [], plaques: [] }
+}
+
+/// What to look for in a picture of one size, with room to do it in.
+priv struct Search {
+    size: u64,                  // of an icon
+    wide: u64, tall: u64,       // of the picture
+    mask: Vec<f32>,             // the pixels of an icon that count
+    count: f32,                 // three times how many
+    grid: Grid,
+    looks: Vec<Spectrum>,       // of the icon with its crystal: red, green, blue; of the one without; and of the mask
+    red: Channel, green: Channel, blue: Channel, all: Channel,          // the last one holds the squares of all three
+    sums: Pair, squares: Pair, gold: Pair, plain: Pair,                 // eight columns of each answer
+    scores: Vec<f32>,
+}
+
+/// One colour of the picture and its transform. Both are used again for the answers.
+priv struct Channel { plane: Vec<f32>, spectrum: Spectrum }
+
+priv struct Pair { re: Vec<f32>, im: Vec<f32> }
+
+priv fn _search(m: Marks, size: u64, wide: u64, tall: u64) -> Search {
+    let grid = grid_new(_smooth(wide), _smooth(tall))
+    let icons = [_resize_rgba(m.beacon.view_of()[i * 16384..(i + 1) * 16384], 64, 64, size, size, .Lanczos) for i in 0..2]
+    let n = size * size
+    let mask = [if icons[0][i * 4 + 3] > 190 && icons[1][i * 4 + 3] > 190 { 1.0f32 } else { 0.0f32 } for i in 0..n]
+    let on: f64 = 0.0
+    for v in mask { on += v.to_f64() }
+    let stride = _eights(size)
+    let empty: Vec<f32> = Vec.filled(stride * stride, 0.0)
+    let looks: Vec<Spectrum> = []
+    for a in icons {
+        let sum: f64 = 0.0
+        for i in 0..n * 3 { sum += a[i / 3 * 4 + i % 3].to_f64() * mask[i / 3].to_f64() }
+        let mean = sum / (3.0 * on)
+        let power: f64 = 0.0
+        for i in 0..n * 3 {
+            let v = (a[i / 3 * 4 + i % 3].to_f64() - mean) * mask[i / 3].to_f64()
+            power += v * v
+        }
+        for c in 0..3 {
+            let t: Vec<f32> = Vec.filled(stride * stride, 0.0)
+            for i in 0..n { t[i / size * stride + i % size] = ((a[i * 4 + c].to_f64() - mean) * mask[i].to_f64() / power.sqrt()).to_f32() }
+            looks.push(_look_for(mut grid, t, empty, stride))
+        }
+    }
+    let t: Vec<f32> = Vec.filled(stride * stride, 0.0)
+    for i in 0..n { t[i / size * stride + i % size] = mask[i] }
+    looks.push(_look_for(mut grid, t, empty, stride))
+    Search {
+        size, wide, tall, mask, count: (3.0 * on).to_f32(), looks,
+        red: _channel(grid, wide, tall), green: _channel(grid, wide, tall),
+        blue: _channel(grid, wide, tall), all: _channel(grid, wide, tall),
+        sums: _pair(grid), squares: _pair(grid), gold: _pair(grid), plain: _pair(grid),
+        scores: Vec.filled(_eights(wide) * _eights(tall), 0.0),
+        grid,
+    }
+}
+
+priv fn _channel(g: Grid, wide: u64, tall: u64) -> Channel {
+    Channel { plane: Vec.filled(_eights(wide) * _eights(tall), 0.0), spectrum: spectrum_new(g) }
+}
+
+priv fn _pair(g: Grid) -> Pair { Pair { re: Vec.filled(g.high * 8, 0.0), im: Vec.filled(g.high * 8, 0.0) } }
+
+/// The transform of a small picture, ready to be multiplied with that of a large one to find it there.
+priv fn _look_for(mut g: Grid, small: [f32], empty: [f32], stride: u64) -> Spectrum {
+    let (s, none) = (spectrum_new(g), spectrum_new(g))
+    _rows_in(mut g, small, empty, stride, stride, mut s, mut none)
+    let k = std.simd.f32x8.splat(_unit(g))
+    for b in 0..g.blocks {
+        let start = b * g.high * 8
+        let first = _column(g.down, s, start, mut g.ar, mut g.ai, mut g.br, mut g.bi)
+        for y in 0..g.h {
+            let (re, im) = if first { (_at(g.ar, y), _at(g.ai, y)) } else { (_at(g.br, y), _at(g.bi, y)) }
+            std.simd.f32x8.store_slice(re * k, mut s.re, start + y * 8)
+            std.simd.f32x8.store_slice(-(im * k), mut s.im, start + y * 8)
+        }
+    }
+    s
+}
+
+/// A beacon on a piece of the game's picture.
+@derive(Copy, Eq, Show)
+pub struct Beacon { pub score: f64, pub full: bool, pub x: f64, pub y: f64 }
+
+/// The beacons on a piece of the game's picture, and whether their crystal is still there.
+pub fn Eyes.beacons(mut e: Eyes, part: Picture, s: f64) -> Vec<Beacon> {
+    let size = std.num.max(8, _round(ICON * s)).to_u64()
+    if std.num.min(part.width, part.height) <= size { return [] }
+    let at = _search_at(mut e.marks, size, part.width, part.height)
+    _beacons(mut e.marks.searches[at], part)
+}
+
+/// Where the search for this size is, made anew if need be. A few are kept, like in Python.
+priv fn _search_at(mut m: Marks, size: u64, wide: u64, tall: u64) -> u64 {
+    for i in 0..m.searches.len() {
+        if m.searches[i].size == size && m.searches[i].wide == wide && m.searches[i].tall == tall { return i }
+    }
+    if m.searches.len() >= 3 { m.searches.clear() }
+    let s = _search(m, size, wide, tall)
+    m.searches.push(move s)
+    m.searches.len() - 1
+}
+
+priv const MIDDLE: f32 = 64.0       // taken off every colour first: it changes no result, but small numbers lose less
+
+/// The colours of a picture in three planes, and their squares together in a fourth.
+@overflow(wrap)
+priv fn _planes(img: Picture, stride: u64, mut r: [f32], mut g: [f32], mut b: [f32], mut all: [f32]) {
+    let middle = std.simd.f32x8.splat(MIDDLE)
+    for y in 0..img.height {
+        let x: u64 = 0
+        if img.order == .Bgra {
+            let row = img.bytes[y * img.stride..y * img.stride + img.width * 4]
+            while x + 8 <= img.width {
+                let v = std.simd.u32x8.load(row, x * 4)
+                let low = std.simd.u32x8.splat(255)
+                let vb = _floats(v & low) - middle
+                let vg = _floats((v >> std.simd.u32x8.splat(8)) & low) - middle
+                let vr = _floats((v >> std.simd.u32x8.splat(16)) & low) - middle
+                let i = y * stride + x
+                std.simd.f32x8.store_slice(vr, mut r, i)
+                std.simd.f32x8.store_slice(vg, mut g, i)
+                std.simd.f32x8.store_slice(vb, mut b, i)
+                std.simd.f32x8.store_slice(vr * vr + vg * vg + vb * vb, mut all, i)
+                x += 8
+            }
+        } else {
+            let row = img.bytes[y * img.stride..y * img.stride + img.width * 3]
+            while x + 16 <= img.width {
+                let (pr, pg, pb) = _sixteen(row, x * 3)
+                for from_ in [0u64, 8] {
+                    let (vr, vg, vb) = (_half(pr, from_) - middle, _half(pg, from_) - middle, _half(pb, from_) - middle)
+                    let i = y * stride + x + from_
+                    std.simd.f32x8.store_slice(vr, mut r, i)
+                    std.simd.f32x8.store_slice(vg, mut g, i)
+                    std.simd.f32x8.store_slice(vb, mut b, i)
+                    std.simd.f32x8.store_slice(vr * vr + vg * vg + vb * vb, mut all, i)
+                }
+                x += 16
+            }
+        }
+        while x < img.width {
+            let (pr, pg, pb) = img.at(x, y)
+            let i = y * stride + x
+            r[i] = pr.to_f32() - MIDDLE
+            g[i] = pg.to_f32() - MIDDLE
+            b[i] = pb.to_f32() - MIDDLE
+            all[i] = r[i] * r[i] + g[i] * g[i] + b[i] * b[i]
+            x += 1
+        }
+        while x < stride {              // the rest of the row in memory
+            let i = y * stride + x
+            r[i] = 0.0
+            g[i] = 0.0
+            b[i] = 0.0
+            all[i] = 0.0
+            x += 1
+        }
+    }
+    let rest = img.height * stride
+    let end = _eights(img.height) * stride
+    _clear(mut r, rest, end)
+    _clear(mut g, rest, end)
+    _clear(mut b, rest, end)
+    _clear(mut all, rest, end)
+}
+
+/// Adds the product of eight columns of a picture, just transformed, and the same columns of what it is searched for.
+@inline(always)
+@overflow(wrap)
+priv fn _multiply(re: [f32], im: [f32], look: Spectrum, start: u64, h: u64, fresh: bool, mut to: Pair) {
+    let (lr, li) = (look.re.view_of()[start..start + h * 8], look.im.view_of()[start..start + h * 8])
+    for y in 0..h {
+        let (ar, ai, br, bi) = (_at(re, y), _at(im, y), _at(lr, y), _at(li, y))
+        let (r, i) = (std.simd.f32x8.fma(ar, br, -(ai * bi)), std.simd.f32x8.fma(ar, bi, ai * br))
+        if fresh {
+            _put(r, mut to.re, y)
+            _put(i, mut to.im, y)
+        } else {
+            _put(_at(to.re, y) + r, mut to.re, y)
+            _put(_at(to.im, y) + i, mut to.im, y)
+        }
+    }
+}
+
+/// Eight columns of an answer on their way back; the first `rows` numbers of each are kept in the spectrum.
+@overflow(wrap)
+priv fn _back(mut g: Grid, p: Pair, start: u64, rows: u64, mut s: Spectrum) {
+    if fft_run(g.down, p.im, p.re, mut g.ai, mut g.ar, mut g.bi, mut g.br) {
+        _keep(g.ar, g.ai, start, rows, mut s)
+    } else {
+        _keep(g.br, g.bi, start, rows, mut s)
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn _keep(re: [f32], im: [f32], start: u64, rows: u64, mut s: Spectrum) {
+    for y in 0..rows {
+        std.simd.f32x8.store_slice(_at(re, y), mut s.re, start + y * 8)
+        std.simd.f32x8.store_slice(_at(im, y), mut s.im, start + y * 8)
+    }
+}
+
+/// One colour of eight columns: forward, and into both matches and the sums.
+@inline
+priv fn _colour(mut g: Grid, s: Spectrum, looks: [Spectrum], c: u64, start: u64, mut sums: Pair, mut gold: Pair, mut plain: Pair) {
+    let h = g.h
+    if _column(g.down, s, start, mut g.ar, mut g.ai, mut g.br, mut g.bi) {
+        _multiply(g.ar, g.ai, looks[6], start, h, c == 0, mut sums)
+        _multiply(g.ar, g.ai, looks[c], start, h, c == 0, mut gold)
+        _multiply(g.ar, g.ai, looks[3 + c], start, h, c == 0, mut plain)
+    } else {
+        _multiply(g.br, g.bi, looks[6], start, h, c == 0, mut sums)
+        _multiply(g.br, g.bi, looks[c], start, h, c == 0, mut gold)
+        _multiply(g.br, g.bi, looks[3 + c], start, h, c == 0, mut plain)
+    }
+}
+
+@overflow(wrap)
+priv fn _beacons(mut s: Search, part: Picture) -> Vec<Beacon> {
+    let stride = _eights(part.width)
+    let (wide, tall) = (part.width - s.size + 1, part.height - s.size + 1)          // where an icon can lie
+    let rows = _eights(part.height)
+    let kept = _eights(tall)
+    _planes(part, stride, mut s.red.plane, mut s.green.plane, mut s.blue.plane, mut s.all.plane)
+    _rows_in(mut s.grid, s.red.plane, s.green.plane, stride, rows, mut s.red.spectrum, mut s.green.spectrum)
+    _rows_in(mut s.grid, s.blue.plane, s.all.plane, stride, rows, mut s.blue.spectrum, mut s.all.spectrum)
+    for b in 0..s.grid.blocks {
+        let start = b * s.grid.high * 8
+        _colour(mut s.grid, s.red.spectrum, s.looks, 0, start, mut s.sums, mut s.gold, mut s.plain)
+        _colour(mut s.grid, s.green.spectrum, s.looks, 1, start, mut s.sums, mut s.gold, mut s.plain)
+        _colour(mut s.grid, s.blue.spectrum, s.looks, 2, start, mut s.sums, mut s.gold, mut s.plain)
+        let h = s.grid.h
+        if _column(s.grid.down, s.all.spectrum, start, mut s.grid.ar, mut s.grid.ai, mut s.grid.br, mut s.grid.bi) {
+            _multiply(s.grid.ar, s.grid.ai, s.looks[6], start, h, true, mut s.squares)
+        } else {
+            _multiply(s.grid.br, s.grid.bi, s.looks[6], start, h, true, mut s.squares)
+        }
+        // the transforms of the picture are not needed any more: the answers take their room
+        _back(mut s.grid, s.sums, start, kept, mut s.red.spectrum)
+        _back(mut s.grid, s.squares, start, kept, mut s.green.spectrum)
+        _back(mut s.grid, s.gold, start, kept, mut s.blue.spectrum)
+        _back(mut s.grid, s.plain, start, kept, mut s.all.spectrum)
+    }
+    _rows_out(mut s.grid, s.red.spectrum, s.green.spectrum, mut s.red.plane, mut s.green.plane, stride, kept)
+    _rows_out(mut s.grid, s.blue.spectrum, s.all.spectrum, mut s.blue.plane, mut s.all.plane, stride, kept)
+    _score(s.red.plane, s.green.plane, s.blue.plane, s.all.plane, s.count, stride * kept, mut s.scores)
+    for y in 0..tall {
+        for x in wide..stride { s.scores[y * stride + x] = -1.0 }
+    }
+    let found: Vec<Beacon> = []
+    while found.len() < 6 {
+        let (best, x, y) = _peak(s.scores, stride, tall)
+        if best < 0.80f32 { break }     // THERE
+        found.push(Beacon { score: best.to_f64(), full: _golden(part, s, x, y), x: x.to_f64() + s.size.to_f64() / 2.0, y: y.to_f64() + s.size.to_f64() / 2.0 })
+        _blot(mut s.scores, stride, tall, x, y, s.size / 2)
+    }
+    found
+}
+
+/// The highest number of a plane and where it stands, the first one if there are several.
+@overflow(wrap)
+priv fn _peak(a: [f32], stride: u64, tall: u64) -> (f32, u64, u64) {
+    let (best, bx, by) = (std.f32.NEG_INFINITY, 0u64, 0u64)
+    for y in 0..tall {
+        let row = a[y * stride..(y + 1) * stride]
+        let top = std.simd.f32x8.splat(std.f32.NEG_INFINITY)
+        let x: u64 = 0
+        while x + 8 <= stride {
+            top = std.simd.f32x8.max(std.simd.f32x8.load_slice(row, x), top)
+            x += 8
+        }
+        let most = std.simd.f32x8.reduce_max(top)
+        if most > best {
+            best = most
+            by = y
+            bx = 0
+            while row[bx] != most { bx += 1 }
+        }
+    }
+    (best, bx, by)
+}
+
+/// Makes sure that a place and its surroundings are not found again.
+priv fn _blot(mut a: [f32], stride: u64, tall: u64, x: u64, y: u64, around: u64) {
+    for yy in y - std.num.min(y, around)..std.num.min(y + around + 1, tall) {
+        for xx in x - std.num.min(x, around)..std.num.min(x + around + 1, stride) { a[yy * stride + xx] = -1.0 }
+    }
+}
+
+/// Whether the triangle is golden: more red than blue.
+priv fn _golden(part: Picture, s: Search, x: u64, y: u64) -> bool {
+    let (sum, on): (f32, f32) = (0.0, 0.0)
+    for yy in 0..s.size {
+        for xx in 0..s.size {
+            if s.mask[yy * s.size + xx] > 0.0 {
+                let (r, _, b) = part.at(x + xx, y + yy)
+                sum += r.to_f32() - b.to_f32()
+                on += 1.0
+            }
+        }
+    }
+    sum / on > 32.0
+}
+
+/// How well each place matches the better of both icons.
+@overflow(wrap)
+priv fn _score(sums: [f32], squares: [f32], gold: [f32], plain: [f32], n: f32, end: u64, mut to: [f32]) {
+    let share = std.simd.f32x8.splat(1.0 / n)
+    let least = std.simd.f32x8.splat(25.0 * n)
+    let i: u64 = 0
+    while i < end {
+        let sum = std.simd.f32x8.load_slice(sums, i)
+        let spread = std.simd.f32x8.load_slice(squares, i) - sum * sum * share
+        let match_ = std.simd.f32x8.max(std.simd.f32x8.load_slice(gold, i), std.simd.f32x8.load_slice(plain, i))
+        std.simd.f32x8.store_slice(match_ / std.simd.f32x8.sqrt(std.simd.f32x8.max(spread, least)), mut to, i)
+        i += 8
+    }
+}
+
+/// Which map the last golden beacon was seen on, when, and where from the player.
+@derive(Copy)
+priv struct Gold { when: f64, on: Where, x: f64, y: f64 }
+
+/// Watches the beacon beside the player: golden first, and grey a moment later, means one crystal more.
+pub struct Beacons {
+    priv gold: Option<Gold> = .None,        // the last look at one that still has its crystal
+    priv times: u64 = 0,
+    priv grey: u64 = 0,
+}
+
+pub fn Beacons.new() -> Beacons { Beacons {} }
+
+/// grab(x, y, wide, tall): that piece of the game's picture, or .None. Returns how many crystals were won.
+pub fn Beacons.look(mut b: Beacons, mut e: Eyes, grab: (i64, i64, i64, i64) -> Option<Shot>, w: u64, h: u64, now: f64) -> u64 {
+    let s = scale_for(h)
+    let (wide, tall) = (w.to_i64(), h.to_i64())
+    for on in [Where.Corner, Where.Whole] {
+        let (cx, cy) = match on {
+            .Corner => (w.to_f64() - CORNER.0 * s, CORNER.1 * s),
+            .Whole => (w.to_f64() / 2.0, WHOLE * s),
+        }
+        let r = _reach_of(on) * s
+        let half = _round(r + ICON * s / 2.0)
+        let (left, top) = (std.num.max(0, _round(cx) - half), std.num.max(0, _round(cy) - half))
+        let near: Vec<Beacon> = []
+        if grab(left, top, std.num.min(2 * half, wide - left), std.num.min(2 * half, tall - top)) is .Some(part) {
+            for f in e.beacons(part.picture(), s) {
+                let (x, y) = (left.to_f64() + f.x - cx, top.to_f64() + f.y - cy)
+                if std.f64.hypot(x, y) <= r { near.push(Beacon { x, y, ..f }) }
+            }
+        }
+        if near.len() > 0 { return _follow(mut b, on, near, s, now) }
+    }
+    0
+}
+
+priv fn _follow(mut b: Beacons, on: Where, near: [Beacon], s: f64, now: f64) -> u64 {
+    let closest: Option<Beacon> = .None
+    let away: f64 = 0.0
+    for n in near {
+        let d = std.f64.hypot(n.x, n.y)
+        if n.full && (closest.is_none() || d < away) {
+            closest = .Some(n)
+            away = d
+        }
+    }
+    if closest is .Some(c) {
+        let again = if b.gold is .Some(g) { now - g.when < 10.0 } else { false }
+        b.times = if again { b.times + 1 } else { 1 }
+        b.gold = .Some(Gold { when: now, on, x: c.x, y: c.y })
+        b.grey = 0
+        return 0
+    }
+    let .Some(g) = b.gold else { return 0 }
+    if b.times < 2 || now - g.when > 10.0 { return 0 }
+    // the player goes on running, but another beacon would be farther away; the two maps differ in scale
+    let far = (40.0 + 90.0 * (now - g.when)) * s
+    if g.on == on && near.all({ n => std.f64.hypot(n.x - g.x, n.y - g.y) > far }) { return 0 }
+    b.grey += if near.any({ n => n.score > 0.88 }) { 2 } else { 1 }
+    if b.grey < 2 { return 0 }
+    b.gold = .None
+    b.times = 0
+    b.grey = 0
+    1
+}
+
+// ---------- a panel over the whole screen ----------
+/// Both ends of the golden plaque at one scale, less their mean.
+priv struct Plaque { s: f64, wide: u64, tall: u64, t: Vec<f64> }
+
+priv fn _plaque(mut m: Marks, s: f64) -> u64 {
+    for i in 0..m.plaques.len() { if m.plaques[i].s == s { return i } }
+    let k = s / 0.9
+    let (wide, tall) = (_round(75.0 * k).to_u64(), _round(56.0 * k).to_u64())
+    let t: Vec<f64> = []
+    for i in 0..2 {
+        let end = _resize(m.plaque.view_of()[i * 4200..(i + 1) * 4200], 75, 56, 1, wide, tall, if k < 1.0 { .Box } else { .Bicubic }, .None)
+        for v in end { t.push(v.to_f64()) }
+    }
+    let mean = t.fold(0.0, { a, b => a + b }) / t.len().to_f64()
+    let power = t.fold(0.0, { a, b => a + (b - mean) * (b - mean) }).sqrt()
+    for i in 0..t.len() { t[i] = (t[i] - mean) / power }
+    if m.plaques.len() >= 4 { m.plaques.clear() }
+    m.plaques.push(Plaque { s, wide, tall, t })
+    m.plaques.len() - 1
+}
+
+/// The part of the game's picture that panel_open() wants.
+pub fn panel_box(w: u64, s: f64) -> Area {
+    let k = s / 0.9
+    Area { x: _round(w.to_f64() / 2.0 - 190.0 * k), y: 0, w: _round(380.0 * k), h: _round(70.0 * k) }
+}
+
+/// g: brightness in panel_box(). Whether the golden plaque of a panel that fills the screen is there: the world map, the
+/// Temple Console and others. They cover the game's own map, and all that stands beside it.
+@overflow(wrap)
+pub fn Eyes.panel_open(mut e: Eyes, g: Luma, s: f64) -> bool {
+    if _too_small(s) { return false }
+    let i = _plaque(mut e.marks, s)
+    let p = e.marks.plaques[i]
+    let k = s / 0.9
+    let mid = g.width.to_f64() / 2.0
+    let n = p.wide * p.tall
+    let best: f64 = 0.0
+    for dy in -3i64..=3 {
+        for dx in -3i64..=3 {
+            let (y, a, b) = (_round(8.0 * k) + dy, _round(mid - 185.0 * k) + dx, _round(mid + 110.0 * k) + dx)
+            if y < 0 || a < 0 || b + p.wide.to_i64() > g.width.to_i64() || y + p.tall.to_i64() > g.height.to_i64() { continue }
+            let (sum, squares, match_) = (0.0f64, 0.0f64, 0.0f64)
+            for end in 0..2 {
+                let left = if end == 0 { a.to_u64() } else { b.to_u64() }
+                for r in 0..p.tall {
+                    let row = g.data.view_of()[(y.to_u64() + r) * g.width + left..(y.to_u64() + r) * g.width + left + p.wide]
+                    let t = p.t.view_of()[end * n + r * p.wide..end * n + (r + 1) * p.wide]
+                    for c in 0..p.wide {
+                        let v = row[c].to_f64()
+                        sum += v
+                        squares += v * v
+                        match_ += v * t[c]
+                    }
+                }
+            }
+            let spread = squares - sum * sum / (2 * n).to_f64()
+            best = std.f64.max(best, match_ / (spread + 1.0).sqrt())
+        }
+    }
+    best > 0.7
+}

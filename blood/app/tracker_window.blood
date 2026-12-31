@@ -1,0 +1,414 @@
+/// The stash tracker window: total, gain of this session, a chart, and what changed.
+///
+/// `show_now` works out everything it says; drawing only lays it out, for drawing can ask neither the clock nor the disk.
+namespace app.tracker
+
+pub const WIDE: f32 = 980.0
+pub const TALL: f32 = 760.0
+/// It cannot be made smaller than this.
+pub const LEAST_WIDE: f32 = 820.0
+pub const LEAST_TALL: f32 = 560.0
+/// Room for this many parts (`capacity`): a row of the longest list takes nine, and there are some 510 items.
+pub const NODES: u64 = 8192
+
+const RANGES: [str; 4] = ["Session", "24 hours", "7 days", "All"]
+
+@derive(Eq) pub enum Msg {
+    Close
+    Unit { unit: str }
+    /// which part of the time the chart shows
+    Range { at: u64 }
+    /// the list of what changed this session, or of all items
+    List { changed: bool }
+    New
+    /// the question whether to delete the history: ask it, and its two answers
+    Clear, Really, Never
+    /// the mouse over the chart, in points from its left side
+    Point { x: Option<f32> }
+    /// the window is dragged: the main program moves it
+    Drag { phase: app.Phase }
+}
+
+/// What the main program has to do for it.
+@derive(Eq, Show) pub enum Wish {
+    Nothing
+    /// call `show_now`
+    Again
+    Unit { unit: str }
+    /// `Tracker.new_session` and then `show_now`
+    NewSession
+    /// `Tracker.clear` and then `show_now`
+    Clear
+}
+
+/// How a text looks.
+@derive(Copy, Eq, Show) pub enum Ink { Bright, Text, Dim, Up, Down }
+
+/// One cell of a list.
+@derive(Eq, Show) pub struct Cell { pub text: str, pub ink: Ink }
+
+pub struct Window {
+    pub open: bool = false
+    pub range: u64 = 0
+    pub changed: bool = false
+    /// the question is asked
+    pub asks: bool = false
+    pub point: Option<f32> = .None
+    // what it says
+    pub league: str = ""
+    pub unit: str = "divine"
+    pub total: str = "–"
+    pub gain: Cell = Cell { text: "–", ink: .Text }
+    pub since: str = ""
+    pub moved: str = ""
+    /// (seconds since 1970, value) for the chart, and the player's clock at each: seconds east of UTC
+    pub line: Vec<(f64, f64)> = []
+    pub zones: Vec<i64> = []
+    pub times: Vec<str> = []
+    pub tabs: Vec<Vec<Cell>> = []
+    pub all: Vec<Vec<Cell>> = []
+    pub items: Vec<Vec<Cell>> = []
+    pub note: str = ""
+    pub left: str = ""
+}
+
+pub fn signed(v: f64) -> str { if v == 0.0 { "0" } else { "${if v > 0.0 { "+" } else { "−" }}${trade.show(.Some(v.abs()))}" } }
+
+pub fn ago(then: f64, now: f64) -> str {
+    let m = ((now - then) / 60.0).to_i64()
+    if m < 1 { "now" } else if m < 60 { "$m min ago" } else if m < 2880 { "${m / 60} h ago" } else { "${m / 1440} days ago" }
+}
+
+pub fn Window.on(mut w: Window, move m: Msg) -> Wish {
+    match move m {
+        .Close => { w.open = false; w.asks = false; .Nothing }
+        .Unit { unit } => .Unit { unit }
+        .Range { at } => { w.range = at; w.point = .None; .Again }
+        .List { changed } => { w.changed = changed; .Nothing }
+        .New => .NewSession
+        .Clear => { w.asks = true; .Nothing }
+        .Really => { w.asks = false; .Clear }
+        .Never => { w.asks = false; .Nothing }
+        .Point { x } => { w.point = x; .Nothing }
+        .Drag { phase: _ } => .Nothing
+    }
+}
+
+priv fn cell(text: str, ink: Ink) -> Cell { Cell { text: text.clone(), ink } }
+
+/// now: seconds since 1970. layouts: the special tabs there are.
+pub fn Window.show_now(mut w: Window, t: book.Tracker, league: str, unit: str, now: f64, layouts: [eyes.Layout]) needs { std.sys.Clock } {
+    w.league = league.clone()
+    w.unit = unit.clone()
+    let rate: f64 = 0.0
+    let ready = false
+    if t.rates is .Some(r) {
+        if t.price_league == Option.Some(league.clone()) {
+            ready = true
+            rate = app.hud.rate_of(r, unit)
+        }
+    }
+    let short = app.shop.short(unit)
+    let total = t.total(league) * rate
+    let gain = t.gain(league) * rate
+    let since: Option<f64> = match t.league(league) { .Some(d) => d.since, .None => .None }
+    w.total = if ready { trade.show(.Some(total)) } else { "–" }
+    w.gain = cell(if ready { signed(gain) } else { "–" }, if gain > 0.0 { .Up } else if gain < 0.0 { .Down } else { .Text })
+    w.since = match since { .Some(s) => if s != 0.0 { ", since ${app.hud.clock(s, zone(s), "%d %b %H:%M")}" } else { "" }, .None => "" }
+    let start = match w.range { 0 => since ?? 0.0, 1 => now - 86400.0, 2 => now - 604800.0, _ => 0.0 }
+    let line = t.line(league, unit, start)
+    if !line.is_empty() && ready { line.push((now, total)) }
+    let moved = if line.is_empty() { 0.0 } else { line[line.len() - 1].1 - line[0].1 }
+    if moved.abs() < total / 5000.0 { moved = 0.0 }         // rounding, not a change
+    w.moved = if line.len() > 1 { "${signed(moved)} $short in this view, price changes included" } else { "" }
+    w.zones = [zone(p.0) for p in line]
+    w.times = []
+    if drawable(line) {
+        let (first, last) = (line[0].0, line[line.len() - 1].0)
+        for i in 0..4u64 {
+            let at = first + (last - first) * i.to_f64() / 3.0
+            w.times.push(app.hud.clock(at, zone(at), if last - first < 86400.0 * 1.2 { "%H:%M" } else { "%d %b" }))
+        }
+    }
+    w.line = line
+    w.tabs = []
+    let rows = t.tabs(league)
+    for r in rows { w.tabs.push([cell(r.tab, .Text), cell(if ready { trade.show(.Some(r.worth * rate)) } else { "–" }, .Bright), cell(ago(r.when, now), .Dim)]) }
+    w.all = []
+    for h in t.everything(league) {
+        w.all.push([cell(h.item, .Text), cell("${h.amount}", .Text), cell(if h.worth is .Some(v) && ready { trade.show(.Some(v * rate)) } else { "no price" }, if h.worth.is_none() { .Dim } else { .Bright }), cell(std.text.join(h.tabs, ", "), .Dim)])
+    }
+    w.items = []
+    for h in t.changes(league) {
+        let ink = match h.worth { .None => Ink.Dim, .Some(v) => if v > 0.0 { Ink.Up } else { Ink.Down } }
+        w.items.push([cell(h.item, .Text), cell(if h.amount > 0 { "+${h.amount}" } else { "−${-h.amount}" }, if h.amount > 0 { .Up } else { .Down }), cell(if h.worth is .Some(v) && ready { signed(v * rate) } else { "no price" }, ink)])
+    }
+    let left: Vec<str> = []
+    for l in layouts { if !rows.any({ r => r.tab == l.tab }) { left.push(l.tab.clone()) } }
+    w.note = "$league · a tab updates when you open it in the game"
+    w.left = if left.is_empty() { "" } else { "Not counted yet, open the ones you have: ${std.text.join(left, ", ")}" }
+}
+
+/// Seconds east of UTC on the player's clock at that time.
+pub fn zone(when: f64) -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.zone_offset(std.time.Timestamp { ns: when.floor().to_i64() * 1_000_000_000 }) catch { _ => 0 }
+}
+
+pub fn drawable(line: [(f64, f64)]) -> bool { line.len > 1 && line[line.len - 1].0 > line[0].0 }
+
+// ---------- the chart ----------
+/// Where things are in the chart, as Python has it: 58 points on the left for the numbers, 28 below for the times.
+@derive(Copy, Eq, Show) pub struct Scale { pub left: f64, pub top: f64, pub wide: f64, pub high: f64, pub from_: f64, pub until: f64, pub low: f64, pub most: f64 }
+
+/// Only for a line that is `drawable`.
+pub fn scale(line: [(f64, f64)], w: f64, h: f64) -> Scale {
+    let (low, high) = (line[0].1, line[0].1)
+    for p in line {
+        low = std.f64.min(low, p.1)
+        high = std.f64.max(high, p.1)
+    }
+    let room = std.f64.max(std.f64.max((high - low) * 0.1, high * 0.02), 0.0001)
+    Scale { left: 58.0, top: 10.0, wide: w - 72.0, high: h - 38.0, from_: line[0].0, until: line[line.len - 1].0, low: std.f64.max(0.0, low - room), most: high + room }
+}
+
+pub fn Scale.x(s: Scale, t: f64) -> f64 { s.left + (t - s.from_) / (s.until - s.from_) * s.wide }
+pub fn Scale.y(s: Scale, v: f64) -> f64 { s.top + s.high - (v - s.low) / (s.most - s.low) * s.high }
+
+/// A level part of the line: from where to where, how high, and the span the line went through on the way there.
+@derive(Copy, Eq, Show) pub struct Level { pub x0: f64, pub x1: f64, pub y: f64, pub top: f64, pub bottom: f64 }
+
+/// The line in steps, for the amount stays the same until the next change. What happens within one point is drawn as one.
+pub fn levels(line: [(f64, f64)], s: Scale) -> Vec<Level> {
+    let out: Vec<Level> = []
+    let y = s.y(line[0].1)
+    let now = Level { x0: s.x(line[0].0), x1: 0.0, y, top: y, bottom: y }
+    for i in 1..line.len {
+        let (x, y) = (s.x(line[i].0), s.y(line[i].1))
+        if x - now.x0 >= 1.0 {
+            now.x1 = x
+            out.push(now)
+            now = Level { x0: x, x1: 0.0, y, top: std.f64.min(y, now.y), bottom: std.f64.max(y, now.y) }
+        } else {
+            now.y = y
+            now.top = std.f64.min(now.top, y)
+            now.bottom = std.f64.max(now.bottom, y)
+        }
+    }
+    now.x1 = s.left + s.wide
+    out.push(now)
+    out
+}
+
+/// The place in the line that counts at this distance from the left, and the time there.
+pub fn under(line: [(f64, f64)], s: Scale, x: f64) -> Option<(u64, f64)> {
+    if x < s.left || x > s.left + s.wide { return .None }
+    let t = s.from_ + (x - s.left) / s.wide * (s.until - s.from_)
+    let at: u64 = 0
+    for i in 0..line.len { if line[i].0 <= t { at = i } }
+    .Some((at, t))
+}
+
+/// The value under the mouse: which place of the line, the time there, and the words.
+pub fn Window.told(w: Window, s: Scale) -> Option<(u64, f64, str)> {
+    let .Some(x) = w.point else { return .None }
+    let .Some((i, when)) = under(w.line, s, x.to_f64()) else { return .None }
+    .Some((i, when, "${trade.show(.Some(w.line[i].1))} ${app.shop.short(w.unit)} · ${app.hud.clock(when, w.zones[i], "%d %b %H:%M")}"))
+}
+
+// ---------- drawing ----------
+pub fn Ink.color(i: Ink) -> ui.Color {
+    match i { .Bright => app.look.bright(), .Text => app.look.text(), .Dim => app.look.dim(), .Up => app.look.good(), .Down => app.look.warn() }
+}
+
+priv const PAD: f32 = 18.0
+priv const GAP: f32 = 12.0
+
+/// say: turns what was clicked into a message of the program.
+pub fn Window.draw<M>(w: Window, say: fn(Msg) -> M, mut v: ui.View<M>) {
+    let size = v.vp()
+    let root = app.look.window(mut v)
+    v.col("root", ui.Box { h: .Fill, style: root }) { mut v =>
+        v.row("head", ui.Box { h: .Fixed(40.0), align: .Center, pad: ui.Insets { left: PAD, right: 8.0 } }) { mut v =>
+            app.look.say_wide(mut v, "title", "Stash tracker", 15.0, app.look.text(), true)
+            app.look.mark(mut v, "close", "✕", 15.0, 32.0, app.look.soft(), say(.Close))
+        }
+        app.look.rule(mut v, "under")
+        // the chart takes three parts of what is left, the lists four
+        let wide = size.w - 2.0 * PAD
+        let free = size.h - 41.0 - 28.0 - 56.0 - 30.0 - (if w.left.is_empty() { 18.0f32 } else { 50.0 }) - 4.0 * GAP
+        let tall = (std.num.max<f32>(300.0, free) * 3.0 / 7.0).floor()
+        v.col("body", ui.Box { h: .Fill, pad: ui.Insets.xy(PAD, 14.0), gap: GAP }) { mut v =>
+            v.row("top", ui.Box { h: .Fixed(56.0), gap: 26.0 }) { mut v =>
+                big(mut v, "total", "All tracked tabs", w.total, app.look.bright(), w.unit)
+                big(mut v, "gain", "This session${w.since}", w.gain.text, w.gain.ink.color(), w.unit)
+                v.space()
+                v.row("units", ui.Box { w: .Hug, gap: 6.0 }) { mut v =>
+                    for unit in trade.UNITS {
+                        let name = match unit { "divine" => "Divine", "exalted" => "Exalted", _ => "Chaos" }
+                        app.look.chip(mut v, unit, name, if unit == w.unit { .Lit } else { .Plain }, 14.0, say(.Unit { unit: "$unit" }))
+                    }
+                }
+            }
+            v.row("mid", ui.Box { h: .Fixed(30.0), align: .Center, gap: 6.0 }) { mut v =>
+                if w.asks {
+                    app.look.say_wide(mut v, "ask", "Delete the whole stash history of ${w.league}? This can't be undone.", 14.0, app.look.warn(), true)
+                    app.look.chip(mut v, "yes", "Delete", .Main, 14.0, say(.Really))
+                    app.look.chip(mut v, "no", "Keep it", .Plain, 14.0, say(.Never))
+                } else {
+                    for i in 0..RANGES.len { app.look.chip(mut v, "range$i", RANGES[i], if i == w.range { .Lit } else { .Plain }, 14.0, say(.Range { at: i })) }
+                    v.spacer("gap", .Fixed(6.0), .Fixed(1.0))
+                    app.look.say_wide(mut v, "moved", w.moved, 14.0, app.look.dim())
+                    app.look.chip(mut v, "new", "New session", .Plain, 14.0, say(.New))
+                    app.look.chip(mut v, "clear", "Clear history…", .Plain, 14.0, say(.Clear))
+                }
+            }
+            w.chart(wide.to_f64(), tall.to_f64(), mut v)
+            v.on_input_masked(ui.InputMask.of(.Move).with(.Leave)) { move ev => match ev.kind { .Move => .Send(say(.Point { x: .Some(ev.x) })), .Leave => .Send(say(.Point { x: .None })), _ => .Pass } }
+            v.row("low", ui.Box { h: .Fill, gap: GAP }) { mut v =>
+                let first = ((wide - GAP) * 0.4).floor()
+                list(mut v, "tabs", first, ["Tab", "Worth", "Last seen"], [0.0, 80.0, 100.0], w.tabs)
+                v.col("right", ui.Box { h: .Fill, gap: 8.0 }) { mut v =>
+                    v.row("which", ui.Box { gap: 6.0 }) { mut v =>
+                        app.look.chip(mut v, "all", "All items", if w.changed { .Plain } else { .Lit }, 14.0, say(.List { changed: false }))
+                        app.look.chip(mut v, "changed", "Changed this session", if w.changed { .Lit } else { .Plain }, 14.0, say(.List { changed: true }))
+                    }
+                    if w.changed { list(mut v, "items", wide - GAP - first, ["Item", "Amount", "Worth"], [0.0, 80.0, 90.0], w.items) }
+                    else { list(mut v, "every", wide - GAP - first, ["Item", "Amount", "Worth", "Tab"], [0.0, 68.0, 78.0, 130.0], w.all) }
+                }
+            }
+            v.col("note", ui.Box { }) { mut v =>
+                app.look.say_wide(mut v, "a", w.note, 13.0, app.look.dim())
+                if !w.left.is_empty() { app.look.say_wide(mut v, "b", w.left, 13.0, app.look.dim()) }
+            }
+        }
+    }
+    v.on_drag { e => .Some(say(.Drag { phase: app.phase(e.kind) })) }
+}
+
+/// A number that matters, with its name above it.
+priv fn big<M>(mut v: ui.View<M>, key: str, title: str, words: str, ink: ui.Color, unit: str) {
+    v.col(key, ui.Box { w: .Hug }) { mut v =>
+        app.look.say(mut v, "t", title, 13.0, app.look.dim())
+        v.row("n", ui.Box { w: .Hug, gap: 6.0, align: .End }) { mut v =>
+            app.look.say(mut v, "x", words, 28.0, ink, true)
+            v.col("u", ui.Box { w: .Hug, pad: ui.Insets { bottom: 5.0 } }) { mut v => app.look.say(mut v, "s", app.shop.short(unit), 14.0, app.look.dim()) }
+        }
+    }
+}
+
+/// A list with a head. wides: how wide each column is, 0: what is left over.
+priv fn list<M>(mut v: ui.View<M>, key: str, wide: f32, heads: [str], wides: [f32], rows: [Vec<Cell>]) {
+    let box = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x111114u32, 1.0)), border: .Some(app.look.tile_edge()), border_w: 1.0, radius: 6.0, clip_children: true })
+    let top = v.style(ui.Style { bg: .Some(app.look.tile()) })
+    let rest = wide - 2.0
+    for x in wides { rest -= x }
+    let font = app.look.face(14.0)
+    // a style for each colour, on the left and on the right
+    let styles: Vec<ui.StyleId> = []
+    for ink in [Ink.Bright, Ink.Text, Ink.Dim, Ink.Up, Ink.Down] {
+        styles.push(v.style(ui.Style { font, color: .Some(ink.color()) }))
+        styles.push(v.style(ui.Style { font: app.look.face(14.0, false, .Right), color: .Some(ink.color()) }))
+    }
+    v.col(key, ui.Box { w: .Fixed(wide), h: .Fill, style: box }) { mut v =>
+        v.row("head", ui.Box { h: .Fixed(29.0), align: .Center, style: top }) { mut v =>
+            for x in 0..heads.len { one(mut v, x, heads[x], if x == 0 { rest } else { wides[x] }, styles[if x == 0 { 4 } else { 5 }], font) }
+        }
+        v.scroll("rows", ui.Box { h: .Fill, pad: ui.Insets.xy(0.0, 3.0) }) { mut v =>
+            for y in 0..rows.len {
+                v.row_ix(y, ui.Box { h: .Fixed(26.0), align: .Center }) { mut v =>
+                    for x in 0..rows[y].len() {
+                        let c = rows[y][x]
+                        let n: u64 = match c.ink { .Bright => 0, .Text => 1, .Dim => 2, .Up => 3, .Down => 4 }
+                        one(mut v, x, c.text, if x == 0 { rest } else { wides[x] }, styles[n * 2 + if x == 0 { 0 } else { 1 }], font)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn one<M>(mut v: ui.View<M>, ix: u64, words: str, wide: f32, st: ui.StyleId, font: ui.Font) {
+    let shown = app.hud.cut(mut v, words, font, wide - 17.0)
+    v.col_ix(ix, ui.Box { w: .Fixed(wide), pad: ui.Insets.xy(8.0, 0.0) }) { mut v => v.text_box("t", shown, .Fill, .Hug, st) }
+}
+
+// ---------- the chart ----------
+/// So many steps go into one canvas: it takes 128 triangles.
+priv const STEPS: u64 = 60
+
+priv fn pt(x: f64, y: f64) -> ui.canvas.Pt { ui.canvas.Pt.new(x.to_f32(), y.to_f32()) }
+
+priv fn Window.chart<M>(w: Window, wide: f64, tall: f64, mut v: ui.View<M>) {
+    if !drawable(w.line) {
+        v.col("chart", ui.Box { h: .Fixed(tall.to_f32()), justify: .Center }) { mut v =>
+            app.look.say_wide(mut v, "wait", "The line starts after the first change in your stash", 12.0, app.look.dim(), false, .Center)
+        }
+        return
+    }
+    let s = scale(w.line, wide, tall)
+    let low = s.top + s.high
+    let size = ui.Size.new(wide.to_f32(), tall.to_f32())
+    v.stack("chart", ui.Box { h: .Fixed(tall.to_f32()) }) { mut v =>
+        let parts = levels(w.line, s)
+        let sharp = ui.engine.TRI_SHARP_AB | ui.engine.TRI_SHARP_BC | ui.engine.TRI_SHARP_CA
+        // the red under the line, mixed with the ground already
+        for part in 0..(parts.len() + STEPS - 1) / STEPS {
+            v.canvas("under$part", size) { mut c, _t =>
+                for i in part * STEPS..std.num.min((part + 1) * STEPS, parts.len()) {
+                    let p = parts[i]
+                    let ink = ui.Color.from_rgb(0x291014u32, 1.0)
+                    c.tri_solid(pt(p.x0, p.y), pt(p.x1, p.y), pt(p.x1, low), ink, sharp)
+                    c.tri_solid(pt(p.x0, p.y), pt(p.x1, low), pt(p.x0, low), ink, sharp)
+                }
+            }
+        }
+        v.canvas("grid", size) { mut c, _t =>
+            for i in 0..4u64 {
+                let y = s.y(s.low + (s.most - s.low) * i.to_f64() / 3.0)
+                c.line(pt(s.left, y), pt(s.left + s.wide, y), ui.canvas.StrokeStyle { width: 1.0, ink: ui.Color.from_rgb(0x35161bu32, 1.0) })
+            }
+        }
+        for part in 0..(parts.len() + STEPS - 1) / STEPS {
+            v.canvas("line$part", size) { mut c, _t =>
+                let st = ui.canvas.StrokeStyle { width: 2.0, ink: app.look.live(), caps: ui.CAP_ROUND }
+                for i in part * STEPS..std.num.min((part + 1) * STEPS, parts.len()) {
+                    let p = parts[i]
+                    if p.bottom - p.top > 0.1 { c.line(pt(p.x0, p.top), pt(p.x0, p.bottom), st) }
+                    c.line(pt(p.x0, p.y), pt(p.x1, p.y), st)
+                }
+            }
+        }
+        // the numbers on the left, and the times below
+        let right = v.style(ui.Style { font: app.look.face(12.0, false, .Right), color: .Some(app.look.dim()) })
+        for i in 0..4u64 {
+            let value = s.low + (s.most - s.low) * i.to_f64() / 3.0
+            let g = app.hud.at(mut v, "value", i, 0.0, s.y(value) - 9.0, 50.0, 18.0)
+            v.text_box("t", trade.show(.Some(value)), .Fill, .Fixed(18.0), right)
+            v.end(move g)
+        }
+        for i in 0..w.times.len() {
+            let x = s.left + s.wide * i.to_f64() / 3.0
+            let st = v.style(ui.Style { font: app.look.face(12.0, false, if i == 0 { .Left } else if i == 3 { .Right } else { .Center }), color: .Some(app.look.dim()) })
+            let g = app.hud.at(mut v, "time", i, x - if i == 0 { 0.0 } else if i == 3 { 100.0 } else { 50.0 }, low + 6.0, 100.0, 18.0)
+            v.text_box("t", w.times[i], .Fill, .Hug, st)
+            v.end(move g)
+        }
+        w.pointed(s, size, mut v)
+    }
+}
+
+/// The value under the mouse.
+priv fn Window.pointed<M>(w: Window, s: Scale, size: ui.Size, mut v: ui.View<M>) {
+    let .Some((i, when, words)) = w.told(s) else { return }
+    let (cx, cy) = (s.x(when), s.y(w.line[i].1))
+    v.canvas("mouse", size) { mut c, _t =>
+        c.line(pt(cx, s.top), pt(cx, s.top + s.high), ui.canvas.StrokeStyle { width: 1.0, ink: app.look.dim(), dash_period: 4.0, dash_duty: 0.5, caps: ui.CAP_DASH })
+        c.arc(pt(cx, cy), 2.0, 0.0, 6.2831855, ui.canvas.StrokeStyle { width: 4.0, ink: app.look.live() })
+    }
+    let font = app.look.face(12.0, false, .Center)
+    let wide = v.measure_text(words, font).to_f64() + 16.0
+    let left = std.f64.min(std.f64.max(cx - wide / 2.0, s.left), s.left + s.wide - wide)
+    let ground = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x1a0d10u32, 1.0)), border: .Some(app.look.tile_edge()), border_w: 1.0, radius: 4.0 })
+    let st = v.style(ui.Style { font, color: .Some(app.look.text()) })
+    app.hud.tag(mut v, "says", 0, eyes.Rect { x: left, y: s.top, w: wide, h: 22.0 }, words, ground, st)
+}

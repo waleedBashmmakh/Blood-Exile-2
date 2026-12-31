@@ -1,0 +1,107 @@
+/// Looks at the game's picture, on a thread of its own, and tells the main one what is there. It looks two to four times a
+/// second while the game is in front, and sleeps otherwise.
+namespace app.watch
+
+/// What the main program wants of it.
+pub enum Order {
+    /// Vaal Beacons are looked for: in maps
+    Beacons { on: bool }
+    /// the temple planner is there
+    Console { on: bool }
+    /// the campaign map is read
+    Campaign { on: bool }
+    /// forget what was seen of the console, or only look once more
+    Fresh
+    Again
+}
+
+pub enum Seen {
+    News { n: eyes.News }
+    /// the player's bag is open or closed
+    Bag { on: bool }
+}
+
+pub linear struct Watch { orders: std.sync.Channel<Order>, out: std.sync.Sink<Seen>, bell: win.Bell, data: str, shared: bool }
+
+pub fn Watch.new(move orders: std.sync.Channel<Order>, move out: std.sync.Sink<Seen>, bell: win.Bell, data: str, shared: bool) -> Watch {
+    Watch { orders: move orders, out: move out, bell, data: data.clone(), shared }
+}
+
+priv fn area(r: Option<win.Rect>) -> Option<eyes.Area> { match r { .Some(x) => .Some(eyes.Area { x: x.x, y: x.y, w: x.w, h: x.h }), .None => .None } }
+
+/// It ends when the channel of its orders is closed.
+pub fn watch(move w: Watch) needs { std.sys.Fs, win.Windows } {
+    let Watch { orders, out, bell, data, shared } = move w
+    win.calm_thread()
+    let loaded: Option<eyes.Eyes> = try eyes.Eyes.load(data)
+    if move loaded is .Some(e) {
+        let known: Vec<str> = names(data)
+        let screen = win.Screen.open(shared)
+        let small = win.Screen.open(shared)
+        let reader = win.Eye.open()
+        let see = eyes.Watcher.new()
+        let bag = false
+        while !orders.is_closed() {
+            while (orders.try_recv()) is .Ok(o) {
+                match o {
+                    .Beacons { on } => if on != see.beacons.is_some() { see.beacons = if on { .Some(eyes.Beacons.new()) } else { .None } }
+                    .Console { on } => see.want_console = on
+                    .Campaign { on } => see.want_map = on
+                    .Fresh => see.fresh = true
+                    .Again => see.again = true
+                }
+            }
+            let began = std.perf.now_ns()
+            let rect = win.game_rect()
+            let news = false
+            let pause = see.look(mut e, area(rect), win.cursor(), began.to_f64() / 1.0e9, { x, y, wide, tall => shot(mut screen, x, y, wide, tall) },
+                { part, tall => vault(reader, known, part, tall) }, { => orders.is_closed() || win.game_rect() != rect }, { n =>
+                let _ = out.send(.News { n: n.clone() })
+                news = true
+            })
+            let open = match rect {
+                .Some(r) => eyes.bag_open({ x, y, wide, tall => shot(mut small, r.x + x, r.y + y, wide, tall) }, r.w.to_u64(), r.h.to_u64())
+                .None => false
+            }
+            if open != bag {
+                bag = open
+                let _ = out.send(.Bag { on: open })
+                news = true
+            }
+            if news { bell.ring() }
+            if rect.is_none() { screen.rest() }
+            let gone = (std.perf.now_ns() - began).to_f64() / 1.0e9
+            let left = std.f64.max(0.05, pause - gone)
+            let next = orders.recv_timeout((left * 1.0e9).to_u64())           // an order ends the sleep
+            if move next is .Ok(o) { let _ = orders.try_send(move o) }
+        }
+        reader.close()
+        screen.close()
+        small.close()
+    }
+    orders.release()
+    out.release()
+}
+
+/// The names the text box of a vault can show.
+priv fn names(data: str) -> Vec<str> needs { std.sys.Fs } {
+    let found: Option<Map<str, str>> = try trade.names(data)
+    match found { .Some(m) => m.keys(), .None => [] }
+}
+
+/// A piece of the screen, or `.None`.
+pub fn shot(mut s: win.Screen, x: i64, y: i64, w: i64, h: i64) -> Option<eyes.Shot> needs { win.Windows } {
+    if w <= 0 || h <= 0 { return .None }
+    let p = win.Picture {}
+    if !s.grab(x, y, w, h, mut p) { return .None }
+    let win.Picture { w: wide, h: tall, rgb } = move p
+    .Some(eyes.Shot { width: wide, height: tall, stride: wide * 3, order: .Rgb, bytes: move rgb })
+}
+
+/// The unique named in the open box of a Reliquary Vault.
+priv fn vault(reader: win.Eye, known: [str], part: eyes.Luma, tall: u64) -> Option<str> needs { win.Windows } {
+    if !reader.ready() { return .None }
+    let lines = reader.read(part.bytes(), part.width, part.height) catch { win.Failed { .. } => return .None }
+    let rows: Vec<(str, f64, f64, f64, f64)> = [(l.text.clone(), l.left, l.top, l.right, l.bottom) for l in lines]
+    trade.find(rows, known, tall.to_f64())
+}

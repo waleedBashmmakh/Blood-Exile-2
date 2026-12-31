@@ -1,0 +1,94 @@
+/// The arrays in ../data/*.npz: a zip file with one .npy file for each.
+namespace eyes
+
+/// A data file is not what it should be.
+@derive(Show, Eq)
+pub struct BadData { pub what: str }
+
+priv struct Array {
+    name: str,
+    kind: str,                  // numpy's name of the type, such as |u1 or <f8
+    shape: Vec<u64>,
+    bytes: Vec<u8>,
+}
+
+priv fn _npz(raw: [u8]) -> Vec<Array> fails { BadData } {
+    let out: Vec<Array> = []
+    // the list of files stands at the end, and its place in the last 22 bytes
+    let n = raw.len()
+    if n < 22 { fail BadData { what: "no zip file" } }
+    let end = n - 22
+    while std.bytes.load_u32_le(raw, end) != 0x0605_4b50 {
+        if end == 0 || n - end > 66_000 { fail BadData { what: "no zip file" } }
+        end -= 1
+    }
+    let at = std.bytes.load_u32_le(raw, end + 16).to_u64()
+    for _ in 0..std.bytes.load_u16_le(raw, end + 10) {
+        if at + 46 > n || std.bytes.load_u32_le(raw, at) != 0x0201_4b50 { fail BadData { what: "broken zip file" } }
+        let method = std.bytes.load_u16_le(raw, at + 10)
+        let packed = std.bytes.load_u32_le(raw, at + 20).to_u64()
+        let size = std.bytes.load_u32_le(raw, at + 24).to_u64()
+        let named = std.bytes.load_u16_le(raw, at + 28).to_u64()
+        let more = std.bytes.load_u16_le(raw, at + 30).to_u64() + std.bytes.load_u16_le(raw, at + 32).to_u64()
+        let local = std.bytes.load_u32_le(raw, at + 42).to_u64()
+        let name = std.text.from_utf8_lossy(raw[at + 46..at + 46 + named])
+        let start = local + 30 + std.bytes.load_u16_le(raw, local + 26).to_u64() + std.bytes.load_u16_le(raw, local + 28).to_u64()
+        if start + packed > n { fail BadData { what: "broken zip file" } }
+        let body = raw[start..start + packed]
+        let plain = if method == 0 { body.to_vec() } else {
+            try { std.compress.deflate.inflate(body, .{ max_out: size, size_hint: size })? } catch { _ => { fail BadData { what: "broken $name" } } }
+        }
+        out.push(_npy(name, move plain)?)
+        at += 46 + named + more
+    }
+    out
+}
+
+priv fn _npy(name: str, move bytes: Vec<u8>) -> Array fails { BadData } {
+    let old = bytes.len() > 10 && bytes[6] == 1
+    if bytes.len() < 12 || bytes[0] != 0x93 { fail BadData { what: "$name is no array" } }
+    let start = if old { 10 + std.bytes.load_u16_le(bytes, 8).to_u64() } else { 12 + std.bytes.load_u32_le(bytes, 8).to_u64() }
+    let head = std.text.from_utf8_lossy(bytes[if old { 10 } else { 12 }..start])
+    if head.contains("'fortran_order': True") { fail BadData { what: "$name lies the other way round" } }
+    let kind = _between(head, "'descr': '", "'")
+    let shape: Vec<u64> = []
+    for part in _between(head, "'shape': (", ")").split(",") {
+        let n = part.trim()
+        if n.len() > 0 { shape.push(try { std.num.parse_u64(n)? } catch { _ => { fail BadData { what: "$name has no size" } } }) }
+    }
+    let end = if name.ends_with(".npy") { name.len() - 4 } else { name.len() }
+    bytes.consume(start)
+    Array { name: name[0..end].clone(), kind, shape, bytes }
+}
+
+priv fn _between(text: str, before: str, after: str) -> str {
+    let a = (text.find(before) ?? { return "" }) + before.len()
+    let b = text.find_from(after, a) ?? { return "" }
+    text[a..b].clone()
+}
+
+/// Takes the array of that name out of the file.
+priv fn _take(mut from_: Vec<Array>, name: str, kind: str) -> Array fails { BadData } {
+    let i = from_.find_index({ a => a.name == name }) ?? { fail BadData { what: "$name is missing" } }
+    if from_[i].kind != kind { fail BadData { what: "$name has another type" } }
+    from_.swap_remove(i) ?? { fail BadData { what: "$name is missing" } }
+}
+
+/// The texts of an array: 4 bytes a letter, filled up with zeros.
+priv fn _texts(a: Array) -> Vec<str> {
+    let count = a.shape[0]
+    let wide = if count == 0 { 0 } else { a.bytes.len() / count }
+    let out: Vec<str> = []
+    for i in 0..count {
+        let text = ""
+        let at = i * wide
+        while at < (i + 1) * wide {
+            let c = std.bytes.load_u32_le(a.bytes, at)
+            if c == 0 { break }
+            if std.text.Char.check(c) is .Some(ch) { std.text.push_char(mut text, ch) }
+            at += 4
+        }
+        out.push(move text)
+    }
+    out
+}

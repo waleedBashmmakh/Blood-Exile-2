@@ -1,0 +1,51 @@
+namespace book
+
+test "numbers read as in Python" {
+    let shown: Vec<(f64, str)> = [(0.0, "0"), (5.0, "5"), (-5.0, "-5"), (0.5, "0.5"), (12.75, "12.75"), (100.0, "100"), (1000.0, "1000"), (123456.0, "123456"),
+        (1234567.0, "1.23457e+06"), (999999.5, "1e+06"), (12345.25, "12345.2"), (0.0001, "0.0001"), (0.00001, "1e-05"), (1.0 / 3.0, "0.333333"), (9.9999999, "10"), (0.1, "0.1"),
+        (1000000.0, "1e+06"), (0.099999999, "0.1")]
+    for s in shown { std.test.assert_eq("general", general(s.0), s.1.clone()) }
+    assert whole_number(12.5) == "12" && whole_number(13.5) == "14" && whole_number(-12.4) == "-12"
+    assert round_to(2.675, 2) == 2.67 && round_to(0.000025, 5) == 0.00003 && round_to(1234.565, 2) == 1234.57 && round_to(1.0, 5) == 1.0
+}
+
+test "sums are as exact as Python's" {
+    let tenths: Vec<f64> = Vec.filled(10, 0.1)
+    assert total(tenths) == 1.0
+    assert total([]) == 0.0
+}
+
+test "words" {
+    assert split_words("  a\u{a0}b \n c ") == ["a", "b", "c"]
+    assert split_words(" ").is_empty()
+    assert letters("20–24 ×") == 7
+    assert capital("less time to react") == "Less time to react"
+    assert without("the reef", "the ") == "reef" && without("reef", "the ") == "reef"
+    assert before("a · b", " · ") == "a" && before("a", " · ") == "a"
+}
+
+test "patterns of the guide" {
+    let fits: Vec<(str, str, bool)> = [
+        ("^MapUberBoss_(?!Delirium|Ritual)|^BreachDomain", "MapUberBoss_IronCitadel", true),
+        ("^MapUberBoss_(?!Delirium|Ritual)|^BreachDomain", "MapUberBoss_Ritual", false),
+        ("^MapUberBoss_(?!Delirium|Ritual)|^BreachDomain", "BreachDomain_01", true),
+        ("^MapUberBoss_(?!Delirium|Ritual)|^BreachDomain", "My_BreachDomain_01", false),
+        ("^ExpeditionSubArea_\\w+Boss", "ExpeditionSubArea_Big_Boss", true),
+        ("^ExpeditionSubArea_\\w+Boss", "ExpeditionSubArea_Boss", false),
+        ("^(?!.*(Soul Core|Thesis|Idol)).*$", "Vaal Orb", true),
+        ("^(?!.*(Soul Core|Thesis|Idol)).*$", "Soul Core of Atmohua", false),
+        ("Catalyst$", "Flesh Catalyst", true),
+        ("Catalyst$", "Catalysts", false),
+        ("^Ultimatum|^G3_10|Chaos", "The Trial of Chaos", true),
+        ("[^a-c]x?\\.", "abcd.", true),
+        ("[a-c]\\d+$", "zb12", true),
+        ("", "anything", true),
+    ]
+    for f in fits {
+        let p = Pattern.new(f.0)?
+        std.test.assert_eq("${f.0} in ${f.1}", p.search(f.1), f.2)
+    }
+    for wrong in ["(a", "a)", "[a", "a{2}", "\\b", "(?<=a)", "(a*)*", "*", "a**"] {
+        assert (try Pattern.new(wrong)).is_err()
+    }
+}

@@ -1,0 +1,62 @@
+namespace win
+
+test "only web pages and the cutting tool may be opened" {
+    for good in ["https://www.pathofexile.com/trade2/search/poe2", "http://poe.ninja", "HTTPS://poe.ninja", "ms-screenclip:"] { assert may_open(good) }
+    for bad in ["", "calc.exe", "file:///C:/Windows/System32/calc.exe", "ms-screenclip:?x", "ms-settings:", "C:\\a.lnk", " https://poe.ninja", "javascript:1", "https://a\0b"] {
+        assert !may_open(bad)
+    }
+    provide { Windows } { assert !open_page("calc.exe") }
+}
+
+/// Whether the lock can be had. Gives it back at once.
+priv fn free(path: str) -> bool needs { Os } {
+    if Lock.take(path) is .Some(l) {
+        l.release()
+        return true
+    }
+    false
+}
+
+test "one overlay at a time" {
+    provide { Windows, std.sys.Host } {
+        std.test.with_temp_dir<()>("win-lock") { dir =>
+            let path = "$dir/running.lock"
+            std.sys.Fs.write(path, std.bytes.of_str("left behind by a program that ended without a word"))?
+            let first = Lock.take(path)
+            let taken = first.is_some() && !free(path)
+            let inside: Option<str> = try std.sys.Fs.read_text(path)
+            if move first is .Some(l) { l.release() }
+            assert taken && inside == .Some("${Os.process_id()}\n")
+            assert !std.sys.Fs.exists(path)? && free(path) && !free("$dir/no/such/folder.lock")
+        }?
+    }
+}
+
+test "screens" {
+    provide { Windows } {
+        let all = monitors()
+        assert !all.is_empty()
+        let first: u64 = 0
+        for m in all {
+            if m.primary { first += 1 }
+            assert m.area.w > 0 && m.scale >= 1.0
+            assert m.work.x >= m.area.x && m.work.y >= m.area.y && m.work.x + m.work.w <= m.area.x + m.area.w && m.work.y + m.work.h <= m.area.y + m.area.h
+        }
+        assert first == 1 && monitor_at(-1_000_000, 0).is_none()
+        assert (if monitor_at(0, 0) is .Some(m) { m.primary } else { false })
+        assert work_area().w > 0
+        let r = Rect { x: -10, y: 5, w: 10, h: 1 }
+        assert r.has(-10, 5) && r.has(-1, 5) && !r.has(0, 5) && !r.has(-10, 6) && !r.has(-11, 5)
+        assert wheel_lines() > 0
+        let _ = wheel_goes_to_mouse()
+    }
+}
+
+test "which windows are ours" {
+    provide { Windows } {
+        let d = quiet_desk()?
+        assert is_ours(d.hwnd) && !is_ours(0) && our_windows(DESK_CLASS).contains(d.hwnd) && our_windows("NoSuchClass").is_empty()
+        cancel_menu()               // none is open: nothing happens
+        d.close()
+    }
+}

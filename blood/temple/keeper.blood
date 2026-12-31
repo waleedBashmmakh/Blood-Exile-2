@@ -1,0 +1,199 @@
+/// When the planner is opened, asked and let go, and what the player sees meanwhile: the methods around the temple in
+/// `overlay.py`, without touching Windows. The caller passes on what happened and does what comes back, in that order.
+/// Times are milliseconds of any clock that only runs forward.
+namespace temple
+
+/// Something for the caller to do.
+@derive(Copy, Eq, Show)
+pub enum Task {
+    /// `Temple.open`; the planner starts to work
+    Open
+    /// `Temple.close`: the page costs memory
+    Close
+    /// hand the console's picture to `Temple.look`
+    Look
+    Forget
+    Refresh
+    ShowPlanner
+    /// `Watcher.again = true`: look at the console once more
+    LookAgain
+    /// `Watcher.fresh = true`: read the console again from nothing
+    ReadAnew
+    /// the windows look different now, or are to be shown or hidden
+    Draw
+}
+
+/// The solver page is let go when the console has been closed for so long.
+pub const IDLE_MS: u64 = 180_000
+/// An answer that takes longer than this gets a note that it is on its way.
+pub const SLOW_MS: u64 = 900
+/// A page that was not there after this long is not coming; `refresh` tries a new one.
+pub const DEAD_MS: u64 = 15_000
+
+pub struct Keeper {
+    /// what is drawn
+    pub view: Option<Answer> = .None
+    /// the player has not hidden the proposal
+    pub shown: bool = true
+    /// the setting "Temple proposals"
+    pub wanted: bool = true
+    pub console_open: bool = false
+    /// a `Temple` is open, and its window is
+    pub running: bool = false
+    pub planner: bool = false
+    priv ready: bool = false
+    priv opened: u64 = 0
+    priv slow: Option<u64> = .None
+    priv idle: Option<u64> = .None
+}
+
+/// wanted: the setting "Temple proposals".
+pub fn Keeper.new(wanted: bool) -> Keeper { Keeper { wanted } }
+
+/// Whether the proposal and its three buttons are on the screen.
+pub fn Keeper.view_visible(k: Keeper) -> bool { k.console_open && k.wanted && k.shown }
+pub fn Keeper.bar_visible(k: Keeper) -> bool { k.console_open && k.wanted }
+
+priv fn Keeper.has_plan(k: Keeper) -> bool { if k.view is .Some(a) { a.state is .Plan } else { false } }
+
+/// The Temple Console was opened or closed.
+pub fn Keeper.on_console_open(mut k: Keeper, on: bool, now: u64) -> Vec<Task> {
+    k.console_open = on
+    if on {
+        k.idle = .None
+        k.view = .Some(Answer.of(.Looking))
+        return [.Draw]
+    }
+    k.idle = .Some(now + IDLE_MS)
+    k.slow = .None
+    if k.running { [.Forget, .Draw] } else { [.Draw] }
+}
+
+/// There is a new picture of the console.
+pub fn Keeper.on_console(mut k: Keeper, now: u64) -> Vec<Task> {
+    if !k.console_open || !k.wanted { return [] }
+    let out: Vec<Task> = []
+    k.start(mut out, now)
+    out.push(.Look)
+    k.slow = .Some(now + SLOW_MS)
+    out
+}
+
+priv fn Keeper.start(mut k: Keeper, mut out: Vec<Task>, now: u64) {
+    if k.running { return }
+    k.running = true
+    k.ready = false
+    k.opened = now
+    out.push(.Open)
+}
+
+/// What `Temple.next` gave.
+pub fn Keeper.on_event(mut k: Keeper, move e: Event, now: u64) -> Vec<Task> {
+    match move e {
+        .Ready => { k.ready = true; [] }
+        .Plan { answer } => k.on_answer(move answer)
+        .Problem { answer } => k.on_answer(move answer)
+        .PlannerClosed => {
+            k.planner = false
+            if !k.console_open { k.idle = .Some(now + IDLE_MS) }
+            [.LookAgain]                        // show what was changed in the planner
+        }
+        .Failed { why, .. } => k.failed(why)
+    }
+}
+
+/// `Temple.open` did not work, or the page is gone. The next picture of the console tries again.
+pub fn Keeper.failed(mut k: Keeper, why: str) -> Vec<Task> {
+    let was = k.running
+    k.running = false
+    k.planner = false
+    k.slow = .None
+    if k.console_open { k.view = .Some(Answer { state: .Error, note: why.clone() }) }
+    if was { [.Close, .Draw] } else { [.Draw] }
+}
+
+priv fn Keeper.on_answer(mut k: Keeper, move a: Answer) -> Vec<Task> {
+    k.ready = true
+    k.slow = .None
+    if !k.console_open { return [] }
+    if a.state is .Changed { return [.LookAgain] }          // seen once; it counts when a second look agrees
+    if !(a.state is .Plan) && k.has_plan() && !a.old { return [] }      // a tooltip or a moving card: the plan still holds
+    k.view = .Some(move a)
+    [.Draw]
+}
+
+/// Time went by. Ask at least when `due` says so.
+pub fn Keeper.tick(mut k: Keeper, now: u64) -> Vec<Task> {
+    let out: Vec<Task> = []
+    if k.slow is .Some(at) && now >= at {
+        k.slow = .None
+        if k.console_open && !k.has_plan() {
+            k.view = .Some(Answer.of(.Looking))
+            out.push(.Draw)
+        }
+    }
+    if k.idle is .Some(at) && now >= at {
+        k.idle = .None
+        if k.running && !k.planner && !k.console_open {
+            k.running = false
+            out.push(.Close)
+        }
+    }
+    out
+}
+
+/// When `tick` has something to do next.
+pub fn Keeper.due(k: Keeper) -> Option<u64> {
+    match (k.slow, k.idle) {
+        (.Some(a), .Some(b)) => .Some(std.num.min<u64>(a, b))
+        (.Some(a), .None) => .Some(a)
+        (.None, .Some(b)) => .Some(b)
+        (.None, .None) => .None
+    }
+}
+
+/// One of the three buttons.
+pub fn Keeper.press(mut k: Keeper, what: temple.view.Press, now: u64) -> Vec<Task> {
+    match what {
+        .Refresh => k.refresh(now)
+        .Planner => k.open_planner(now)
+        .Toggle => { k.shown = !k.shown; [.Draw] }
+    }
+}
+
+/// Forget the proposal and read the console again from nothing.
+pub fn Keeper.refresh(mut k: Keeper, now: u64) -> Vec<Task> {
+    if !k.console_open || !k.wanted { return [] }
+    k.shown = true
+    k.view = .Some(Answer.of(.Looking))
+    let out: Vec<Task> = []
+    if k.running {
+        if !k.ready && !k.planner && now >= k.opened + DEAD_MS {
+            k.opened = now
+            out.push(.Close)
+            out.push(.Open)
+        } else {
+            out.push(.Refresh)
+        }
+    }
+    out.push(.ReadAnew)
+    out.push(.Draw)
+    out
+}
+
+pub fn Keeper.open_planner(mut k: Keeper, now: u64) -> Vec<Task> {
+    let out: Vec<Task> = []
+    if !k.planner {
+        k.start(mut out, now)
+        k.idle = .None
+        k.planner = true
+    }
+    out.push(.ShowPlanner)
+    out
+}
+
+/// The setting "Temple proposals".
+pub fn Keeper.want(mut k: Keeper, on: bool) -> Vec<Task> {
+    k.wanted = on
+    [.Draw]
+}

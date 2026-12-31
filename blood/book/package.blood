@@ -1,0 +1,9 @@
+/// The cheat sheet, the game's log and the stash tracker. No windows and no internet here.
+/// The one call to Windows itself asks the registry where Steam is (steam.blood).
+Package {
+    name: "book"
+    ffi: Ffi {
+        symbols: ["RegGetValueW"]
+        windows: Link { libs: ["advapi32"] }
+    }
+}

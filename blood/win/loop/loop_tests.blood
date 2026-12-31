@@ -1,0 +1,30 @@
+namespace win.loop
+
+fn ring_soon(b: win.Bell) needs { win.Windows } {
+    win.Os.sleep(50)
+    b.ring()
+}
+
+fn no_window(_s: State, mut _sh: ui.app.Shell<Win, Msg>) {}
+
+test "the runner itself sleeps, and our events end that sleep" {
+    provide { win.Windows, ui.WindowHost } {
+        let desk = win.Desk.open()?
+        let runner = ui.app.Runner.open<Win, Msg>()
+        let s = State {}
+        let t = std.sys.Thread.spawn(desk.bell(), std.sys.Thread.Options {}, { move b => ring_soon(b) })
+        let start = std.perf.now_ns()
+        let turns: u64 = 0
+        let rang = false
+        while !rang && turns < 200 && runner.next(mut s, no_window, draw, update) {
+            turns += 1
+            while desk.next() is .Some(e) { if e == .Rang { rang = true } }
+        }
+        let ms = (std.perf.now_ns() - start) / 1_000_000
+        runner.close()
+        if move t is .Ok(running) { std.sys.Thread.join(move running) }
+        desk.close()
+        assert rang && ms >= 40 && ms < 1000
+        assert turns < 6            // it slept, it did not look around
+    }
+}

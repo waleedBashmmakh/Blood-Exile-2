@@ -1,0 +1,10 @@
+/// `trade`: what things cost. Offers of the trade site, exchange prices of poe.ninja, the player's list, looking for an update.
+/// The only C behind it is Windows itself (`winhttp.dll`), and only the layer `trade.Net.Windows` calls it.
+Package {
+    name: "trade"
+    deps: [Dep { name: "items" }]
+    ffi: Ffi {
+        symbols: ["WinHttp*", "GetLastError"]
+        windows: Link { libs: ["winhttp", "kernel32"] }
+    }
+}

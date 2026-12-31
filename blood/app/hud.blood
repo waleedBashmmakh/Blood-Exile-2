@@ -1,0 +1,803 @@
+/// What the overlay draws over the game, worked out but not drawn: which windows there are, where they stand, and what
+/// they say. All places are pixels of the screen, as Windows and the pictures of the game count them.
+///
+/// `Hud` hears what was seen (the `on_…` functions, named as in Python), and `panes` lists the windows that are wanted
+/// right now. What is not in that list should not exist: every window costs memory of the graphics card.
+namespace app.hud
+
+/// What can be clicked in the game.
+@derive(Eq, Show) pub enum Msg {
+    Unit { unit: str }
+    /// the ⋯ on the line under the stash
+    Menu
+    /// the round button beside the X of the stash
+    Stashes
+}
+
+/// The windows over the game. Only `Bar` and `Stashes` take clicks.
+@derive(Copy, Eq, Show) pub enum Pane { Stash, Bar, Stashes, Aside, Map, Items }
+
+/// One window that is wanted now.
+@derive(Copy, Eq, Show) pub struct Wanted { pub pane: Pane, pub at: win.Rect, pub clicks: bool = false, pub nodes: u64 = 256 }
+
+/// The settings that matter here, under the names of the Python version.
+pub struct Choice {
+    pub unit: str = "divine"
+    pub league: str = ""
+    pub labels: bool = true
+    pub missing: bool = true
+    pub track: bool = true
+    pub overall: bool = false
+    pub map: bool = true
+    pub temple: bool = true
+    pub show_crystals: bool = true
+    /// (how many, how many there is room for), once they were read
+    pub crystals: Option<(i64, i64)> = .None
+    /// a run is paid for already and waits at the console
+    pub run_paid: bool = false
+    pub temple_seed: i64 = 0
+    /// character -> what the campaign map showed, {bonus: "open" or "done"}
+    pub seen: Map<str, Map<str, str>> = Map.new()
+}
+
+/// How a text looks; `hud_view` knows the colours.
+@derive(Copy, Eq, Show) pub enum Ink { Bright, Text, Dim, Live, Warn, Missing }
+
+pub struct Hud {
+    pub choice: Choice = Choice {}
+    /// the game's picture while it is in front
+    pub rect: Option<win.Rect> = .None
+    pub state: Option<eyes.StashState> = .None
+    pub stash_open: bool = false
+    /// the bag is open
+    pub bag: bool = false
+    /// something fills the screen, such as the world map
+    pub covered: bool = false
+    pub console_open: bool = false
+    /// poe.ninja could not be reached for prices, or for those of uniques
+    pub failed: bool = false
+    pub no_uniques: bool = false
+    /// what the windows show
+    pub stash: Option<Stash> = .None
+    pub bar: Option<Bar> = .None
+    pub button: Option<Button> = .None
+    pub core: Option<Core> = .None
+    pub vault: Option<Vault> = .None
+    pub map: Option<Sheet> = .None
+    pub items: Option<app.frame.Frames> = .None
+    /// slots whose label would lie on the game's own item box
+    pub under: Vec<u64> = []
+    /// the mouse is near the soul core: it steps aside
+    pub near: bool = false
+    /// uniques of the Reliquary Vaults that were pointed at, the newest first
+    pub vaults: Vec<str> = []
+    /// the list for all acts was asked for with its key
+    pub listed: bool = false
+    priv tip: Tip = Tip {}
+    /// counts the states of the stash
+    priv turn: u64 = 0
+}
+
+pub fn Hud.new() -> Hud { Hud {} }
+
+/// Everything that is known besides, handed in by the main program.
+@derive(Copy) pub struct Known {
+    pub layouts: [eyes.Layout]
+    pub shop: view app.shop.Shop
+    pub tracker: view book.Tracker
+    /// item -> what it does in the game's own words (about.json)
+    pub about: view Map<str, str>
+    /// seconds east of UTC now, for the time of the prices
+    pub zone: i64
+}
+
+// ---------- places ----------
+/// The place in whole pixels, rounded as Python does it.
+pub fn placed(x: f64, y: f64, w: f64, h: f64) -> win.Rect {
+    win.Rect { x: x.round_ties_even().to_i64(), y: y.round_ties_even().to_i64(), w: w.round_ties_even().to_i64(), h: h.round_ties_even().to_i64() }
+}
+
+/// The size of letters in pixels, as the Python version has it.
+pub fn letter(px: f64) -> f64 { std.f64.max(9.0, px.round_ties_even()) }
+
+/// At least as wide as this text will be. Only drawing can measure letters, but a window needs its size before that; it
+/// is see-through, so a little too much does no harm.
+pub fn at_most(text: str, px: f64) -> f64 {
+    let sum: f64 = 0.0
+    for c in text.chars() {
+        sum += if c == ' ' || c == 'i' || c == 'l' || c == '.' || c == ',' || c == '\'' { 0.36 } else if c >= 'A' && c <= 'Z' || c == 'm' || c == 'w' || c > '~' { 0.95 } else { 0.62 }
+    }
+    sum * letter(px)
+}
+
+/// Every window that is wanted now, in the order in which they should lie.
+pub fn Hud.panes(h: Hud) -> Vec<Wanted> {
+    let out: Vec<Wanted> = []
+    if h.rect.is_none() { return out }
+    if h.items is .Some(f) { out.push(Wanted { pane: .Items, at: f.at }) }
+    if h.stash is .Some(s) { out.push(Wanted { pane: .Stash, at: s.at, nodes: 384 }) }
+    if h.bar is .Some(b) { out.push(Wanted { pane: .Bar, at: b.at, clicks: true, nodes: 64 }) }
+    if h.button is .Some(b) { out.push(Wanted { pane: .Stashes, at: b.at, clicks: true, nodes: 16 }) }
+    if h.vault is .Some(v) { out.push(Wanted { pane: .Aside, at: v.at, nodes: 64 }) }
+    else if h.core is .Some(c) { if !h.near { out.push(Wanted { pane: .Aside, at: c.at, nodes: 64 }) } }
+    if h.map is .Some(m) { out.push(Wanted { pane: .Map, at: m.at }) }
+    out
+}
+
+/// How a window is asked of `ui`. m: the screen it is on; `ui` counts in points, which Windows enlarges with the screen.
+pub fn Wanted.spec(w: Wanted, m: win.Monitor, share: bool) -> ui.app.WindowSpec {
+    let left = m.area.x.to_f64()
+    let top = m.area.y.to_f64()
+    ui.app.WindowSpec {
+        kind: .OverlayHud {
+            size: ui.Size.new((w.at.w.to_f64() / m.scale).to_f32(), (w.at.h.to_f64() / m.scale).to_f32())
+            origin: .Some(ui.app.Point.new((left + (w.at.x.to_f64() - left) / m.scale).to_f32(), (top + (w.at.y.to_f64() - top) / m.scale).to_f32()))
+            ignores_mouse: !w.clicks
+        }
+        screen_share_private: !share
+        capacity: w.nodes
+    }
+}
+
+// ---------- what the stash is worth ----------
+/// One slot: what lies there, the price of one, and of the stack.
+@derive(Eq, Show) pub struct Row { pub name: Option<str>, pub count: Option<u64>, pub each: Option<f64>, pub stack: Option<f64> }
+
+/// Turns what was read into numbers: a row for every slot that holds something, the total, and how many have no value.
+pub fn valued(state: eyes.StashState, prices: Option<trade.Book>, unit: str) -> (Vec<Option<Row>>, f64, u64) {
+    let rows: Vec<Option<Row>> = []
+    let total: f64 = 0.0
+    let unknown: u64 = 0
+    for item in state.items {
+        let .Some(it) = item else { rows.push(.None); continue }
+        let each: Option<f64> = .None
+        if it.name is .Some(name) { if prices is .Some(b) { each = b.price(name, unit) } }
+        let stack: Option<f64> = .None
+        if each is .Some(e) { if it.count is .Some(c) { stack = .Some(e * c.to_f64()) } }
+        match stack { .Some(v) => total += v, .None => unknown += 1 }
+        rows.push(.Some(Row { name: it.name.clone(), count: it.count, each, stack }))
+    }
+    (rows, total, unknown)
+}
+
+/// The empty slots in view that belong to one item: (slot, what one costs, as text).
+pub fn not_owned(state: eyes.StashState, slots: [eyes.Slot], prices: Option<trade.Book>, unit: str) -> Vec<(u64, str)> {
+    let found: Vec<(u64, str)> = []
+    for i in 0..slots.len {
+        let sl = slots[i]
+        let .Some(name) = sl.name else { continue }
+        if name.is_empty() || sl.opt || sl.w != sl.h || !state.clear[i] || state.items[i].is_some() { continue }
+        found.push((i, match prices {
+            .Some(b) => match b.divine.get_cloned(name) {
+                .Some(worth) => {
+                    let (price, short) = trade.readable(worth, unit, b.rates)
+                    if short == unit { trade.show(.Some(price)) } else { "${trade.show(.Some(price))} ${app.shop.short(short)}" }
+                }
+                .None => ""
+            }
+            .None => ""
+        }))
+    }
+    found
+}
+
+/// Which slots the game's item box covers. Where it will open is known before it can be seen: above the item, or below
+/// when there is no room. What the picture shows then settles it.
+pub struct Tip {
+    priv slot: Option<u64> = .None
+    priv tab: Option<str> = .None
+    priv turn: u64 = 0
+    priv looks: u64 = 0
+    priv when: f64 = 0.0
+}
+
+pub fn Tip.new() -> Tip { Tip {} }
+
+const TIP_WIDE: f64 = 620.0         // half as wide, and as high as such a box gets, in the units of eyes.reader
+const TIP_TALL: f64 = 340.0
+const TIP_HOLD: f64 = 0.3           // seconds a box still counts after the mouse has left the item
+
+/// x, y: the mouse in the game's picture. turn: which state of the stash this is; now: seconds. Returns the slots to leave
+/// empty, in rising order.
+pub fn Tip.look(mut t: Tip, st: eyes.StashState, slots: [eyes.Slot], turn: u64, x: f64, y: f64, now: f64) -> Vec<u64> {
+    let s = st.scale
+    let rects: Vec<eyes.Rect> = [eyes.slot_rect(sl, st.origin, s) for sl in slots]
+    let at = rects.find_index { r => r.x <= x && x < r.x + r.w && r.y <= y && y < r.y + r.h }
+    if t.tab != Option.Some(st.tab.clone()) {
+        t.tab = .Some(st.tab.clone())
+        t.slot = .None
+        t.looks = 0
+    }
+    if at.is_some() {
+        if at != t.slot {
+            t.slot = at
+            t.looks = 0
+        }
+        t.when = now
+    } else if now - t.when > TIP_HOLD { t.slot = .None }
+    if turn != t.turn {
+        t.turn = turn
+        if t.slot.is_some() && st.hover == t.slot { t.looks += 1 }
+    }
+    let .Some(over) = t.slot else { return [] }
+    let r = rects[over]
+    let (left, right) = (r.x + r.w / 2.0 - TIP_WIDE * s, r.x + r.w / 2.0 + TIP_WIDE * s)
+    let (top, bottom) = (r.y - TIP_TALL * s, if r.y >= TIP_TALL * s { r.y } else { r.y + r.h + TIP_TALL * s })
+    let may = inside(rects, over, left, right, top, bottom)
+    // an empty slot opens no box, and one seen twice covers only what it really covers
+    let hidden: Vec<u64> = [i for i in may if !st.clear[i] && !slots[i].opt]
+    if st.items[over].is_none() { return if t.looks >= 2 { hidden } else { [] } }
+    if t.looks < 2 { return may }
+    if hidden.is_empty() { return [] }
+    let first = rects[hidden[0]]
+    let (l, u, rr, b) = (first.x, first.y, first.x + first.w, first.y + first.h)
+    for i in hidden {
+        l = std.f64.min(l, rects[i].x)
+        u = std.f64.min(u, rects[i].y)
+        rr = std.f64.max(rr, rects[i].x + rects[i].w)
+        b = std.f64.max(b, rects[i].y + rects[i].h)
+    }
+    let real = inside(rects, over, l, rr, u, b)
+    [i for i in may if real.contains(i)]
+}
+
+priv fn inside(rects: [eyes.Rect], but: u64, left: f64, right: f64, top: f64, bottom: f64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..rects.len {
+        let r = rects[i]
+        if i != but && r.x + r.w > left && r.x < right && r.y + r.h > top && r.y < bottom { out.push(i) }
+    }
+    out
+}
+
+// ---------- the windows of the stash ----------
+/// The value of a stack or, `missing`, what one costs of an item the player has not got. `at`: in the window.
+@derive(Eq, Show) pub struct Label { pub slot: u64, pub at: eyes.Rect, pub text: str, pub missing: bool = false }
+
+/// One part of the box about the item under the mouse. px: how large, before `s`.
+@derive(Eq, Show) pub struct Line { pub text: str, pub px: f64, pub bold: bool, pub ink: Ink }
+
+/// One tab in the list beside the stash; without a worth it stands for those never opened.
+@derive(Eq, Show) pub struct TabRow { pub tab: str, pub worth: Option<str>, pub open: bool }
+
+/// The list of all tabs.
+@derive(Eq, Show) pub struct Tabs { pub rows: Vec<TabRow>, pub total: str, pub unit: str }
+
+/// The window over the stash: the labels, and beside them the list of tabs and the box about an item.
+@derive(Eq, Show) pub struct Stash {
+    pub at: win.Rect
+    pub s: f64
+    /// how wide the stash itself is; the rest is for what stands beside it
+    pub panel: f64
+    pub labels: Vec<Label> = []
+    pub item: Vec<Line> = []
+    pub list: Option<Tabs> = .None
+}
+
+/// The line under the stash: total, the item under the mouse, and the switch for the unit.
+@derive(Eq, Show) pub struct Bar {
+    pub at: win.Rect
+    pub s: f64
+    pub unit: str
+    pub total: str
+    /// not all of it could be counted, or with old prices
+    pub warn: bool
+    /// what all tabs are worth together
+    pub overall: Option<str>
+    pub line: str
+    pub ink: Ink
+}
+
+@derive(Copy, Eq, Show) pub struct Button { pub at: win.Rect, pub on: bool }
+
+const BESIDE: f64 = 414.0           // the widest thing beside the stash, with its distance
+const ROW: f64 = 29.0
+const HEAD: f64 = 46.0
+
+pub fn Tabs.high(t: Tabs, s: f64) -> f64 { (HEAD + t.rows.len().to_f64() * ROW + 52.0) * s }
+
+/// The words about the prices, and whether they are a warning.
+pub fn price_note(shop: app.shop.Shop, unknown: u64, failed: bool, zone: i64) -> (str, bool) {
+    let .Some(b) = shop.book else { return if failed { ("No prices: poe.ninja can't be reached", true) } else { ("Loading prices…", false) } }
+    let age = ((shop.now - b.when) / 60.0).to_i64()
+    let note = if unknown > 0 { "$unknown not priced · " } else { "" }
+    note.push("prices from ${clock(b.when, zone, if age < 720 { "%H:%M" } else { "%d %b %H:%M" })} · ${b.league}")
+    (note, age > 45)
+}
+
+/// A moment (seconds since 1970) as the player's clock shows it.
+pub fn clock(when: f64, zone: i64, form: str) -> str {
+    std.time.format_civil(std.time.at_offset(std.time.Timestamp { ns: when.floor().to_i64() * 1_000_000_000 }, zone), form)
+}
+
+pub fn Hud.on_stash(mut h: Hud, move state: Option<eyes.StashState>, k: Known) {
+    h.state = state
+    h.turn += 1
+    h.draw_stash(k)
+}
+
+/// Works out the windows of the stash anew: after a new state, new prices, another unit or setting, or when a tab was stored.
+pub fn Hud.draw_stash(mut h: Hud, k: Known) {
+    let got = h.stash_windows(k)
+    let (stash, bar, button) = move got
+    h.stash = move stash
+    h.bar = move bar
+    h.button = button
+}
+
+priv fn Hud.stash_windows(h: Hud, k: Known) -> (Option<Stash>, Option<Bar>, Option<Button>) {
+    let .Some(st) = h.state else { return (.None, .None, .None) }
+    let .Some(r) = h.rect else { return (.None, .None, .None) }
+    let c = h.choice
+    let s = st.scale
+    let slots = k.layouts[st.layout].slots
+    let (rows, total, unknown) = valued(st, k.shop.book, c.unit)
+    let (pw, ph) = eyes.panel_size(r.h.to_u64())
+    let (gx, gy) = (r.x.to_f64(), r.y.to_f64())
+    let missing: Vec<(u64, str)> = if c.missing { not_owned(st, slots, k.shop.book, c.unit) } else { [] }
+    let labels: Vec<Label> = if c.labels { labels_of(st, slots, rows, missing) } else { [] }
+
+    // the line under the stash
+    let bottom = st.origin.1 - eyes.ORIGIN.1 * s + 1130.0 * s
+    let lowest = -1.0e9f64
+    for sl in slots { if !sl.opt { lowest = std.f64.max(lowest, st.origin.1 + (sl.y + sl.h) * s) } }
+    let (note, stale) = price_note(k.shop, unknown, h.failed, k.zone)
+    if st.unseen > 0 && k.shop.book.is_some() {
+        note = "${st.unseen} slots still covered · $note"
+        stale = true
+    }
+    let ink = if stale { Ink.Warn } else { Ink.Dim }
+    if !c.labels {                      // the slots already say it all; the item is only named when they are off
+        if st.hover is .Some(i) { if rows[i] is .Some(row) {
+            let (words, look) = about_row(row)
+            note = words
+            ink = look
+        } }
+    }
+    let rate = if k.tracker.rates is .Some(rates) { rate_of(rates, c.unit) } else { 0.0 }
+    let counted = c.track && !st.guild && k.tracker.rates.is_some() && k.tracker.price_league == Option.Some(c.league.clone())
+        && (match k.tracker.league(c.league) { .Some(l) => l.tabs.len() > 0, .None => false })
+    let overall = if counted { Option.Some(trade.show(.Some(k.tracker.total(c.league) * rate))) } else { Option<str>.None }
+    let partial = st.unseen > 0 || unknown > 0
+    let bar = Bar {
+        at: placed(gx + 40.0 * s, gy + std.f64.max(bottom, lowest + 6.0 * s), 916.0 * s, 38.0 * s), s, unit: c.unit.clone()
+        total: if partial { "≥ ${trade.show(.Some(total))}" } else { trade.show(.Some(total)) }, warn: partial || stale, overall: overall.clone(), line: note, ink
+    }
+
+    // the button and the list of all tabs
+    let list: Option<Tabs> = .None
+    let button: Option<Button> = .None
+    if overall is .Some(all) {
+        button = .Some(Button { at: placed(gx + (882.0 - 20.0) * s, gy + (101.0 - 20.0) * s, 40.0 * s, 40.0 * s), on: c.overall })
+        if c.overall { list = .Some(Tabs { rows: tab_rows(k.tracker, c.league, rate, st.tab, k.layouts), total: all.clone(), unit: c.unit.clone() }) }
+    }
+    let item = item_lines(st, slots, rows, k, c.unit)
+    if labels.is_empty() && item.is_empty() && list.is_none() { return (.None, .Some(bar), button) }
+    // always as large as with everything in it: a window that changes its size has to be made anew by the graphics card
+    let at = placed(gx, gy, pw.to_f64() + BESIDE * s, ph.to_f64())
+    (.Some(Stash { at, s, panel: pw.to_f64(), labels, item, list }), .Some(bar), button)
+}
+
+pub fn rate_of(r: book.Rates, unit: str) -> f64 { match unit { "exalted" => r.exalted, "chaos" => r.chaos, _ => r.divine } }
+
+priv fn labels_of(st: eyes.StashState, slots: [eyes.Slot], rows: [Option<Row>], missing: [(u64, str)]) -> Vec<Label> {
+    let out: Vec<Label> = []
+    for (i, price) in missing { out.push(Label { slot: i, at: eyes.slot_rect(slots[i], st.origin, st.scale), text: price.clone(), missing: true }) }
+    for i in 0..rows.len {
+        let .Some(row) = rows[i] else { continue }
+        if row.stack is .Some(stack) && st.clear[i] { out.push(Label { slot: i, at: eyes.slot_rect(slots[i], st.origin, st.scale), text: trade.show(.Some(stack)) }) }
+    }
+    out
+}
+
+/// What the line says about the item under the mouse.
+priv fn about_row(row: Row) -> (str, Ink) {
+    let name = row.name ?? ""
+    let .Some(each) = row.each else { return ("${if name.is_empty() { "Unknown item" } else { name }} · no price", .Warn) }
+    let line = "$name · ${trade.show(.Some(each))} each"
+    if row.count is .Some(count) && count > 1 { line.push(" · $count for ${trade.show(row.stack)}") }
+    (line, .Text)
+}
+
+priv fn tab_rows(tracker: book.Tracker, league: str, rate: f64, open: str, layouts: [eyes.Layout]) -> Vec<TabRow> {
+    let tabs = tracker.tabs(league)
+    let out: Vec<TabRow> = [TabRow { tab: t.tab.clone(), worth: .Some(trade.show(.Some(t.worth * rate))), open: t.tab == open } for t in tabs]
+    let left: u64 = 0
+    for l in layouts { if !tabs.any({ t => t.tab == l.tab }) { left += 1 } }
+    if left > 0 { out.push(TabRow { tab: "$left more tab${if left > 1 { "s" } else { "" }}", worth: .None, open: false }) }
+    out
+}
+
+/// The box about the item under the mouse: the price of one, and what it does in the game's own words.
+priv fn item_lines(st: eyes.StashState, slots: [eyes.Slot], rows: [Option<Row>], k: Known, unit: str) -> Vec<Line> {
+    let .Some(i) = st.hover else { return [] }
+    let name: str = ""
+    let (count, stack): (Option<u64>, Option<f64>) = (.Some(0), .None)
+    let owned = false
+    if rows[i] is .Some(row) {
+        name = row.name ?? ""
+        count = row.count
+        stack = row.stack
+        owned = true
+    } else if !slots[i].opt { name = slots[i].name ?? "" }
+    if name.is_empty() { return [] }
+    let one: Option<str> = .None
+    if k.shop.book is .Some(b) {
+        if b.divine.get_cloned(name) is .Some(worth) {
+            let (price, short) = trade.readable(worth, unit, b.rates)
+            one = .Some("1 = ${trade.show(.Some(price))} ${app.shop.short(short)}")
+        }
+    }
+    let out: Vec<Line> = [Line { text: name.clone(), px: 20.0, bold: true, ink: .Bright }]
+    out.push(match one { .Some(t) => Line { text: t, px: 24.0, bold: true, ink: .Text }, .None => Line { text: "No price on poe.ninja", px: 24.0, bold: true, ink: .Dim } })
+    if !owned { out.push(Line { text: "You don't own this", px: 16.0, bold: false, ink: .Missing }) }
+    else if count is .Some(n) { out.push(Line { text: if stack.is_some() { "You have $n = ${trade.show(stack)} ${app.shop.short(unit)}" } else { "You have $n" }, px: 16.0, bold: false, ink: .Dim }) }
+    else { out.push(Line { text: "The amount can't be read", px: 16.0, bold: false, ink: .Warn }) }
+    if k.about.get_cloned(name) is .Some(words) { out.push(Line { text: words, px: 16.0, bold: false, ink: .Text }) }
+    out
+}
+
+/// Where the mouse is. Returns whether something has to be drawn anew. Asked some 30 times a second while the stash is
+/// open, else 10 times while the soul core is there; without both there is no need to ask.
+pub fn Hud.follow_mouse(mut h: Hud, x: i64, y: i64, now: f64, layouts: [eyes.Layout]) -> bool {
+    let changed = false
+    if h.state is .Some(st) && h.rect is .Some(r) && h.choice.labels {
+        let under = h.tip.look(st, layouts[st.layout].slots, h.turn, (x - r.x).to_f64(), (y - r.y).to_f64(), now)
+        if under != h.under {
+            h.under = under
+            changed = true
+        }
+    }
+    if h.core is .Some(c) {
+        let near = c.near(x, y)
+        if near != h.near {
+            h.near = near
+            changed = true
+        }
+    }
+    changed
+}
+
+/// Whether the mouse has to be asked for now, and how often: milliseconds between two looks.
+pub fn Hud.looks(h: Hud) -> Option<u64> {
+    if h.stash.is_some() && h.choice.labels { .Some(30) } else if h.core.is_some() { .Some(90) } else { .None }
+}
+
+// ---------- the crystals that power the temple ----------
+/// Atziri's Soul Core beside the minimap, with the number of temple runs. The ring around it fills with every crystal for
+/// the next one.
+@derive(Copy, Eq, Show) pub struct Core {
+    pub at: win.Rect
+    pub tries: i64
+    pub filled: i64
+    /// no room for more: the ring is closed
+    pub full: bool
+}
+
+const CORE: f64 = 82.0              // across, in the units of eyes.reader
+const CORE_LEAST: f64 = 58.0        // and in pixels, so that it can always be read
+
+/// (runs, pieces of the ring, whether there is no room for more)
+pub fn tries(count: i64, limit: i64, paid: bool) -> (i64, i64, bool) {
+    let (full, one) = (count >= limit, eyes.PER_RUN.to_i64())
+    (count / one + if paid { 1 } else { 0 }, if full { one } else { count % one }, full)
+}
+
+/// It steps aside while the mouse is near, so that nothing of the game is ever hidden behind it.
+pub fn Core.near(c: Core, x: i64, y: i64) -> bool {
+    let n = (c.at.w.to_f64() * 0.6).round_ties_even().to_i64()
+    x >= c.at.x - n && x < c.at.x + c.at.w + n && y >= c.at.y - n && y < c.at.y + c.at.h + n
+}
+
+/// Read at the console. The settings are to be saved after this one, and after the next two when they say so.
+pub fn Hud.on_crystals(mut h: Hud, stock: eyes.Stock) {
+    h.choice.crystals = .Some((stock.crystals.to_i64(), stock.limit.to_i64()))
+    if stock.paid is .Some(paid) { h.choice.run_paid = paid }
+    h.draw_crystals()
+}
+
+/// A Vaal Beacon gave one.
+pub fn Hud.on_crystal_won(mut h: Hud) -> bool {
+    let .Some((count, limit)) = h.choice.crystals else { return false }
+    if count >= limit { return false }
+    h.choice.crystals = .Some((count + 1, limit))
+    h.draw_crystals()
+    true
+}
+
+/// The player went somewhere: a new temple uses up the run that was paid for. Coming back through a portal is no new run.
+pub fn Hud.on_place(mut h: Hud, code: Option<str>, seed: i64) -> bool {
+    if !(code ?? "").starts_with("IncursionTemple") || seed == h.choice.temple_seed { return false }
+    h.choice.temple_seed = seed
+    h.choice.run_paid = false
+    h.draw_crystals()
+    true
+}
+
+/// Whether to look out for beacons: in a map, once the crystals were read.
+pub fn Hud.minds_beacons(h: Hud, may_craft: bool, code: Option<str>) -> bool {
+    h.choice.crystals.is_some() && h.choice.show_crystals && !may_craft && !(code ?? "").starts_with("Incursion")
+}
+
+pub fn Hud.draw_crystals(mut h: Hud) {
+    h.core = .None
+    let (.Some((count, limit)), .Some(r)) = (h.choice.crystals, h.rect) else { return }
+    // the console has a counter of its own; the world map, the stash and the bag cover the place
+    if !h.choice.show_crystals || h.covered || h.stash_open || h.bag || h.console_open { return }
+    let s = eyes.scale_for(r.h.to_u64())
+    let d = std.f64.max(CORE * s, CORE_LEAST)
+    let (runs, filled, full) = tries(count, limit, h.choice.run_paid)
+    // beside the minimap, which is some 402 units wide; below 310 begin the quests and the bonuses of the area
+    h.core = .Some(Core { at: placed((r.x + r.w).to_f64() - 414.0 * s - d, r.y.to_f64() + 304.0 * s - d, d, d), tries: runs, filled, full })
+}
+
+pub fn Hud.on_panel(mut h: Hud, covered: bool) { h.covered = covered; h.draw_crystals() }
+pub fn Hud.on_stash_open(mut h: Hud, open: bool) { h.stash_open = open; h.draw_crystals() }
+pub fn Hud.on_bag(mut h: Hud, open: bool) { h.bag = open; h.draw_crystals() }
+
+pub fn Hud.on_console_open(mut h: Hud, open: bool) {
+    h.console_open = open
+    h.vaults = []
+    h.vault = .None
+    h.draw_crystals()
+}
+
+/// The game came to the front, or left it.
+pub fn Hud.on_game(mut h: Hud, rect: Option<win.Rect>, k: Known) {
+    h.rect = rect
+    h.near = false
+    if rect.is_none() {                 // the list and the map have to be asked for again; the rest comes back by itself
+        h.map = .None
+        h.items = .None
+    }
+    h.draw_stash(k)
+    h.draw_crystals()
+    h.draw_vaults(k.shop)
+}
+
+/// All that the watcher tells. Returns whether the settings are worth saving. `follow_mouse` has to come right after it, and
+/// `Keeper.track` after a new state of the stash; the picture of the console is for the temple planner.
+/// me: the character played last, if the game's log tells.
+pub fn Hud.hear(mut h: Hud, n: eyes.News, k: Known, table: eyes.Table, bonuses: [book.Bonus], me: Option<view book.Character>) -> bool {
+    match n {
+        .Game { rect } => { h.on_game(match rect { .Some(r) => .Some(win.Rect { x: r.x, y: r.y, w: r.w, h: r.h }), .None => .None }, k); false }
+        .Stash { state } => { h.on_stash(state.clone(), k); false }
+        .StashOpen { on } => { h.on_stash_open(on); false }
+        .Console { .. } => false
+        .ConsoleOpen { on } => { h.on_console_open(on); false }
+        .Crystals { stock } => { h.on_crystals(stock); true }
+        .CrystalWon => h.on_crystal_won()
+        .Panel { on } => { h.on_panel(on); false }
+        .Vault { name } => { h.on_vault(name, k.shop); false }
+        .Campaign { found } => h.on_map(found.clone(), table, bonuses, me)
+    }
+}
+
+// ---------- the Reliquary Vaults ----------
+@derive(Eq, Show) pub struct VaultRow { pub name: str, pub price: str, pub note: str }
+@derive(Eq, Show) pub struct Vault { pub at: win.Rect, pub s: f64, pub rows: Vec<VaultRow> }
+
+const VAULT_ROW: f64 = 62.0
+const VAULT_WIDE: f64 = 470.0
+
+/// The unique that was pointed at, "" if its name could not be read. The last three stay.
+pub fn Hud.on_vault(mut h: Hud, name: str, shop: app.shop.Shop) {
+    if !h.console_open || !h.choice.temple { return }
+    if !name.is_empty() || h.vaults.is_empty() {
+        let rows: Vec<str> = [name.clone()]
+        for v in h.vaults { if !v.is_empty() && v != name && rows.len() < 3 { rows.push(v.clone()) } }
+        h.vaults = rows
+    }
+    h.draw_vaults(shop)
+}
+
+pub fn Hud.vault_row(h: Hud, name: str, shop: app.shop.Shop) -> VaultRow {
+    if name.is_empty() { return VaultRow { name: "", price: "", note: "The item's name could not be read" } }
+    let .Some(b) = shop.book else { return VaultRow { name: name.clone(), price: "…", note: "loading the price" } }
+    if shop.uniques.is_empty() { return VaultRow { name: name.clone(), price: if h.no_uniques { "?" } else { "…" }, note: if h.no_uniques { "poe.ninja can't be reached" } else { "loading the price" } } }
+    let .Some((low, high, copies)) = shop.uniques.get_cloned(name) else { return VaultRow { name: name.clone(), price: "?", note: "no uncorrupted copy for sale" } }
+    let rate = b.rates.get_cloned(h.choice.unit) ?? 1.0
+    let price = trade.show(.Some(low * rate))
+    let most = trade.show(.Some(high * rate))
+    if most != price { price.push(" – $most") }
+    price.push(match h.choice.unit { "divine" => " div", "exalted" => " ex", _ => " chaos" })
+    VaultRow { name: name.clone(), price, note: "not corrupted · ${app.shop.grouped(copies)} for sale" }
+}
+
+pub fn Hud.draw_vaults(mut h: Hud, shop: app.shop.Shop) {
+    h.vault = .None
+    if h.vaults.is_empty() || !h.console_open { return }
+    let .Some(r) = h.rect else { return }
+    let s = eyes.scale_for(r.h.to_u64())
+    let rows: Vec<VaultRow> = [h.vault_row(n, shop) for n in h.vaults]
+    h.vault = .Some(Vault { at: placed(r.x.to_f64() + 14.0 * s, r.y.to_f64() + 14.0 * s, VAULT_WIDE * s, VAULT_ROW * s * rows.len().to_f64()), s, rows })
+}
+
+// ---------- the campaign map ----------
+/// A ring around a bonus that is still to take; the place is in the window.
+@derive(Copy, Eq, Show) pub struct Ring { pub x: f64, pub y: f64, pub r: f64 }
+
+/// The rings on the campaign map and the list beside it.
+@derive(Eq, Show) pub struct Sheet {
+    pub at: win.Rect
+    pub s: f64
+    pub rings: Vec<Ring> = []
+    /// where the list hangs: its right upper corner, in the window
+    pub corner: (f64, f64)
+    pub title: str
+    pub rows: Vec<eyes.Row> = []
+    pub notes: Vec<str> = []
+}
+
+/// A map was seen, or it was closed. me: the character played last, if the game's log tells. Returns whether something
+/// new is worth remembering in the settings.
+pub fn Hud.on_map(mut h: Hud, got: Option<eyes.Found>, table: eyes.Table, bonuses: [book.Bonus], me: Option<view book.Character>) -> bool {
+    h.map = .None
+    let .Some(found) = got else { return false }
+    if h.rect.is_none() || !h.choice.map { return false }
+    h.listed = false
+    let known: Map<str, str> = match me { .Some(c) => book.known(bonuses, c), .None => Map.new() }
+    let sum = eyes.summary(table, found, known)
+    let new = false
+    if me is .Some(c) && found.act.is_some() {          // the buffs are not in the log, so remember what the map showed
+        let name = c.name ?? ""
+        let seen = h.choice.seen.get_cloned(name) ?? Map.new()
+        for r in sum.rows {
+            if (r.state == "open" || r.state == "done") && seen.get_cloned(r.name) != Option.Some(r.state.clone()) {
+                seen.insert(r.name.clone(), r.state.clone())
+                new = true
+            }
+        }
+        if new { h.choice.seen.insert(name.clone(), seen) }
+    }
+    let notes: Vec<str> = []
+    if !sum.note.is_empty() { notes.push(sum.note.clone()) }
+    if sum.rows.any({ r => r.state == "away" }) { notes.push("– you have not been in that area yet") }
+    if sum.rows.any({ r => r.state == "ask" }) { notes.push("· the map does not show these, check them yourself") }
+    let eyes.Summary { title, rows, .. } = move sum
+    h.show_list(found.marks, move title, move rows, move notes)
+    new
+}
+
+/// The list for all acts at once; the same key closes it.
+pub fn Hud.show_missing(mut h: Hud, bonuses: [book.Bonus], me: Option<view book.Character>) {
+    if h.rect.is_none() || h.listed && h.map.is_some() {
+        h.map = .None
+        h.listed = false
+        return
+    }
+    h.listed = true
+    let .Some(c) = me else {
+        h.show_list([], "The game's log file was not found", [], [])
+        return
+    }
+    let m = book.missing(bonuses, c, h.choice.seen.get_cloned(c.name ?? "") ?? Map.new())
+    let rows: Vec<eyes.Row> = [row_of("open", b) for b in m.sure]
+    for b in m.unsure { rows.push(row_of("ask", b)) }
+    let notes: Vec<str> = ["${m.done.len()} more you already have"]
+    if !m.unsure.is_empty() { notes.push("· open that act's map (U) once and I will know") }
+    h.show_list([], "Level ${c.level} character: ${m.sure.len()} missing", move rows, move notes)
+}
+
+priv fn row_of(state: str, b: book.Bonus) -> eyes.Row {
+    eyes.Row { state: state.clone(), name: b.name.clone(), area: if b.act < 7 { "Act ${b.act}, ${b.area}" } else { b.area.clone() }, reward: b.reward.clone() }
+}
+
+priv fn Hud.show_list(mut h: Hud, marks: [eyes.Mark], move title: str, move rows: Vec<eyes.Row>, move notes: Vec<str>) {
+    let .Some(r) = h.rect else { return }
+    let s = eyes.scale_for(r.h.to_u64())
+    // the box of the list
+    let (names, rests) = (0.0f64, 0.0f64)
+    for row in rows {
+        names = std.f64.max(names, at_most(row.name, 16.0 * s))
+        rests = std.f64.max(rests, at_most("${row.reward} · ${row.area}", 16.0 * s))
+    }
+    let wide = std.f64.max(names + rests + 40.0 * s, at_most(title, 20.0 * s))
+    for n in notes { wide = std.f64.max(wide, at_most(n, 16.0 * s)) }
+    wide = std.f64.min(wide + 32.0 * s, r.w.to_f64() - 24.0 * s)
+    let right = r.w.to_f64() - 24.0 * s
+    let low = 150.0 * s + (46.0 + 25.0 * (rows.len() + notes.len()).to_f64() + 8.0) * s
+    let (x0, y0, x1, y1) = (right - wide, 150.0 * s, right, low)
+    let rings: Vec<Ring> = [Ring { x: m.x, y: m.y, r: m.r * 1.45 } for m in marks if m.open]
+    for g in rings {
+        let out = g.r + 4.0 * s
+        x0 = std.f64.min(x0, g.x - out)
+        y0 = std.f64.min(y0, g.y - out)
+        x1 = std.f64.max(x1, g.x + out)
+        y1 = std.f64.max(y1, g.y + out)
+    }
+    // whole pixels inside the game's picture
+    let (left, top) = (std.f64.max(x0.floor(), 0.0), std.f64.max(y0.floor(), 0.0))
+    let at = placed(r.x.to_f64() + left, r.y.to_f64() + top, std.f64.min(x1.ceil() + 1.0, r.w.to_f64()) - left, std.f64.min(y1.ceil() + 1.0, r.h.to_f64()) - top)
+    for g in mut rings {
+        g.x -= left
+        g.y -= top
+    }
+    h.map = .Some(Sheet { at, s, rings, corner: (right - left, 150.0 * s - top), title, rows, notes })
+}
+
+// ---------- the tracker ----------
+/// Stores a tab once it has been read in full and stands still.
+pub struct Keeper {
+    /// the tab that is open, and what was stored of it
+    priv open: Option<(str, Option<Map<str, i64>>)> = .None
+    /// league, tab and contents that wait to be stored, and when it is time
+    priv new: Option<(str, str, Map<str, i64>)> = .None
+    pub due: Option<f64> = .None
+}
+
+pub fn Keeper.new() -> Keeper { Keeper {} }
+
+/// A new state of the stash. now: seconds, of the clock that never jumps. Returns whether something was stored: then the
+/// tracker's window and `draw_stash` have something new.
+pub fn Keeper.track(mut p: Keeper, state: Option<eyes.StashState>, c: Choice, mut t: book.Tracker, now: f64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let .Some(st) = state else { return p.leave(mut t)? }
+    if st.guild || !c.track || c.league.is_empty() { return p.leave(mut t)? }
+    let stored = false
+    let same = match p.open { .Some(o) => o.0 == st.tab, .None => false }
+    if !same {
+        stored = p.flush(mut t)?
+        p.open = .Some((st.tab.clone(), .None))
+    }
+    let before: Map<str, i64> = match t.league(c.league) { .Some(l) => match l.tabs.get_view(st.tab) { .Some(tab) => tab.items.clone(), .None => Map.new() }, .None => Map.new() }
+    let items: Vec<(Option<str>, Option<i64>)> = []
+    for item in st.items { if item is .Some(it) { items.push((it.name.clone(), match it.count { .Some(n) => Option.Some(n.to_i64()), .None => Option<i64>.None })) } }
+    let .Some(held) = book.contents(st.unseen, items, before) else { return stored }
+    let last: Option<Map<str, i64>> = match p.new { .Some(n) => Option.Some(n.2.clone()), .None => match p.open { .Some(o) => o.1.clone(), .None => Option<Map<str, i64>>.None } }
+    if last is .Some(l) && l == held { return stored }
+    // the first look at a tab has to last; later changes were already seen twice
+    let first = match p.open { .Some(o) => o.1.is_none(), .None => true }
+    p.new = .Some((c.league.clone(), st.tab.clone(), held))
+    p.due = .Some(now + if first { 1.5 } else { 0.5 })
+    stored
+}
+
+priv fn Keeper.leave(mut p: Keeper, mut t: book.Tracker) -> bool needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let stored = p.flush(mut t)?
+    p.open = .None
+    stored
+}
+
+/// The tab was left: keep a change that was already certain.
+priv fn Keeper.flush(mut p: Keeper, mut t: book.Tracker) -> bool needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let sure = match p.open { .Some(o) => o.1.is_some(), .None => false }
+    let stored = if sure { p.store(mut t)? } else { false }
+    p.due = .None
+    p.new = .None
+    stored
+}
+
+/// To be called when `due` has come.
+pub fn Keeper.tick(mut p: Keeper, mut t: book.Tracker, now: f64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let .Some(due) = p.due else { return false }
+    if now < due { return false }
+    p.store(mut t)?
+}
+
+priv fn Keeper.store(mut p: Keeper, mut t: book.Tracker) -> bool needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    p.due = .None
+    let .Some((league, tab, held)) = p.new.take() else { return false }
+    p.open = .Some((tab.clone(), .Some(held.clone())))
+    t.record(league, tab, held)?
+    true
+}
+
+/// A picture made ready for `app.icons`: in the middle of a square and as large as it is shown, for the graphics card only
+/// takes every second dot of one that is much too large. side: in pixels.
+pub fn squared(bytes: [u8], side: u32) -> Option<Vec<u8>> {
+    let img = image.decode(bytes, image.Caps.default()) catch { _ => return .None }
+    if img.w == 0 || img.h == 0 || side == 0 { return .None }
+    let most = std.num.max(img.w, img.h)
+    let (w, h) = (std.num.max(1, (img.w * side + most / 2) / most), std.num.max(1, (img.h * side + most / 2) / most))
+    let small = image.resize(img, w, h) catch { _ => return .None }
+    let out: Vec<u8> = Vec.filled((side * side * 4).to_u64(), 0)
+    let (left, top) = (((side - w) / 2).to_u64(), ((side - h) / 2).to_u64())
+    let wide = (w * 4).to_u64()
+    for y in 0..h.to_u64() {
+        let from_ = y * wide
+        let to = ((top + y) * side.to_u64() + left) * 4
+        for i in 0..wide { out[to + i] = small.pixels[from_ + i] }
+    }
+    let png = image.png_encode(image.Image { w: side, h: side, pixels: out }) catch { _ => return .None }
+    .Some(png)
+}

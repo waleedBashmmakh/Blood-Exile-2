@@ -1,0 +1,190 @@
+/// Pillow's Image.resize, to the last bit: what the Python version compares with was made with it.
+namespace eyes
+
+@derive(Copy, Eq)
+priv enum Filter { Box, Bicubic, Lanczos }
+
+priv const BITS: u64 = 22           // the weights are whole numbers, this many bits after the point
+
+priv fn _reach(f: Filter) -> f64 {
+    match f {
+        .Box => 0.5,
+        .Bicubic => 2.0,
+        .Lanczos => 3.0,
+    }
+}
+
+priv fn _weight(f: Filter, x: f64) -> f64 {
+    match f {
+        .Box => if x > -0.5 && x <= 0.5 { 1.0 } else { 0.0 },
+        .Bicubic => {
+            let a = x.abs()
+            if a < 1.0 {
+                ((-0.5 + 2.0) * a - (-0.5 + 3.0)) * a * a + 1.0
+            } else if a < 2.0 {
+                (((a - 5.0) * a + 8.0) * a - 4.0) * -0.5
+            } else { 0.0 }
+        }
+        .Lanczos => if -3.0 <= x && x < 3.0 { _sinc(x) * _sinc(x / 3.0) } else { 0.0 },
+    }
+}
+
+priv fn _sinc(x: f64) -> f64 {
+    if x == 0.0 { return 1.0 }
+    let y = x * std.f64.PI
+    std.f64.sin(y) / y
+}
+
+/// Which pixels make up each new one, and how much each counts.
+priv struct Weights { firsts: Vec<u64>, counts: Vec<u64>, wide: u64, k: Vec<i32> }
+
+priv fn _weights(size: u64, from_: f32, to: f32, out: u64, f: Filter) -> Weights {
+    let scale = (to - from_).to_f64() / out.to_f64()
+    let wide = std.f64.max(scale, 1.0)
+    let reach = _reach(f) * wide
+    let taps = std.f64.ceil(reach).to_u64() * 2 + 1
+    let w = Weights { firsts: Vec.with_capacity(out), counts: Vec.with_capacity(out), wide: taps, k: Vec.filled(out * taps, 0i32) }
+    let row: Vec<f64> = Vec.filled(taps, 0.0)
+    for i in 0..out {
+        let middle = from_.to_f64() + (i.to_f64() + 0.5) * scale
+        let first = std.num.max((middle - reach + 0.5).to_i64(), 0)
+        let last = std.num.min((middle + reach + 0.5).to_i64(), size.to_i64())
+        let n = (last - first).to_u64()
+        let sum: f64 = 0.0
+        for x in 0..n {
+            row[x] = _weight(f, ((x.to_i64() + first).to_f64() - middle + 0.5) * (1.0 / wide))
+            sum += row[x]
+        }
+        for x in 0..n {
+            let share = if sum != 0.0 { row[x] / sum } else { row[x] }
+            let whole = share * (1u64 << BITS).to_f64()
+            w.k[i * taps + x] = (if share < 0.0 { whole - 0.5 } else { whole + 0.5 }).to_i32()
+        }
+        w.firsts.push(first.to_u64())
+        w.counts.push(n)
+    }
+    w
+}
+
+@inline
+@overflow(wrap)
+priv fn _clipped(sum: i32) -> u8 { std.num.clamp(sum >> 22, 0, 255).to_u8() }
+
+/// src: h rows of w pixels with `ch` bytes each, without gaps. box: the part of it to use, (left, top, right, bottom).
+priv fn _resize(src: [u8], w: u64, h: u64, ch: u64, to_w: u64, to_h: u64, f: Filter, part: Option<(f32, f32, f32, f32)>) -> Vec<u8> {
+    if w * h * to_w * to_h == 0 { return Vec.filled(to_w * to_h * ch, 0u8) }
+    let (left, top, right, bottom) = part ?? (0.0f32, 0.0f32, w.to_f32(), h.to_f32())
+    let across = to_w != w || left != 0.0 || right != to_w.to_f32()
+    let down = to_h != h || top != 0.0 || bottom != to_h.to_f32()
+    if !across && !down { return src[0..w * h * ch].to_vec() }
+    let ky = _weights(h, top, bottom, to_h, f)
+    // only the rows that are needed below
+    let first = if down { ky.firsts[0] } else { 0 }
+    let last = if down { ky.firsts[to_h - 1] + ky.counts[to_h - 1] } else { h }
+    let middle = if across {
+        let kx = _weights(w, left, right, to_w, f)
+        _across(src[first * w * ch..last * w * ch], w, last - first, ch, kx, to_w)
+    } else { src[first * w * ch..last * w * ch].to_vec() }
+    if !down { return middle }
+    _down(middle, to_w * ch, first, ky, to_h)
+}
+
+@overflow(wrap)
+priv fn _across(src: [u8], w: u64, h: u64, ch: u64, k: Weights, to_w: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(to_w * h * ch, 0u8)
+    let to = out.view_of_mut()
+    let start: i32 = 1 << 21
+    for y in 0..h {
+        let row = src[y * w * ch..(y + 1) * w * ch]
+        let into = y * to_w * ch
+        for x in 0..to_w {
+            let n = k.counts[x]
+            let ks = k.k.view_of()[x * k.wide..x * k.wide + n]
+            let from_ = k.firsts[x] * ch
+            if ch == 4 {
+                let sum = std.simd.i32x4.splat(start)
+                let px = row[from_..from_ + n * 4]
+                for i in 0..n {
+                    sum = sum + _four(std.bytes.load_u32_le(px, i * 4)) * std.simd.i32x4.splat(ks[i])
+                }
+                let s = sum.to_array()
+                to[into + x * 4] = _clipped(s[0])
+                to[into + x * 4 + 1] = _clipped(s[1])
+                to[into + x * 4 + 2] = _clipped(s[2])
+                to[into + x * 4 + 3] = _clipped(s[3])
+            } else {
+                for c in 0..ch {
+                    let sum = start
+                    for i in 0..n { sum += row[from_ + i * ch + c].to_i32() * ks[i] }
+                    to[into + x * ch + c] = _clipped(sum)
+                }
+            }
+        }
+    }
+    out
+}
+
+@inline(always)
+priv fn _four(v: u32) -> simd<i32, 4> {
+    std.simd.i32x4.from_array([(v & 255).to_i32(), ((v >> 8) & 255).to_i32(), ((v >> 16) & 255).to_i32(), (v >> 24).to_i32()])
+}
+
+@overflow(wrap)
+priv fn _down(src: [u8], wide: u64, first: u64, k: Weights, to_h: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(wide * to_h, 0u8)
+    let to = out.view_of_mut()
+    let start: i32 = 1 << 21
+    for y in 0..to_h {
+        let n = k.counts[y]
+        let ks = k.k.view_of()[y * k.wide..y * k.wide + n]
+        let from_ = k.firsts[y] - first
+        let rows = src[from_ * wide..(from_ + n) * wide]
+        let into = y * wide
+        let x: u64 = 0
+        while x + 8 <= wide {
+            let sum = std.simd.i32x8.splat(start)
+            for i in 0..n {
+                sum = sum + _eight(std.bytes.load_u64_le(rows, i * wide + x)) * std.simd.i32x8.splat(ks[i])
+            }
+            let s = std.simd.i32x8.clamp(sum >> std.simd.i32x8.splat(22), 0, 255).to_array()
+            std.bytes.store_u64_le_slice(mut to, into + x, s[0].to_u64() | (s[1].to_u64() << 8) | (s[2].to_u64() << 16) | (s[3].to_u64() << 24)
+                | (s[4].to_u64() << 32) | (s[5].to_u64() << 40) | (s[6].to_u64() << 48) | (s[7].to_u64() << 56))
+            x += 8
+        }
+        while x < wide {
+            let sum = start
+            for i in 0..n { sum += rows[i * wide + x].to_i32() * ks[i] }
+            to[into + x] = _clipped(sum)
+            x += 1
+        }
+    }
+    out
+}
+
+@inline(always)
+priv fn _eight(v: u64) -> simd<i32, 8> {
+    std.simd.i32x8.from_array([
+        (v & 255).to_i32(), ((v >> 8) & 255).to_i32(), ((v >> 16) & 255).to_i32(), ((v >> 24) & 255).to_i32(),
+        ((v >> 32) & 255).to_i32(), ((v >> 40) & 255).to_i32(), ((v >> 48) & 255).to_i32(), (v >> 56).to_i32(),
+    ])
+}
+
+/// The same for pictures with an opacity in the fourth byte: colours count as much as they can be seen.
+priv fn _resize_rgba(src: [u8], w: u64, h: u64, to_w: u64, to_h: u64, f: Filter) -> Vec<u8> {
+    if to_w == w && to_h == h { return src[0..w * h * 4].to_vec() }
+    let a = src[0..w * h * 4].to_vec()
+    for i in 0..w * h {
+        for c in 0..3 {
+            let t = a[i * 4 + c].to_u32() * a[i * 4 + 3].to_u32() + 128
+            a[i * 4 + c] = (((t >> 8) + t) >> 8).to_u8()
+        }
+    }
+    let out = _resize(a, w, h, 4, to_w, to_h, f, .None)
+    for i in 0..to_w * to_h {
+        let alpha = out[i * 4 + 3].to_u32()
+        if alpha != 0 && alpha != 255 {
+            for c in 0..3 { out[i * 4 + c] = std.num.min(255 * out[i * 4 + c].to_u32() / alpha, 255).to_u8() }
+        }
+    }
+    out
+}

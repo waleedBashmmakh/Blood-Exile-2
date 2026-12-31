@@ -1,0 +1,174 @@
+/// Copies parts of the screen into pictures.
+namespace win
+
+/// A picture: `w * h` points of red, green and blue, row after row without gaps. Use the same one again and again,
+/// then no memory is asked for while the player plays.
+pub struct Picture { pub w: u64 = 0, pub h: u64 = 0, pub rgb: Vec<u8> = [] }
+
+/// How long one picture of the whole game serves all looks of the same moment.
+const SAME_MOMENT: u64 = 150_000_000
+
+/// What copying needs, kept between copies. One for each thread that looks.
+pub linear struct Screen {
+    /// Our windows may be seen in a screen share.
+    pub shared: bool = false
+    priv canvas: Canvas = Canvas {}
+    priv last: Look = Look {}
+}
+
+/// The newest picture of the game window alone.
+priv struct Look { when: u64 = 0, place: Option<Rect> = .None, good: bool = false, picture: Picture = Picture {} }
+
+/// A bitmap in memory that Windows draws into and we read from, and one row on its way out.
+priv struct Canvas {
+    dc: u64 = 0
+    bitmap: u64 = 0
+    before: u64 = 0
+    bits: u64 = 0
+    w: i64 = 0
+    h: i64 = 0
+    row: Vec<u8> = []
+}
+
+pub fn Screen.open(shared: bool) -> Screen { Screen { shared } }
+
+pub fn Screen.close(move s: Screen) needs { Os } {
+    let Screen { canvas, .. } = move s
+    drop_canvas(canvas)
+}
+
+/// Gives the memory back, for the time the game is away. The next copy asks for it again.
+pub fn Screen.rest(mut s: Screen) needs { Os } {
+    drop_canvas(s.canvas)
+    s.canvas = Canvas {}
+    s.last = Look {}
+}
+
+/// A copy of that part of the screen, in `into`. False: there is none, and `into` means nothing.
+pub fn Screen.grab(mut s: Screen, x: i64, y: i64, w: i64, h: i64, mut into: Picture) -> bool needs { Os, Desktop } {
+    if !s.shared { return copy_screen(mut s.canvas, x, y, w, h, mut into) }
+    // our own windows are on the screen picture now, so ask Windows for the game window alone;
+    // that is always the whole window, so one picture serves all looks of the same moment
+    let .Some(place) = game_rect() else { return false }
+    if s.last.place != Option.Some(place) || std.perf.now_ns() - s.last.when > SAME_MOMENT {
+        s.last.good = copy_window(mut s.canvas, Desktop.foreground(), place.w, place.h, mut s.last.picture)
+        s.last.when = std.perf.now_ns()
+        s.last.place = .Some(place)
+    }
+    if !s.last.good { return false }
+    let left = x - place.x
+    let top = y - place.y
+    if w <= 0 || h <= 0 || left < 0 || top < 0 || left + w > place.w || top + h > place.h { return false }
+    s.last.picture.cut(left.to_u64(), top.to_u64(), w.to_u64(), h.to_u64(), mut into)
+    true
+}
+
+/// That part of the screen just as the player sees it, for a quick look at a small place.
+pub fn Screen.peek(mut s: Screen, x: f64, y: f64, w: f64, h: f64, mut into: Picture) -> bool needs { Os, Desktop } {
+    copy_screen(mut s.canvas, whole(x), whole(y), whole(w), whole(h), mut into)
+}
+
+/// The inside of any window as the window draws it, whatever lies over it.
+pub fn Screen.window(mut s: Screen, hwnd: u64, mut into: Picture) -> bool needs { Os, Desktop } {
+    let .Some(place) = Desktop.client(hwnd) else { return false }
+    copy_window(mut s.canvas, hwnd, place.w, place.h, mut into)
+}
+
+/// Like Python's round(): a half goes to the even neighbour.
+priv fn whole(x: f64) -> i64 {
+    let down = x.floor()
+    let n = down.to_i64()
+    let over = x - down
+    if over > 0.5 || over == 0.5 && n % 2 != 0 { n + 1 } else { n }
+}
+
+/// A part of this picture, in `into`.
+pub fn Picture.cut(p: Picture, x: u64, y: u64, w: u64, h: u64, mut into: Picture) {
+    into.size(w, h)
+    let line = w * 3
+    for row in 0..h {
+        let from = ((y + row) * p.w + x) * 3
+        into.rgb.copy_from_slice(row * line, p.rgb, from, line)
+    }
+}
+
+/// Makes room for `w * h` points. What was in the picture is worth nothing afterwards.
+pub fn Picture.size(mut p: Picture, w: u64, h: u64) {
+    p.w = w
+    p.h = h
+    p.rgb.resize_u8(w * h * 3, 0)
+}
+
+priv fn copy_screen(mut c: Canvas, x: i64, y: i64, w: i64, h: i64, mut into: Picture) -> bool needs { Os, Desktop } {
+    if !fit_canvas(mut c, w, h) { return false }
+    let from = Desktop.screen()
+    let ok = Os.blit(c.dc, 0, 0, w.to_i32(), h.to_i32(), from, x.to_i32(), y.to_i32(), 0x00CC0020) != 0
+    Desktop.leave_screen(from)
+    if ok { read_canvas(mut c, w, h, mut into) }
+    ok
+}
+
+priv fn copy_window(mut c: Canvas, hwnd: u64, w: i64, h: i64, mut into: Picture) -> bool needs { Os, Desktop } {
+    if !fit_canvas(mut c, w, h) || !Desktop.print(hwnd, c.dc) { return false }
+    read_canvas(mut c, w, h, mut into)
+    true
+}
+
+/// Makes the bitmap at least this large. False: Windows has no room for it, or there is nothing to copy.
+priv fn fit_canvas(mut c: Canvas, w: i64, h: i64) -> bool needs { Os } {
+    if w <= 0 || h <= 0 || w > 32767 || h > 32767 { return false }
+    if w <= c.w && h <= c.h { return true }
+    let wide = std.num.max(w, c.w)
+    let tall = std.num.max(h, c.h)
+    drop_canvas(c)
+    c = Canvas { dc: Os.memory_dc(0), w: wide, h: tall }
+    let head = BitmapHead { w: wide.to_i32(), h: -tall.to_i32() }
+    c.bitmap = Os.create_dib(c.dc, head, 0, mut c.bits, 0, 0)
+    if c.dc == 0 || c.bitmap == 0 {
+        drop_canvas(c)
+        c = Canvas {}
+        return false
+    }
+    c.before = Os.select(c.dc, c.bitmap)
+    true
+}
+
+priv fn drop_canvas(c: Canvas) needs { Os } {
+    if c.before != 0 { let _ = Os.select(c.dc, c.before) }
+    if c.bitmap != 0 { let _ = Os.delete_object(c.bitmap) }
+    if c.dc != 0 { let _ = Os.delete_dc(c.dc) }
+}
+
+/// The upper left part of the bitmap as a picture. Row by row, so that everything stays in the processor's cache.
+priv fn read_canvas(mut c: Canvas, w: i64, h: i64, mut into: Picture) needs { Os } {
+    let _ = Os.finish_drawing()
+    into.size(w.to_u64(), h.to_u64())
+    let bytes = w.to_u64() * 4
+    c.row.resize_u8(bytes, 0)
+    let line = w.to_u64() * 3
+    let step = c.w.to_u64() * 4
+    for y in 0..h.to_u64() {
+        Os.copy_out(mut c.row, c.bits + y * step, bytes)
+        let to = into.rgb.slice_mut(y * line, (y + 1) * line)
+        rgb_of_bgrx(c.row, mut to)
+    }
+}
+
+/// Windows keeps blue, green, red and an unused byte for each point.
+priv fn rgb_of_bgrx(from: [u8], mut to: [u8]) {
+    let turn = std.simd.u8x16.from_array([2, 1, 0, 6, 5, 4, 10, 9, 8, 14, 13, 12, 255, 255, 255, 255])
+    let n = from.len() / 4
+    let i: u64 = 0
+    // four points at once; each write covers four bytes of the next one, so the last few go one by one
+    while i + 6 <= n {
+        let four = std.simd.u8x16.load_slice(from, i * 4)
+        std.simd.u8x16.store_slice(std.simd.u8x16.swizzle(four, turn), mut to, i * 3)
+        i += 4
+    }
+    while i < n {
+        to[i * 3] = from[i * 4 + 2]
+        to[i * 3 + 1] = from[i * 4 + 1]
+        to[i * 3 + 2] = from[i * 4]
+        i += 1
+    }
+}

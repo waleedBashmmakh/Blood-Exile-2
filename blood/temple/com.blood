@@ -1,0 +1,550 @@
+/// The web view's side of the FFI: the objects it hands us, and the ones it wants from us.
+///
+/// WebView2 speaks COM: an object is an address, at which the address of a table of functions lies. Blood calls such
+/// functions by their address only inside a function that C could call too, so all of that is here. Our own objects are
+/// blocks of memory laid out the same way, with the addresses of our `@c_fn` functions in their tables.
+/// The numbers of the functions and the names of the interfaces come from Microsoft's `Microsoft.Web.WebView2.Core.dll`
+/// 1.0.2903.40.
+namespace temple
+
+/// What our objects and the window share. They find it by a number, so that a late call finds nobody instead of
+/// freed memory. No call into the web view happens while it is held: such a call can call us back at once.
+priv struct Room {
+    window: u64
+    /// the folder with the page's files
+    folder: str
+    /// scripts that run before the page's own ones
+    scripts: Vec<str>
+    env: u64 = 0
+    controller: u64 = 0
+    web: u64 = 0
+    /// the picture of the console waiting to be read, kept in memory only
+    shot: Vec<u8> = []
+    said: std.VecDeque<News> = std.VecDeque.new<News>()
+    /// how many requests were answered from the folder, and how many were refused
+    served: u64 = 0
+    refused: Vec<str> = []
+    closed: bool = false
+}
+
+/// What came from the web view or the window.
+@derive(Eq, Show)
+priv enum News { Said { text: str }, Broken { why: str, code: u32 }, Closed }
+
+const OK: u32 = 0
+const E_NOINTERFACE: u32 = 0x80004002
+const E_POINTER: u32 = 0x80004003
+
+/// The kinds of calls we want to get. Each one is an object of ours.
+const ENVIRONMENT_MADE: u64 = 1
+const CONTROLLER_MADE: u64 = 2
+const REQUESTED: u64 = 3
+const SAID: u64 = 4
+const NAVIGATES: u64 = 5
+const WANTS_WINDOW: u64 = 6
+const WANTS_PERMISSION: u64 = 7
+const WANTS_DOWNLOAD: u64 = 8
+const PROCESS_FAILED: u64 = 9
+
+// the names of the interfaces, as they are written; `iid` turns them into bytes
+const UNKNOWN: str = "00000000-0000-0000-C000-000000000046"
+const OPTIONS: str = "2FDE08A8-1E9A-4766-8C05-95A9CEB9D1C5"
+const OPTIONS_3: str = "4A5C436E-A9E3-4A2E-89C3-910D3513F5CC"
+const OPTIONS_4: str = "AC52D13F-0D38-475A-9DCA-876580D6793E"
+const SCHEME: str = "D60AC92C-37A6-4B26-A39E-95CFE59047BB"
+const WEB_4: str = "20D02D59-6DF2-42DC-BD06-F98A694B1302"
+const WEB_8: str = "E9632730-6E1E-43AB-B7B8-7B2C9E62E094"
+const WEB_22: str = "DB75DFC7-A857-4632-A398-6969DDE26C0A"
+const SETTINGS_8: str = "9E6B0E8F-86AD-4E81-8147-A9B5EDB68650"
+const CONTROLLER_3: str = "F9614724-5D2B-41DC-AEF7-73D62B51543B"
+
+priv fn iid_of(kind: u64) -> str {
+    match kind {
+        ENVIRONMENT_MADE => "4E8A3389-C9D8-4BD2-B6B5-124FEE6CC14D"
+        CONTROLLER_MADE => "6C4819F3-C9B7-4260-8127-C9F5BDE7F68C"
+        REQUESTED => "AB00B74C-15F1-4646-80E8-E76341D25D71"
+        SAID => "57213F19-00E6-49FA-8E07-898EA01ECBD2"
+        NAVIGATES => "9ADBE429-F36D-432B-9DDC-F8881FBD76E3"
+        WANTS_WINDOW => "D4C185FE-C81C-4989-97AF-2D3FA7AB5651"
+        WANTS_PERMISSION => "15E1C6A3-C72A-4DF3-91D7-D097FBEC6BFD"
+        WANTS_DOWNLOAD => "EFEDC989-C396-41CA-83F7-07F845A55724"
+        PROCESS_FAILED => "79E0AEA4-990B-42D9-AA1D-0FCC2E5BC7F1"
+        _ => UNKNOWN
+    }
+}
+
+/// The sixteen bytes of an interface's name: the first three groups lie in memory with their last byte first.
+priv fn iid(name: str) -> Vec<u8> {
+    let raw: Vec<u8> = []
+    let half: Option<u8> = .None
+    for c in std.bytes.of_str(name) {
+        let n = if c >= 48u8 && c <= 57u8 { c - 48u8 } else if c >= 65u8 && c <= 70u8 { c - 55u8 } else { continue }
+        match half {
+            .Some(h) => { raw.push(h * 16u8 + n); half = .None }
+            .None => half = .Some(n)
+        }
+    }
+    let out: Vec<u8> = []
+    for i in [3u64, 2, 1, 0, 5, 4, 7, 6, 8, 9, 10, 11, 12, 13, 14, 15] { out.push(raw[i]) }
+    out
+}
+
+// ---------- reading and writing at an address ----------
+priv fn word(at: u64) -> u64 needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u64>(at).read() }
+priv fn set_word(at: u64, value: u64) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u64>(at).write(value) }
+
+/// The address of function number `slot` of an object.
+priv fn method(this: u64, slot: u64) -> u64 needs { std.Unsafe } { word(word(this) + slot * 8) }
+
+priv fn leave(this: u64) needs { std.Unsafe, Com } { if this != 0 { let _ = Com.plain(method(this, 2), this) } }
+
+/// The same object under another of its names, 0 if it does not know it. Has to be left.
+priv fn also(this: u64, name: str) -> u64 needs { std.Unsafe, Com } {
+    let out: u64 = 0
+    if this == 0 || Com.query(method(this, 0), this, iid(name), mut out) != OK { 0 } else { out }
+}
+
+/// A text that the web view gave us; it is ours to free.
+priv fn taken(p: u64) -> str needs { std.Unsafe, Web, Shared } {
+    if p == 0 { return "" }
+    let n = Web.units_length(p)
+    let units: Vec<u16> = Vec.filled<u16>(n, 0)
+    if n > 0 { Web.copy_units_out(mut units, p, n * 2) }
+    Shared.task_free(p)
+    std.utf16.utf16_to_utf8_lossy(units)
+}
+
+/// A text for the web view, which frees it.
+priv fn given(s: str) -> u64 needs { Shared } {
+    let units = win.wide(s)
+    let p = Shared.task_alloc(units.len() * 2)
+    if p != 0 { Shared.move_units(p, units, units.len() * 2) }
+    p
+}
+
+/// The number of units before the zero.
+@export("temple_units_length")
+pub fn units_length(from: std.ffi.Ptr<u16>) -> u64 {
+    provide { std.Unsafe } {
+        let n: u64 = 0
+        while from.read_at(n) != 0u16 { n += 1 }
+        n
+    }
+}
+
+// ---------- our objects ----------
+// A block: the faces, 16 bytes each (the address of the face's table, the address of the block), then what they share,
+// then the tables. A call gets the address of a face and finds the rest from there.
+const REFS: u64 = 64
+const ROOM: u64 = 72
+const KIND: u64 = 80
+const TABLES: u64 = 96
+
+/// An object that gets one kind of call. We hold it once; `leave` gives it up.
+priv fn handler(kind: u64, room: u64) -> u64 needs { std.Unsafe, Shared } {
+    let block = Shared.task_alloc(TABLES + 4 * 8)
+    if block == 0 { return 0 }
+    set_word(block, block + TABLES)
+    set_word(block + 8, block)
+    set_word(block + REFS, 1)
+    set_word(block + ROOM, room)
+    set_word(block + KIND, kind)
+    common(block + TABLES)
+    set_word(block + TABLES + 24, Shared.com_invoke().raw())
+    block
+}
+
+/// The first three functions, which every object has.
+priv fn common(table: u64) needs { std.Unsafe, Shared } {
+    set_word(table, Shared.com_query().raw())
+    set_word(table + 8, Shared.com_join().raw())
+    set_word(table + 16, Shared.com_leave().raw())
+}
+
+/// The options of the web view: an object with four faces. The last one is the registration of the page's own scheme.
+priv fn options() -> u64 needs { std.Unsafe, Shared } {
+    let block = Shared.task_alloc(TABLES + (11 + 5 + 5 + 10) * 8)
+    if block == 0 { return 0 }
+    set_word(block + REFS, 1)
+    set_word(block + ROOM, 0)
+    set_word(block + KIND, 0)
+    let put = Shared.opt_put().raw()
+    let put_list = Shared.opt_put_list().raw()
+    let no = Shared.opt_no().raw()
+    let yes = Shared.opt_yes().raw()
+    let tables: Vec<Vec<u64>> = [
+        // arguments, language, version, sign-on
+        [Shared.opt_words().raw(), put, Shared.opt_none().raw(), put, Shared.opt_version().raw(), put, no, put]
+        // crash reports stay here instead of going to Microsoft
+        [yes, put]
+        [Shared.opt_schemes().raw(), put_list]
+        // name, secure, allowed origins, has a host
+        [Shared.opt_scheme().raw(), yes, put, Shared.opt_origins().raw(), put_list, yes, put]
+    ]
+    let table = block + TABLES
+    for face in 0..tables.len() {
+        set_word(block + face * 16, table)
+        set_word(block + face * 16 + 8, block)
+        common(table)
+        table += 24
+        for f in tables[face] {
+            set_word(table, f)
+            table += 8
+        }
+    }
+    block
+}
+
+/// Which face of the object has this name, if any.
+priv fn face_of(kind: u64, name: [u8]) -> Option<u64> {
+    if kind != 0 { return if name == iid(UNKNOWN) || name == iid(iid_of(kind)) { .Some(0) } else { .None } }
+    let names = [OPTIONS, OPTIONS_3, OPTIONS_4, SCHEME]
+    for i in 0..names.len() { if name == iid(names[i]) { return .Some(i) } }
+    .None
+}
+
+@c_fn("temple_com_query")
+pub fn com_query(this: u64, name: u64, out: u64) -> u32 {
+    provide { std.Unsafe } { provide { Web, Shared, Com } {
+        if out == 0 || name == 0 { return E_POINTER }
+        set_word(out, 0)
+        let asked: Vec<u8> = Vec.filled<u8>(16, 0)
+        Web.copy_out(mut asked, name, 16)
+        let block = word(this + 8)
+        let found = if asked == iid(UNKNOWN) { this } else {
+            match face_of(word(block + KIND), asked) { .Some(i) => block + i * 16, .None => return E_NOINTERFACE }
+        }
+        set_word(block + REFS, word(block + REFS) + 1)
+        set_word(out, found)
+        OK
+    } }
+}
+
+// The web view belongs to one thread and calls only there, so plain numbers do for counting.
+@c_fn("temple_com_join")
+pub fn com_join(this: u64) -> u32 {
+    provide { std.Unsafe } {
+        let at = word(this + 8) + REFS
+        set_word(at, word(at) + 1)
+        word(at).to_u32()
+    }
+}
+
+@c_fn("temple_com_leave")
+pub fn com_leave(this: u64) -> u32 {
+    provide { std.Unsafe } { provide { Shared } {
+        let block = word(this + 8)
+        let left = word(block + REFS) - 1
+        set_word(block + REFS, left)
+        if left == 0 { Shared.task_free(block) }
+        left.to_u32()
+    } }
+}
+
+// ---------- the options ----------
+/// The request filter does not see everything a browser does by itself, so the engine as a whole is also pointed at a
+/// proxy that does not exist. The private scheme does not need one. Without the graphics card the page is as fast and
+/// needs 130 MB less. The rest switches off what we never use.
+pub const ARGUMENTS: str = "--disable-gpu --proxy-server=127.0.0.1:9 --proxy-bypass-list=<-loopback> --force-webrtc-ip-handling-policy=disable_non_proxied_udp --webrtc-ip-handling-policy=disable_non_proxied_udp --dns-prefetch-disable --disable-background-timer-throttling --disable-renderer-backgrounding --disable-backgrounding-occluded-windows --disable-background-networking --disable-component-update --disable-domain-reliability --disable-sync --disable-breakpad --disable-crash-reporter --no-pings --metrics-recording-only --no-first-run --mute-audio --disable-quic --disable-features=CalculateNativeWinOcclusion,msSmartScreenProtection,msEdgeUpdate,OptimizationHints,MediaRouter,Translate,NetworkTimeServiceQuerying,CertificateTransparencyComponentUpdater,AutofillServerCommunication,SpareRendererForSitePerProcess"
+
+@c_fn("temple_opt_words")
+pub fn opt_words(_this: u64, out: u64) -> u32 { provide { std.Unsafe } { provide { Shared } { give_text(out, ARGUMENTS) } } }
+
+/// The oldest runtime that has everything we use.
+@c_fn("temple_opt_version")
+pub fn opt_version(_this: u64, out: u64) -> u32 { provide { std.Unsafe } { provide { Shared } { give_text(out, "131.0.2903.40") } } }
+
+@c_fn("temple_opt_scheme")
+pub fn opt_scheme(_this: u64, out: u64) -> u32 { provide { std.Unsafe } { provide { Shared } { give_text(out, SCHEME_NAME) } } }
+
+priv fn give_text(out: u64, s: str) -> u32 needs { std.Unsafe, Shared } {
+    if out == 0 { return E_POINTER }
+    set_word(out, given(s))
+    OK
+}
+
+@c_fn("temple_opt_none")
+pub fn opt_none(_this: u64, out: u64) -> u32 {
+    provide { std.Unsafe } { if out != 0 { set_word(out, 0) } }
+    OK
+}
+
+@c_fn("temple_opt_no")
+pub fn opt_no(_this: u64, out: u64) -> u32 { provide { std.Unsafe } { give_flag(out, 0) } }
+
+@c_fn("temple_opt_yes")
+pub fn opt_yes(_this: u64, out: u64) -> u32 { provide { std.Unsafe } { give_flag(out, 1) } }
+
+priv fn give_flag(out: u64, value: i32) -> u32 needs { std.Unsafe } {
+    if out != 0 { std.ffi.MutPtr.from_raw<i32>(out).write(value) }
+    OK
+}
+
+/// Nobody changes our options.
+@c_fn("temple_opt_put")
+pub fn opt_put(_this: u64, _value: u64) -> u32 { OK }
+
+@c_fn("temple_opt_put_list")
+pub fn opt_put_list(_this: u64, _n: u64, _list: u64) -> u32 { OK }
+
+/// One scheme of our own: the last face of the same block.
+@c_fn("temple_opt_schemes")
+pub fn opt_schemes(this: u64, count: u64, out: u64) -> u32 {
+    provide { std.Unsafe } { provide { Shared } {
+        if count == 0 || out == 0 { return E_POINTER }
+        let block = word(this + 8)
+        let list = Shared.task_alloc(8)
+        if list == 0 { return E_POINTER }
+        set_word(block + REFS, word(block + REFS) + 1)
+        set_word(list, block + 3 * 16)
+        std.ffi.MutPtr.from_raw<u32>(count).write(1u32)
+        set_word(out, list)
+        OK
+    } }
+}
+
+/// Nobody but the scheme's own pages may read from it.
+@c_fn("temple_opt_origins")
+pub fn opt_origins(_this: u64, count: u64, out: u64) -> u32 {
+    provide { std.Unsafe } {
+        if count != 0 { std.ffi.MutPtr.from_raw<u32>(count).write(0u32) }
+        if out != 0 { set_word(out, 0) }
+    }
+    OK
+}
+
+// ---------- what the web view tells us ----------
+@c_fn("temple_com_invoke")
+pub fn com_invoke(this: u64, first: u64, second: u64) -> u32 {
+    provide { std.Unsafe } { provide { win.Os, Web, Shared, Com } {
+        let block = word(this + 8)
+        let room = word(block + ROOM)
+        match word(block + KIND) {
+            ENVIRONMENT_MADE => made_environment(room, first.to_u32(), second)
+            CONTROLLER_MADE => made_controller(room, first.to_u32(), second)
+            REQUESTED => answer_request(room, second)
+            SAID => heard(room, second)
+            NAVIGATES => {
+                let uri = text_from(second, 3)
+                if !is_ours(uri) { let _ = Com.put(method(second, 8), second, 1) }
+            }
+            // handled, and no window comes of it: the page's web links do nothing here
+            WANTS_WINDOW => { let _ = Com.put(method(second, 6), second, 1) }
+            WANTS_PERMISSION => { let _ = Com.put(method(second, 7), second, 2) }
+            WANTS_DOWNLOAD => {
+                let _ = Com.put(method(second, 5), second, 1)
+                let _ = Com.put(method(second, 9), second, 1)
+            }
+            PROCESS_FAILED => {
+                let kind: u32 = 0
+                let _ = Com.get_number(method(second, 3), second, mut kind)
+                // 0: the browser itself, 1: the page's process, 2: it hangs. The others start again by themselves.
+                if kind <= 2 { tell(room, .Broken { why: "the page's process ended", code: kind }) }
+            }
+            _ => ()
+        }
+        OK
+    } }
+}
+
+/// A text that function `slot` of an object gives.
+priv fn text_from(this: u64, slot: u64) -> str needs { std.Unsafe, Web, Shared, Com } {
+    let p: u64 = 0
+    if this == 0 || Com.get(method(this, slot), this, mut p) != OK { "" } else { taken(p) }
+}
+
+/// Keeps the news for `Temple.next` and makes sure that the main program does not sleep over it.
+priv fn tell(room: u64, move news: News) needs { win.Os } {
+    let window = std.hot.try_with_box_mut<Room, u64>(room) { mut r =>
+        r.said.push_back(news.clone())
+        r.window
+    } ?? 0
+    // the same trick as in `win`: a message that arrives just before the user interface goes to sleep would lie around
+    if window != 0 { let _ = win.Os.set_timer(window, 1, 10, 0) }
+}
+
+priv fn heard(room: u64, args: u64) needs { std.Unsafe, win.Os, Web, Shared, Com } {
+    let text = text_from(args, 5)
+    if !text.is_empty() { tell(room, .Said { text }) }
+}
+
+priv fn made_environment(room: u64, wrong: u32, env: u64) needs { std.Unsafe, win.Os, Web, Shared, Com } {
+    if wrong != OK || env == 0 {
+        tell(room, .Broken { why: "the web view did not start", code: wrong })
+        return
+    }
+    let window = std.hot.try_with_box_mut<Room, u64>(room) { mut r => if r.closed { 0 } else { r.window } } ?? 0
+    if window == 0 { return }
+    let _ = Com.plain(method(env, 1), env)
+    let _ = std.hot.try_with_box_mut<Room, ()>(room) { mut r => r.env = env }
+    let h = handler(CONTROLLER_MADE, room)
+    let answer = Com.controller(method(env, 3), env, window, h)
+    leave(h)
+    if answer != OK { tell(room, .Broken { why: "the web view did not open", code: answer }) }
+}
+
+priv fn made_controller(room: u64, wrong: u32, controller: u64) needs { std.Unsafe, win.Os, Web, Shared, Com } {
+    if wrong != OK || controller == 0 {
+        tell(room, .Broken { why: "the web view did not open", code: wrong })
+        return
+    }
+    let known = std.hot.try_with_box<Room, Option<(u64, Vec<str>)>>(room) { r =>
+        if r.closed { .None } else { .Some((r.window, r.scripts.clone())) }
+    } ?? .None
+    let .Some((window, scripts)) = known else {
+        let _ = Com.plain(method(controller, 24), controller)       // closed while it was on its way
+        return
+    }
+    let web: u64 = 0
+    if Com.get(method(controller, 25), controller, mut web) != OK || web == 0 {
+        tell(room, .Broken { why: "the web view is empty", code: wrong })
+        return
+    }
+    let _ = Com.plain(method(controller, 1), controller)
+    let _ = std.hot.try_with_box_mut<Room, ()>(room) { mut r =>
+        r.controller = controller
+        r.web = web
+    }
+    let sealed_ = seal(web, room)
+    if sealed_ != OK {
+        tell(room, .Broken { why: "the web view could not be sealed", code: sealed_ })
+        return
+    }
+    let r = win.Box4 {}
+    let _ = win.Os.client_rect(window, mut r)
+    let _ = Com.bounds(method(controller, 6), controller, r)
+    let _ = Com.put(method(controller, 4), controller, 1)       // the page works without being seen
+    let newer = also(controller, CONTROLLER_3)
+    if newer != 0 {
+        let _ = Com.put(method(newer, 27), newer, 0x100F10FF)   // no white flash before the page is there
+        let _ = Com.put(method(newer, 31), newer, 0)            // real pixels on every screen, as in the Python version
+        let _ = Com.put_real(method(newer, 29), newer, 1.0)
+        leave(newer)
+    }
+    for s in scripts { let _ = Com.with_text(method(web, 27), web, win.wide(s), 0) }
+    let _ = Com.with_text(method(web, 5), web, win.wide(ADDRESS), 0)
+}
+
+/// Everything the page could reach beside its own files is shut before it is loaded.
+priv fn seal(web: u64, room: u64) -> u32 needs { std.Unsafe, Web, Shared, Com } {
+    let settings: u64 = 0
+    let answer = Com.get(method(web, 3), web, mut settings)
+    if answer != OK { return answer }
+    let all = also(settings, SETTINGS_8)
+    leave(settings)
+    if all == 0 { return E_NOINTERFACE }
+    // status line, developer tools, menu, objects of ours, error page, browser's shortcuts, passwords, forms, swiping, asking Microsoft about addresses
+    for slot in [10u64, 12, 14, 16, 20, 24, 26, 28, 32, 36] {
+        answer = Com.put(method(all, slot), all, 0)
+        if answer != OK { break }
+    }
+    leave(all)
+    if answer != OK { return answer }
+    let newer = also(web, WEB_4)
+    if newer == 0 { return E_NOINTERFACE }
+    let wants: Vec<(u64, u64)> = [
+        (55, REQUESTED), (34, SAID), (7, NAVIGATES), (17, NAVIGATES), (44, WANTS_WINDOW), (23, WANTS_PERMISSION), (75, WANTS_DOWNLOAD), (25, PROCESS_FAILED)
+    ]
+    for w in wants {
+        let h = handler(w.1, room)
+        let token: u64 = 0
+        answer = Com.listen(method(newer, w.0), newer, h, mut token)
+        leave(h)
+        if answer != OK { break }
+    }
+    leave(newer)
+    if answer != OK { return answer }
+    // every request of every kind, also those of workers
+    let newest = also(web, WEB_22)
+    if newest == 0 { return Com.with_text(method(web, 57), web, win.wide("*"), 0) }
+    answer = Com.filter(method(newest, 123), newest, win.wide("*"), 0, 0xFFFFFFFF)
+    leave(newest)
+    answer
+}
+
+/// Gives the page its files and the picture, and refuses everything else.
+priv fn answer_request(room: u64, args: u64) needs { std.Unsafe, win.Os, Web, Shared, Com } {
+    let request: u64 = 0
+    if Com.get(method(args, 3), args, mut request) != OK { return }
+    let uri = text_from(request, 3)
+    leave(request)
+    if uri.starts_with("blob:") || uri.starts_with("data:") { return }
+    let (env, folder) = std.hot.try_with_box<Room, (u64, str)>(room) { r => (r.env, r.folder.clone()) } ?? (0, "")
+    if env == 0 { return }
+    let stream: u64 = 0
+    let kind = ""
+    if path_of(uri) is .Some(path) {
+        if path == SHOT {
+            kind = "image/bmp"
+            stream = std.hot.try_with_box<Room, u64>(room) { r => Shared.memory_stream(r.shot, r.shot.len().to_u32()) } ?? 0
+        } else if type_of(path) is .Some(t) {
+            kind = t.clone()
+            // read, and others may read and write meanwhile
+            if Shared.file_stream(win.wide("$folder\\${path.replace("/", "\\")}"), 0x40, 0, 0, 0, mut stream) != OK { stream = 0 }
+        }
+    }
+    let fine = stream != 0
+    let _ = std.hot.try_with_box_mut<Room, ()>(room) { mut r => if fine { r.served += 1 } else if r.refused.len() < 50 { r.refused.push(uri.clone()) } }
+    let head = if fine { "Content-Type: $kind\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: $POLICY" } else { "Content-Length: 0" }
+    let response: u64 = 0
+    let made = Com.response(method(env, 4), env, stream, if fine { 200 } else { 404 }, win.wide(if fine { "OK" } else { "Not found" }), win.wide(head), mut response)
+    leave(stream)
+    if made == OK {
+        let _ = Com.put(method(args, 5), args, response)
+        leave(response)
+    }
+}
+
+// ---------- what we ask of the web view ----------
+/// Starts the web view. Everything else happens when it answers.
+@export("temple_web_open")
+pub fn web_open(create: u64, store: std.ffi.Ptr<u16>, room: u64) -> u32 {
+    provide { std.Unsafe } { provide { Shared, Com } {
+        let o = options()
+        let h = handler(ENVIRONMENT_MADE, room)
+        if o == 0 || h == 0 { return E_POINTER }
+        let answer = Com.create(create, 1, 0, store.raw(), o, h)
+        leave(h)
+        leave(o)
+        answer
+    } }
+}
+
+/// Runs a line of script in the page; what it returns is of no interest.
+@export("temple_web_run")
+pub fn web_run(web: u64, script: std.ffi.Ptr<u16>) -> u32 {
+    provide { std.Unsafe } { provide { Com } { Com.run(method(web, 29), web, script.raw(), 0) } }
+}
+
+/// The page fills the window.
+@export("temple_web_size")
+pub fn web_size(controller: u64, w: i32, h: i32) -> u32 {
+    provide { std.Unsafe } { provide { Com } { Com.bounds(method(controller, 6), controller, win.Box4 { right: w, bottom: h }) } }
+}
+
+/// The page gets the keyboard, once its window has it.
+@export("temple_web_focus")
+pub fn web_focus(controller: u64) -> u32 {
+    provide { std.Unsafe } { provide { Com } { Com.put(method(controller, 12), controller, 0) } }
+}
+
+/// The number of the browser's process, to look at what it costs.
+@export("temple_web_process")
+pub fn web_process(web: u64) -> u32 {
+    provide { std.Unsafe } { provide { Com } {
+        let n: u32 = 0
+        let _ = Com.get_number(method(web, 37), web, mut n)
+        n
+    } }
+}
+
+/// Ends the page; the browser writes what it still has to and goes.
+@export("temple_web_close")
+pub fn web_close(controller: u64, web: u64, env: u64) {
+    provide { std.Unsafe } { provide { Com } {
+        if controller != 0 { let _ = Com.plain(method(controller, 24), controller) }
+        leave(web)
+        leave(controller)
+        leave(env)
+    } }
+}

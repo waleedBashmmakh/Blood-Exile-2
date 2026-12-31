@@ -1,0 +1,31 @@
+/// What Python's `round`, `sum` and `sorted` do with numbers, to the last digit.
+namespace book
+
+/// `round(x, places)`: the nearest decimal of the exact number, not of `x * 100000`.
+priv fn round_to(x: f64, places: u8) -> f64 {
+    let out = ""
+    out.push_f64_ties_even(x, places)
+    std.num.parse_f64(out) ?? x
+}
+
+/// Python's `sum` of floats: since 3.12 it carries what each addition lost, so the last digit differs
+/// from plain adding.
+priv fn total(xs: [f64]) -> f64 {
+    let high = 0.0
+    let low = 0.0
+    for x in xs {
+        let sum = high + x
+        if high.abs() >= x.abs() {
+            low += (high - sum) + x
+        } else {
+            low += (x - sum) + high
+        }
+        high = sum
+    }
+    if low != 0.0 && low.is_finite() { high + low } else { high }
+}
+
+/// Which of two numbers is smaller; 0.0 and -0.0 are the same, unlike with `Ord`.
+priv fn compare(a: f64, b: f64) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}

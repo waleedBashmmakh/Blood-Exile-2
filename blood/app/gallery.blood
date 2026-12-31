@@ -1,0 +1,59 @@
+/// Every small part once, to look at: blood build app.gallery.main -o g.exe && ./g.exe --headless-render g.png --frames 3
+namespace app.gallery
+
+@derive(Copy, Eq) pub enum Win { Main }
+@derive(Copy, Eq) pub enum Msg { Nothing }
+pub struct State { icons: app.icons.Icons, orb: ui.ImageId = ui.ImageId.none() }
+
+fn draw(_id: Win, s: State, mut v: ui.View<Msg>) {
+    let root = app.look.window(mut v)
+    v.col("root", ui.Box { h: .Fill, style: root }) { mut v =>
+        app.look.loading(mut v, true, 600.0)
+        v.col("in", ui.Box { pad: ui.Insets.all(14.0), gap: 12.0 }) { mut v =>
+            v.row("head", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+                app.look.say(mut v, "name", "Sapphire Ring", 19.0, app.look.bright(), true)
+                app.look.say_wide(mut v, "level", "item level 81", 13.0, app.look.dim())
+                app.look.mark(mut v, "close", "✕", 16.0, 30.0, app.look.soft(), .Nothing)
+            }
+            v.row("chips", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+                app.look.chip(mut v, "a", "✓ Life", .Good, 13.0, .Nothing)
+                app.look.chip(mut v, "b", "+ Cold Res", .Plain, 13.0, .Nothing)
+                app.look.chip(mut v, "c", "★ All that is on it", .Main, 13.0, .Nothing)
+                app.look.chip(mut v, "d", "90% or more", .Lit, 13.0, .Nothing)
+            }
+            v.row("signs", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
+                let f = app.look.frame(mut v, true)
+                v.stack("orb", ui.Box { w: .Fixed(104.0), h: .Fixed(104.0), style: f, pad: ui.Insets.all(6.0) }) { mut v => v.image("pic", ui.Size.new(92.0, 92.0), s.orb) }
+                app.look.sign(mut v, "done", 60.0, .Done, app.look.good())
+                app.look.sign(mut v, "again", 60.0, .Again, app.look.soft())
+                app.look.sign(mut v, "base", 60.0, .Base, app.look.bright())
+                app.look.sign(mut v, "well", 60.0, .Well, app.look.bright())
+                app.look.sign(mut v, "bench", 60.0, .Bench, app.look.bright())
+            }
+            app.look.chance_bar(mut v, "bar", 210.0, 0.12)
+            app.look.say(mut v, "price", "about 13 ex", 27.0, app.look.bright(), true)
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost } {
+        let r = ui.app.Runner.open<Win, Msg>()
+        defer r.close()
+        let s = State { icons: app.icons.Icons.open(std.os.args()[0]) }
+        let turns: u64 = 0
+        while r.next(mut s, { _s, mut sh => sh.window_with(.Main, "gallery", ui.app.WindowSpec { kind: .FloatingPanel { size: ui.Size.new(620.0, 340.0) } }) }, draw, { mut _s, move _m, mut _c => () }) {
+            if turns == 0 {
+                if s.icons.pixels("Greater Exalted Orb") is .Some(img) {
+                    let id = ui.ImageId.none()
+                    let _ = r.with_window(.Main) { mut w => id = w.upload_image(img.pixels.view_of(), img.w.to_u64(), img.h.to_u64()) }
+                    s.orb = id
+                    r.invalidate_all()
+                }
+            }
+            turns += 1
+            if turns > 12 { r.request_quit() }          // it is only there to be drawn
+        }
+        0
+    }
+}

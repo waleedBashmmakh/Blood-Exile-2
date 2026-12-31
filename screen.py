@@ -1,7 +1,7 @@
 """The only contact with Windows: find the game window and copy its picture from the screen.
 
-No handle to the game process is opened, no memory is read, nothing is injected
-and no key or click is ever sent.
+No handle to the game process is opened, no memory is read and nothing is injected. One thing is ever sent, and only
+when the player presses Alt+E: the game's own Ctrl+C, so that it copies the item under the mouse.
 """
 import ctypes
 import time
@@ -11,11 +11,16 @@ import numpy as np
 
 user = ctypes.WinDLL("user32", use_last_error=True)
 gdi = ctypes.WinDLL("gdi32", use_last_error=True)
+dwm, kernel = ctypes.WinDLL("dwmapi"), ctypes.WinDLL("kernel32")
 P = ctypes.c_void_p
 for f, res, args in (
-    (user.GetForegroundWindow, W.HWND, []),
+    (user.GetForegroundWindow, W.HWND, []), (user.SetForegroundWindow, W.BOOL, [W.HWND]),
     (user.GetWindowTextW, ctypes.c_int, [W.HWND, W.LPWSTR, ctypes.c_int]),
     (user.GetClassNameW, ctypes.c_int, [W.HWND, W.LPWSTR, ctypes.c_int]),
+    (user.FindWindowW, W.HWND, [W.LPCWSTR, W.LPCWSTR]), (user.GetTopWindow, W.HWND, [W.HWND]), (user.GetWindow, W.HWND, [W.HWND, W.UINT]),
+    (user.IsWindowVisible, W.BOOL, [W.HWND]), (user.IsIconic, W.BOOL, [W.HWND]), (user.GetWindowRect, W.BOOL, [W.HWND, ctypes.POINTER(W.RECT)]),
+    (user.GetWindowLongW, W.LONG, [W.HWND, ctypes.c_int]), (user.GetWindowThreadProcessId, W.DWORD, [W.HWND, ctypes.POINTER(W.DWORD)]),
+    (dwm.DwmGetWindowAttribute, W.LONG, [W.HWND, W.DWORD, P, W.DWORD]),
     (user.GetClientRect, W.BOOL, [W.HWND, ctypes.POINTER(W.RECT)]),
     (user.ClientToScreen, W.BOOL, [W.HWND, ctypes.POINTER(W.POINT)]),
     (user.GetCursorPos, W.BOOL, [ctypes.POINTER(W.POINT)]),
@@ -24,6 +29,7 @@ for f, res, args in (
     (user.SetWindowDisplayAffinity, W.BOOL, [W.HWND, W.DWORD]),
     (user.RegisterHotKey, W.BOOL, [W.HWND, ctypes.c_int, W.UINT, W.UINT]),
     (user.UnregisterHotKey, W.BOOL, [W.HWND, ctypes.c_int]),
+    (user.GetAsyncKeyState, ctypes.c_short, [ctypes.c_int]),
     (gdi.CreateCompatibleDC, P, [P]), (gdi.DeleteDC, W.BOOL, [P]),
     (gdi.CreateDIBSection, P, [P, P, W.UINT, ctypes.POINTER(P), P, W.DWORD]),
     (gdi.SelectObject, P, [P, P]), (gdi.DeleteObject, W.BOOL, [P]),
@@ -32,6 +38,7 @@ for f, res, args in (
     f.restype, f.argtypes = res, args
 
 GAME = ("Path of Exile 2", "POEWindowClass")
+COVERS = .3         # a window over so much of the game hides it; a price window of another overlay is smaller
 
 
 class _Header(ctypes.Structure):
@@ -55,9 +62,53 @@ def game_rect():
     return (p.x, p.y, r.right, r.bottom) if r.bottom >= 600 else None
 
 
+def ours_in_front():
+    """Whether one of our own windows has the keyboard: the player types there."""
+    pid = W.DWORD()
+    h = user.GetForegroundWindow()
+    if h:
+        user.GetWindowThreadProcessId(h, ctypes.byref(pid))
+    return bool(h) and pid.value == kernel.GetCurrentProcessId()
+
+
+def to_game():
+    """Gives the keyboard back to the game when one of our windows has it. True: it did, and the game needs a moment."""
+    game = user.FindWindowW(GAME[1], GAME[0]) if ours_in_front() else None
+    return bool(game and user.SetForegroundWindow(game))
+
+
+def game_seen():
+    """Whether the game can still be seen although something else has the keyboard: another overlay, such as PoE Overlay II,
+    or a program on the other screen. Only a window that really covers it counts, not the small ones that lie on it."""
+    game = user.FindWindowW(GAME[1], GAME[0])
+    if not game or not user.IsWindowVisible(game) or user.IsIconic(game):
+        return False
+    r, ours = W.RECT(), kernel.GetCurrentProcessId()
+    user.GetWindowRect(game, ctypes.byref(r))
+    room = max(1, (r.right - r.left) * (r.bottom - r.top))
+    h, o, pid, cloaked = user.GetTopWindow(None), W.RECT(), W.DWORD(), W.DWORD()
+    for _ in range(2000):                   # from the front to the back
+        if not h or h == game:
+            return bool(h)
+        if user.IsWindowVisible(h) and not user.IsIconic(h) and not user.GetWindowLongW(h, -20) & 0x28:      # those that always lie on top or let clicks through are overlays
+            user.GetWindowThreadProcessId(h, ctypes.byref(pid))
+            dwm.DwmGetWindowAttribute(h, 14, ctypes.byref(cloaked), 4)
+            user.GetWindowRect(h, ctypes.byref(o))
+            wide, tall = min(r.right, o.right) - max(r.left, o.left), min(r.bottom, o.bottom) - max(r.top, o.top)
+            if pid.value != ours and not cloaked.value and wide > 0 and tall > 0 and wide * tall > COVERS * room:
+                return False
+        h = user.GetWindow(h, 2)
+    return False
+
+
 def cursor():
     p = W.POINT()
     return (p.x, p.y) if user.GetCursorPos(ctypes.byref(p)) else (-1, -1)
+
+
+def held(*keys):
+    """Whether these keys are down right now."""
+    return all(user.GetAsyncKeyState(k) & 0x8000 for k in keys)
 
 
 shared = False      # our windows may be seen in a screen share
@@ -84,6 +135,29 @@ def grab(x, y, w, h):
     if left < 0 or top < 0 or left + w > rect[2] or top + h > rect[3]:
         return None
     return picture[top:top + h, left:left + w].copy()
+
+
+class _Key(ctypes.Structure):
+    _fields_ = [("vk", W.WORD), ("scan", W.WORD), ("flags", W.DWORD), ("time", W.DWORD), ("extra", ctypes.c_size_t)]
+
+
+class _Input(ctypes.Structure):
+    _fields_ = [("kind", W.DWORD), ("key", _Key), ("rest", ctypes.c_byte * 8)]       # as large as Windows' own INPUT
+
+
+user.SendInput.restype, user.SendInput.argtypes = W.UINT, [W.UINT, ctypes.POINTER(_Input), ctypes.c_int]
+
+
+def copy_item():
+    """Presses Ctrl+C once, for the game in front. The keys the player holds stay as they are."""
+    presses = ((0x11, 0x1D, 0), (0x43, 0x2E, 0), (0x43, 0x2E, 2), (0x11, 0x1D, 2))        # Ctrl down, C down, C up, Ctrl up
+    keys = (_Input * 4)(*(_Input(1, _Key(vk, scan, flags, 0, 0)) for vk, scan, flags in presses))
+    return user.SendInput(4, keys, ctypes.sizeof(_Input)) == 4
+
+
+def peek(x, y, w, h):
+    """That part of the screen just as the player sees it, for a quick look at a small place."""
+    return _copy(round(x), round(y), round(w), round(h))
 
 
 def _copy(x, y, w, h, window=None):

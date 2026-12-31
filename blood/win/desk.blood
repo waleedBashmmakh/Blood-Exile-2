@@ -1,0 +1,315 @@
+/// The place where everything from Windows arrives: a window that is never shown, on the main thread.
+///
+/// The user interface (`ui.app`) waits for all messages of its thread and hands them out. Ours are among them, so a
+/// shortcut, a copy or a click on the tray icon ends its wait like a mouse move does. They are kept here as events
+/// until the main program asks for them with `Desk.next`. Nothing looks around in between, so waiting costs nothing.
+/// See `win/loop` for the whole pattern.
+namespace win
+
+/// What can happen.
+@derive(Eq, Show)
+pub enum Event {
+    /// A shortcut, by its word: "unit", "labels", "planner", "tracker", "missing", "refresh", "sheet", "find", "adviser",
+    /// "prices", "ask" (Alt+E) or "craft" (Alt+C).
+    Hit { what: str }
+    /// Something new is in the clipboard, also when it came from us.
+    Copied
+    /// An entry of the menu was chosen.
+    Picked { id: u32 }
+    /// A left click on the tray icon.
+    IconPressed
+    /// A click on the message beside the tray icon.
+    MessagePressed
+    /// Somebody rang the bell: another thread has something for the main one.
+    Rang
+    /// The screens or the taskbar changed.
+    Screens
+    /// Only between the window and `Desk.next`: open the menu here.
+    MenuWanted { x: i32, y: i32 }
+    /// Only between the window and `Desk.next`: the menu is closed.
+    MenuGone { id: u32 }
+    /// Only between the window and `Desk.next`: the taskbar started again and forgot our icon.
+    IconLost
+}
+
+pub struct Failed { pub code: u32 }
+
+const DESK_CLASS: str = "PoE2OverlayDesk"
+const MSG_TRAY: u32 = 0x8001
+const MSG_MENU: u32 = 0x8002
+const MSG_BELL: u32 = 0x8003
+
+pub linear struct Desk {
+    priv hwnd: u64
+    priv inbox: u64
+    pub keys: HotKeys
+    priv menu: Menu = Menu {}
+    priv menu_thread: Option<std.sys.Thread<()>> = .None
+    priv icon: u64 = 0
+    priv tip: str = ""
+    /// The program wants an icon, and Windows has taken it. The second can be missing while the taskbar starts.
+    priv wanted: bool = false
+    priv shown: bool = false
+}
+
+/// What the window's procedure may touch. It is called from the depths of Windows and finds this by a number.
+priv struct Inbox { events: std.VecDeque<Event>, taskbar: u32 }
+
+/// Makes the hidden window. Do it on the thread that runs the user interface, and close it there.
+pub fn Desk.open() -> Desk needs { Os } fails { Failed } {
+    let class = wide(DESK_CLASS)
+    let here = Os.module(0)
+    let _ = Os.register_class(WindowClass { size: 80, proc: Os.desk_proc(), instance: here, name: Os.units_address(class) })
+    // not a message-only window: those don't hear when the taskbar starts again or a screen changes
+    let hwnd = Os.create_window(0x80, class, 0, 0x80000000, 0, 0, 0, 0, 0, 0, here, 0)
+    if hwnd == 0 { fail Failed { code: Os.error() } }
+    keep(class)
+    let inbox = std.hot.box_new<Inbox>(Inbox {
+        events: std.VecDeque.new<Event>()
+        taskbar: Os.message_number(wide("TaskbarCreated"))
+    })
+    let _ = Os.set_window_word(hwnd, -21, inbox)
+    let _ = Os.listen(hwnd)
+    Desk { hwnd, inbox, keys: HotKeys { hwnd } }
+}
+
+pub fn Desk.close(move d: Desk) needs { Os, Desktop } {
+    d.keys.claim(false)
+    d.hide_icon()
+    let Desk { hwnd, inbox, menu_thread, icon, .. } = move d
+    if move menu_thread is .Some(t) {
+        // it may still be on its way to the menu, so ask until it is gone
+        while !t.is_finished() {
+            cancel_menu()
+            Os.sleep(5)
+        }
+        std.sys.Thread.join(move t)
+    }
+    if icon != 0 { let _ = Os.destroy_icon(icon) }
+    let _ = Os.unlisten(hwnd)
+    let _ = Os.set_window_word(hwnd, -21, 0)
+    let _ = Os.destroy_window(hwnd)
+    std.hot.box_drop<Inbox>(inbox)
+}
+
+/// The next thing that happened, none if there is nothing (more). Never waits.
+pub fn Desk.next(mut d: Desk) -> Option<Event> needs { Windows } {
+    while true {
+        d.fetch()
+        let got = std.hot.with_box_mut<Inbox, (Option<Event>, bool)>(d.inbox) { mut i =>
+            let e = i.events.pop_front()
+            (move e, i.events.is_empty())
+        }
+        if got.1 { let _ = Os.kill_timer(d.hwnd, 1) }
+        match move got.0 {
+            .None => return .None
+            .Some(.MenuWanted { x, y }) => d.start_menu(x, y, true)
+            .Some(.IconLost) => { if d.wanted { d.put_icon_back() } }
+            .Some(.MenuGone { id }) => {
+                if std.mem.replace(mut d.menu_thread, .None) is .Some(t) { std.sys.Thread.join(move t) }
+                if id != 0 { return .Some(.Picked { id }) }
+            }
+            .Some(e) => return .Some(move e)
+        }
+    }
+    .None
+}
+
+/// Sleeps until something happens on this thread, here or in one of its windows, but at most `ms`.
+/// Returns at once if an event is waiting for `next` already. Afterwards the user interface has to have a turn:
+/// it hands out the messages of its own windows.
+pub fn Desk.wait(d: Desk, ms: u32) needs { Os } {
+    let empty = std.hot.with_box<Inbox, bool>(d.inbox) { i => i.events.is_empty() }
+    if empty {
+        let _ = Os.wait_for_message(0, 0, ms, 0x04FF, 0x0004)      // any message, also one that waits already
+    }
+}
+
+/// The same for a thread without a user interface. Windows sends messages to helpers of its own on every thread that has
+/// a window; `Runner.next` hands them out, but without it they would lie there and no sleep would last.
+pub fn Desk.wait_alone(d: Desk, ms: u32) needs { Os } {
+    d.wait(ms)
+    let m = Message {}
+    while Os.peek_message(mut m, 0, 0, 0, 1) != 0 {
+        let _ = Os.translate(m)
+        let _ = Os.dispatch(m)
+    }
+}
+
+/// Hands our own messages to the window's procedure, for programs and moments without a user interface that does it.
+priv fn Desk.fetch(d: Desk) needs { Os } {
+    let m = Message {}
+    while Os.peek_message(mut m, d.hwnd, 0, 0, 1) != 0 { let _ = Os.dispatch(m) }
+}
+
+/// Lets other threads wake the main one: put the result where it can be found, then ring.
+@derive(Copy)
+pub struct Bell { priv hwnd: u64 }
+
+pub fn Desk.bell(d: Desk) -> Bell { Bell { hwnd: d.hwnd } }
+
+pub fn Bell.ring(b: Bell) needs { Os } { let _ = Os.post(b.hwnd, MSG_BELL, 0, 0) }
+
+// ---------- the window's procedure ----------
+@c_fn("win_desk_proc")
+pub fn on_desk_message(hwnd: u64, msg: u32, w: u64, l: i64) -> i64 needs { Os } {
+    let inbox = Os.window_word(hwnd, -21)
+    if inbox == 0 { return Os.usual_answer(hwnd, msg, w, l) }
+    if msg == 0x0113 {                                  // the timer of `nudge`, see there
+        let empty = std.hot.try_with_box<Inbox, bool>(inbox) { i => i.events.is_empty() } ?? true
+        if empty { let _ = Os.kill_timer(hwnd, w) }
+        return 0
+    }
+    let known = std.hot.try_with_box_mut<Inbox, Option<bool>>(inbox) { mut i =>
+        if event_of(msg, w, l, i.taskbar) is .Some(e) {
+            // one notice is enough for what is only looked up afterwards
+            let twice = (e is .Copied | .Rang | .Screens) && i.events.back() is .Some(last) && last == e
+            if !twice { i.events.push_back(e.clone()) }
+            .Some(!twice)
+        } else { .None }
+    }
+    if known is .Some(.Some(fresh)) {
+        if fresh { nudge(hwnd) }
+        return 0
+    }
+    Os.usual_answer(hwnd, msg, w, l)
+}
+
+/// The user interface hands out messages once more just before it goes to sleep. An event that arrives there would lie
+/// around until something else happens, so a timer ends that sleep a few milliseconds later. `Desk.next` stops it.
+priv fn nudge(hwnd: u64) needs { Os } { let _ = Os.set_timer(hwnd, 1, 10, 0) }
+
+/// What a message means for us, none if nothing.
+priv fn event_of(msg: u32, w: u64, l: i64, taskbar: u32) -> Option<Event> {
+    match msg {
+        0x0312 => if HotKeys.what(w) is .Some(what) { .Some(.Hit { what: what.clone() }) } else { .None }
+        0x031D => .Some(.Copied)
+        0x007E => .Some(.Screens)
+        0x001A => if w == 0x2F { .Some(.Screens) } else { .None }       // the taskbar took or gave room
+        MSG_BELL => .Some(.Rang)
+        MSG_MENU => .Some(.MenuGone { id: w.to_u32() })
+        MSG_TRAY => match l.to_u64() & 0xFFFF {
+            0x007B => .Some(.MenuWanted { x: signed(w), y: signed(w >> 16) })
+            0x0400 | 0x0401 => .Some(.IconPressed)
+            0x0405 => .Some(.MessagePressed)
+            _ => .None
+        }
+        _ => if msg == taskbar && taskbar != 0 { .Some(.IconLost) } else { .None }
+    }
+}
+
+/// The lower half of a word as a number that can be below zero: a screen on the left has such places.
+priv fn signed(w: u64) -> i32 {
+    let n = (w & 0xFFFF).to_i32()
+    if n >= 0x8000 { n - 0x10000 } else { n }
+}
+
+// ---------- the tray icon ----------
+/// Shows the icon, or another one. rgba: red, green, blue, alpha for each of `w * h` points.
+pub fn Desk.show_icon(mut d: Desk, rgba: [u8], w: u32, h: u32, tip: str) needs { Os } {
+    d.use_icon(icon_of(rgba, w, h), tip)
+}
+
+/// The same with the icon that the program file carries (`Package.windows.icon`).
+pub fn Desk.show_program_icon(mut d: Desk, tip: str) needs { Os } {
+    d.use_icon(Os.load_image(Os.module(0), 1, 1, Os.metric(49), Os.metric(50), 0), tip)
+}
+
+priv fn Desk.use_icon(mut d: Desk, icon: u64, tip: str) needs { Os } {
+    let old = d.icon
+    d.icon = icon
+    d.tip = tip.clone()
+    d.wanted = true
+    if d.shown { let _ = Os.notify_icon(1, tray_data(d, 0x01 | 0x02 | 0x04 | 0x80)) } else { d.put_icon_back() }
+    if old != 0 { let _ = Os.destroy_icon(old) }
+}
+
+/// The words that appear when the mouse rests on the icon.
+pub fn Desk.set_tip(mut d: Desk, tip: str) needs { Os } {
+    d.tip = tip.clone()
+    if d.shown { let _ = Os.notify_icon(1, tray_data(d, 0x04 | 0x80)) }
+}
+
+priv fn Desk.put_icon_back(mut d: Desk) needs { Os } {
+    let data = tray_data(d, 0x01 | 0x02 | 0x04 | 0x80)
+    d.shown = Os.notify_icon(0, data) != 0
+    if d.shown { let _ = Os.notify_icon(4, TrayData { version: 4, ..data }) }       // clicks as Windows reports them today
+}
+
+pub fn Desk.hide_icon(mut d: Desk) needs { Os } {
+    if d.shown { let _ = Os.notify_icon(2, tray_data(d, 0)) }
+    d.shown = false
+    d.wanted = false
+}
+
+/// A message beside the icon. Windows shows at most 63 letters of the title and 255 of the text.
+pub fn Desk.tell(d: Desk, title: str, text: str) needs { Os } {
+    if !d.shown { return }
+    let data = tray_data(d, 0x10)
+    fill(mut data.info_title, title)
+    fill(mut data.info, text)
+    data.info_flags = 0x04 | 0x20       // with our icon, the large one
+    data.balloon_icon = d.icon
+    let _ = Os.notify_icon(1, data)
+}
+
+priv fn tray_data(d: Desk, flags: u32) -> TrayData {
+    let data = TrayData {
+        hwnd: d.hwnd, flags, message: MSG_TRAY, icon: d.icon
+        tip: [0; 128], info: [0; 256], info_title: [0; 64], guid: [0; 16]
+    }
+    fill(mut data.tip, d.tip)
+    data
+}
+
+/// As much of the text as fits, always with a zero at the end and never with half a letter.
+priv fn fill(mut to: [u16], s: str) {
+    let units = std.utf16.utf8_to_utf16(s)
+    let n = std.num.min(units.len(), to.len() - 1)
+    if n < units.len() && n > 0 && std.utf16.is_high_surrogate(units[n - 1]) { n -= 1 }
+    let _ = std.slice.copy_from(mut to, units.view_of()[..n])
+    to[n] = 0
+}
+
+/// An icon from its points, in the form that icon files have: from below, blue first, and an empty mask.
+priv fn icon_of(rgba: [u8], w: u32, h: u32) -> u64 needs { Os } {
+    let wide = w.to_u64()
+    let tall = h.to_u64()
+    if rgba.len() != wide * tall * 4 || w == 0 || h == 0 || w > 256 || h > 256 { return 0 }
+    let mask = (wide + 31) / 32 * 4 * tall
+    let out: Vec<u8> = std.Vec.with_capacity<u8>(40 + rgba.len() + mask)
+    out.push_u32_le(40)
+    out.push_u32_le(w)
+    out.push_u32_le(h * 2)
+    out.push_u16_le(1)
+    out.push_u16_le(32)
+    for _ in 0..6 { out.push_u32_le(0) }
+    for row in 0..tall {
+        let y = tall - 1 - row
+        for x in 0..wide {
+            let at = (y * wide + x) * 4
+            out.push(rgba[at + 2])
+            out.push(rgba[at + 1])
+            out.push(rgba[at])
+            out.push(rgba[at + 3])
+        }
+    }
+    out.resize_u8(out.len() + mask, 0)
+    Os.icon_of_bytes(out, out.len().to_u32(), 1, 0x00030000, 0, 0, 0)
+}
+
+// ---------- the menu ----------
+/// The menu that a right click on the icon opens.
+pub fn Desk.set_menu(mut d: Desk, move menu: Menu) { d.menu = move menu }
+
+/// Opens the same menu elsewhere, for the button on our bar. The game keeps the keyboard.
+pub fn Desk.open_menu(mut d: Desk, x: i64, y: i64) needs { Windows } { d.start_menu(x.to_i32(), y.to_i32(), false) }
+
+priv fn Desk.start_menu(mut d: Desk, x: i32, y: i32, front: bool) needs { Windows } {
+    if d.menu_thread is .Some(_) || d.menu.is_empty() { return }
+    let job = MenuJob { desk: d.hwnd, rows: d.menu.rows.clone(), x, y, front }
+    if std.sys.Thread.spawn(move job, std.sys.Thread.Options { stack_bytes: .Some(262144) }, { move j => run_menu(move j) }) is .Ok(t) {
+        let old = std.mem.replace(mut d.menu_thread, .Some(move t))
+        if move old is .Some(o) { std.sys.Thread.join(move o) }
+    }
+}

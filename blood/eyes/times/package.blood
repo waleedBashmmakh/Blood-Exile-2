@@ -1,0 +1,7 @@
+/// Measures how long the looks take. A package of its own, because a library's folder can't hold a program that asks for
+/// the whole machine; it is no member of the workspace.
+Package {
+    name: "eyes.times"
+    entry: "eyes.times.main"
+    deps: [Dep { name: "eyes" }]
+}

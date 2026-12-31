@@ -1,0 +1,36 @@
+/// Reads pictures of the game: the stash, the item under the mouse, the Temple Console, the game's own maps.
+///
+/// Works only on pixels that somebody else copied from the screen. No game memory, no input.
+namespace eyes
+
+/// Everything the readers know: the files in ../data, and what they made of them for the size of the screen.
+/// One is enough for the whole program; it is not to be shared between threads.
+pub struct Eyes {
+    pub layouts: Vec<Layout>,
+    pub table: Table,
+    priv symbols: Vec<u8>,          // mapicons.npz, unpacked only for the search
+    priv glyphs: Glyphs,
+    priv icons: Option<Icons>,
+    priv marks: Marks,
+    priv banks: Vec<Bank>,
+    priv titles: Vec<Title>,
+    priv nudge: Vec<Nudge>,
+}
+
+/// data: the folder with layouts.json, glyphs.npz and the others.
+pub fn Eyes.load(data: str) -> Eyes needs { std.sys.Fs } fails { std.sys.IoError, BadData } {
+    let text = std.sys.Fs.read_text("$data/layouts.json") catch { std.Malformed { .. } => { fail BadData { what: "layouts.json" } }, _ => ? }
+    // without the pictures of the items there are only no names for free slots
+    let icons: Option<Icons> = if std.sys.Fs.exists("$data/icons.npz")? { .Some(icons_new(std.sys.Fs.read("$data/icons.npz")?)?) } else { .None }
+    let symbols = std.sys.Fs.read("$data/mapicons.npz")?
+    let _ = _map_icons(symbols)?                // a broken file should be told now, and not when the map is opened
+    Eyes {
+        layouts: layouts_from(text)?,
+        table: table(data)?,
+        symbols,
+        glyphs: glyphs_new(std.sys.Fs.read("$data/glyphs.npz")?)?,
+        icons,
+        marks: marks_new(std.sys.Fs.read("$data/marks.npz")?)?,
+        banks: [], titles: [], nudge: [],
+    }
+}

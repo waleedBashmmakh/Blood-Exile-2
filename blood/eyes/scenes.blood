@@ -1,0 +1,329 @@
+/// Made-up pictures of the game for the tests and for times.blood. A picture is a list of strokes, and cases.py draws the
+/// very same ones for Python: a checksum tells whether they are the same to the last byte.
+namespace eyes
+
+/// The n-th random number of a row that only depends on its seed (splitmix64).
+@overflow(wrap)
+pub fn scene_dice(seed: u64, n: u64) -> u64 {
+    let z = seed * 0x1000_0000_01b3 + (n + 1) * 0x9e37_79b9_7f4a_7c15
+    z = (z ^ (z >> 30)) * 0xbf58_476d_1ce4_e5b9
+    z = (z ^ (z >> 27)) * 0x94d0_49bb_1331_11eb
+    z ^ (z >> 31)
+}
+
+/// Adler-32 of the red, green and blue bytes.
+pub fn scene_sum(p: Picture) -> u32 {
+    let sum: u32 = 1
+    let row: Vec<u8> = Vec.with_capacity(p.width * 3)
+    for y in 0..p.height {
+        row.clear()
+        for x in 0..p.width {
+            let (r, g, b) = p.at(x, y)
+            row.push(r)
+            row.push(g)
+            row.push(b)
+        }
+        sum = std.compress.deflate.adler32_from(sum, row)
+    }
+    sum
+}
+
+/// The same picture as Windows gives it, with an unused fourth byte.
+pub fn scene_screen(p: Picture) -> Shot {
+    let shot = Shot.new(p.width, p.height, .Bgra)
+    let i: u64 = 0
+    for y in 0..p.height {
+        for x in 0..p.width {
+            let (r, g, b) = p.at(x, y)
+            shot.bytes[i] = b
+            shot.bytes[i + 1] = g
+            shot.bytes[i + 2] = r
+            shot.bytes[i + 3] = 255
+            i += 4
+        }
+    }
+    shot
+}
+
+/// A stroke cannot be drawn: something is missing in the list.
+@derive(Show, Eq)
+pub struct BadScene { pub what: str }
+
+priv fn _num(v: std.json.Value, i: u64) -> i64 fails { BadScene } {
+    let .Some(x) = v.at_view(i) else { fail BadScene { what: "no number $i in ${v.encode()}" } }
+    x.as_i64() ?? { fail BadScene { what: "no whole number $i in ${v.encode()}" } }
+}
+
+priv fn _real(v: std.json.Value, i: u64) -> f64 fails { BadScene } {
+    let .Some(x) = v.at_view(i) else { fail BadScene { what: "no number $i in ${v.encode()}" } }
+    x.as_f64() ?? { fail BadScene { what: "no number $i in ${v.encode()}" } }
+}
+
+priv fn _word(v: std.json.Value, i: u64) -> str fails { BadScene } {
+    let .Some(x) = v.at_view(i) else { fail BadScene { what: "no word $i in ${v.encode()}" } }
+    x.as_str() ?? { fail BadScene { what: "no word $i in ${v.encode()}" } }
+}
+
+/// One pixel mixed with a colour, the way Pillow pastes with a mask.
+@inline
+priv fn _mix(mut on: Shot, x: i64, y: i64, r: u8, g: u8, b: u8, a: u8) {
+    if x < 0 || y < 0 || x >= on.width.to_i64() || y >= on.height.to_i64() { return }
+    let i = y.to_u64() * on.stride + x.to_u64() * 3
+    for (c, v) in [(0u64, r), (1u64, g), (2u64, b)] {
+        let t = on.bytes[i + c].to_u32() * (255 - a.to_u32()) + v.to_u32() * a.to_u32() + 128
+        on.bytes[i + c] = (((t >> 8) + t) >> 8).to_u8()
+    }
+}
+
+/// Lays a picture over another one. ch: 1 grey, 3 colours, 4 with an opacity.
+priv fn _lay(mut on: Shot, from_: [u8], ch: u64, w: u64, h: u64, left: i64, top: i64) {
+    for y in 0..h {
+        for x in 0..w {
+            let i = (y * w + x) * ch
+            let (r, g, b) = if ch == 1 { (from_[i], from_[i], from_[i]) } else { (from_[i], from_[i + 1], from_[i + 2]) }
+            _mix(mut on, left + x.to_i64(), top + y.to_i64(), r, g, b, if ch == 4 { from_[i + 3] } else { 255 })
+        }
+    }
+}
+
+/// Paints one colour through a mask.
+priv fn _through(mut on: Shot, mask: [u8], w: u64, h: u64, left: i64, top: i64, r: u8, g: u8, b: u8) {
+    for y in 0..h { for x in 0..w { _mix(mut on, left + x.to_i64(), top + y.to_i64(), r, g, b, mask[y * w + x]) } }
+}
+
+/// The mask with everything one pixel thicker: the dark edge the game puts around its digits.
+priv fn _thicker(m: [u8], w: u64, h: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(w * h, 0u8)
+    for y in 0..h {
+        for x in 0..w {
+            for yy in y - std.num.min(y, 1)..std.num.min(y + 2, h) {
+                for xx in x - std.num.min(x, 1)..std.num.min(x + 2, w) { out[y * w + x] = std.num.max(out[y * w + x], m[yy * w + xx]) }
+            }
+        }
+    }
+    out
+}
+
+/// A drawing of data/glyphs.npz at a size, k of its pixels for one: the mask, with its corner at a part of a pixel.
+priv fn _lettering(z: Drawing, k: f64, off: f64) -> (Vec<u8>, u64, u64) {
+    let (w, h) = ((z.w.to_f64() / k).to_u64() + 4, (z.h.to_f64() / k).to_u64() + 4)
+    let edge = _edge_for(1.0 + off, 1.0, k, w, h)
+    (_shrunk(_padded(z, edge), edge, 1.0 + off, 1.0, k, w, h), w, h)
+}
+
+/// A number as the game writes it into a slot, with its top left corner at (x, y).
+priv fn _write(mut on: Shot, z: Glyphs, text: str, px: f64, x: f64, y: f64, level: u8) {
+    let k = z.size / px
+    let at = x
+    for c in std.bytes.of_str(text) {
+        let d = (c - '0').to_u64()
+        let left = std.f64.floor(at)
+        let (mask, w, h) = _lettering(z.digits[d], k, at - left)
+        _through(mut on, _thicker(mask, w, h), w, h, left.to_i64() - 1, std.f64.floor(y).to_i64() - 1, 0, 0, 0)
+        _through(mut on, mask, w, h, left.to_i64() - 1, std.f64.floor(y).to_i64() - 1, level, level, level)
+        at += z.advances[d] / k - 0.02 * px
+    }
+}
+
+/// The counter of the console: digits and a stroke, drawn eight times too large and then made small.
+priv fn _counter(mut on: Shot, z: Glyphs, text: str, after_one: f64) {
+    let h = on.height
+    let px = COUNTER.3 * h.to_f64() * 8.0
+    let k = px / z.size
+    let x = h.to_f64() * 0.06 * 8.0 - text.len().to_f64() * px / 5.0
+    let (sw, sh) = (_round(h.to_f64() * 0.12).to_u64() * 8, _round(px * 1.6).to_u64())
+    let strip: Vec<u8> = Vec.filled(sw * sh, 0u8)
+    for c in std.bytes.of_str(text) {
+        if c == '/' {
+            for y in 0..sh {
+                let part = (y.to_f64() - 0.32 * px) / (0.95 * px)
+                if part < 0.0 || part > 1.0 { continue }
+                let mid = x + 0.27 * px - 0.25 * px * part
+                for i in (mid - px / 30.0).to_u64()..(mid + px / 30.0).to_u64() { strip[y * sw + i] = 255 }
+            }
+            x += px / 4.0
+            continue
+        }
+        let g = z.digits[(c - '0').to_u64()]
+        let (w, tall) = (_round(g.w.to_f64() * k).to_u64(), _round(g.h.to_f64() * k).to_u64())
+        let big = _resize(g.bytes, g.w, g.h, 1, w, tall, .Lanczos, .None)
+        for y in 0..std.num.min(tall, sh) {
+            for i in 0..w {
+                let to = _round(x) + i.to_i64()
+                if to >= 0 && to < sw.to_i64() { strip[y * sw + to.to_u64()] = std.num.max(strip[y * sw + to.to_u64()], big[y * w + i]) }
+            }
+        }
+        x += z.advances[(c - '0').to_u64()] * k - (if c == '1' { after_one * px } else { 0.0 })
+    }
+    let (w, tall) = (sw / 8, sh / 8)
+    let small = _resize(strip, sw, sh, 1, w, tall, .Box, .None)
+    _through(mut on, small, w, tall, on.width.to_i64() / 2 - _round(h.to_f64() * 0.04), _round(COUNTER.2 * h.to_f64()), 200, 200, 200)
+}
+
+/// A stash tab with something in most of its slots. Slots that are drawn only at times are left out now and then.
+priv fn _tab(mut on: Shot, e: Eyes, which: u64, down: f64, s: f64, seed: u64) {
+    let lay = e.layouts[which]
+    let origin = (ORIGIN.0 * s, (ORIGIN.1 + down + lay.lower) * s)
+    for i in 0..lay.slots.len() {
+        let sl = lay.slots[i]
+        let dice = scene_dice(seed, i)
+        if sl.opt && dice % 3 == 0 { continue }
+        let q = slot_rect(sl, origin, s)
+        let (x0, y0, x1, y1) = (_round(q.x), _round(q.y), _round(q.x + q.w), _round(q.y + q.h))
+        _fill(mut on, x0, y0, x1 + 1, y1 + 1, 74, 66, 52)
+        _fill(mut on, x0 + 1, y0 + 1, x1, y1, 9, 8, 12)
+        if (dice >> 4) % 4 == 0 || sl.w != sl.h { continue }
+        _fill(mut on, x0 + 1, y0 + 1, x1, y1, 4, 4, 26)
+        if e.icons is .Some(icons) {
+            let k = (dice >> 20) % icons.names.len()
+            let side = _round(q.w - 4.0 * s).to_u64()
+            let art = _resize(icons.plain.view_of()[k * 1728..(k + 1) * 1728], 24, 24, 3, side, side, .Bicubic, .None)
+            _lay(mut on, art, 3, side, side, x0 + _round(2.0 * s), y0 + _round(2.0 * s))
+        }
+        let count = match (dice >> 8) % 4 {
+            0 => 1 + (dice >> 32) % 9,
+            1 => 10 + (dice >> 32) % 90,
+            2 => 100 + (dice >> 32) % 900,
+            _ => 1000 + (dice >> 32) % 4000,
+        }
+        _write(mut on, e.glyphs, "$count", TEXT_H * s, q.x + TEXT_AT.0 * s, q.y + TEXT_AT.1 * s, 250)
+    }
+}
+
+priv fn _fill(mut on: Shot, x0: i64, y0: i64, x1: i64, y1: i64, r: u8, g: u8, b: u8) {
+    let ((a, c), (d, f)) = (_within(x0, x1, on.width), _within(y0, y1, on.height))
+    for y in d..f {
+        for x in a..c {
+            let i = y * on.stride + x * 3
+            on.bytes[i] = r
+            on.bytes[i + 1] = g
+            on.bytes[i + 2] = b
+        }
+    }
+}
+
+/// A picture w x h, drawn stroke by stroke. pictures: the folder of the real ones. base: a picture to draw on.
+pub fn Eyes.scene(e: Eyes, w: u64, h: u64, strokes: std.json.Value, pictures: str, base: Option<Shot>) -> Shot needs { std.sys.Fs } fails { BadScene, BadData, std.sys.IoError } {
+    let on = if base is .Some(b) { b.clone() } else { Shot.new(w, h, .Rgb) }
+    for k in 0..strokes.len() {
+        let .Some(v) = strokes.at_view(k) else { break }
+        match _word(v, 0)? {
+            "fill" => { _fill(mut on, _num(v, 1)?, _num(v, 2)?, _num(v, 3)?, _num(v, 4)?, _num(v, 5)?.to_u8(), _num(v, 6)?.to_u8(), _num(v, 7)?.to_u8()) }
+            "rough" => {            // rough ground: random patches, larger than pixels
+                let (by, dark, seed) = (_num(v, 1)?.to_u64(), _num(v, 2)?.to_u64(), _num(v, 3)?.to_u64())
+                let (sw, sh) = (w / by, h / by)
+                let small: Vec<u8> = Vec.with_capacity(sw * sh * 3)
+                for i in 0..sw * sh * 3 {
+                    let r = scene_dice(seed, i)
+                    small.push((dark + (r & 15) + ((r >> 4) & 15) + ((r >> 8) & 15) + ((r >> 12) & 15)).to_u8())
+                }
+                on.bytes = _resize(small, sw, sh, 3, w, h, .Bicubic, .None)
+            }
+            "dots" => {             // every pixel by itself
+                let ((x0, x1), (y0, y1)) = (_within(_num(v, 1)?, _num(v, 3)?, w), _within(_num(v, 2)?, _num(v, 4)?, h))
+                let (low, span, seed, grey_) = (_num(v, 5)?.to_u64(), _num(v, 6)?.to_u64(), _num(v, 7)?.to_u64(), _num(v, 8)? != 0)
+                for y in y0..y1 {
+                    for x in x0..x1 {
+                        let r = scene_dice(seed, (y - y0) * (x1 - x0) + x - x0)
+                        for c in 0..3 { on.bytes[y * on.stride + x * 3 + c] = (low + (r >> (if grey_ { 0 } else { c * 16 })) % span).to_u8() }
+                    }
+                }
+            }
+            "blob" => {             // something round and rough
+                let (cx, cy, a, b) = (_real(v, 1)?, _real(v, 2)?, _real(v, 3)?, _real(v, 4)?)
+                let ((x0, x1), (y0, y1)) = (_within(_num(v, 5)?, _num(v, 7)?, w), _within(_num(v, 6)?, _num(v, 8)?, h))
+                for y in y0..y1 {
+                    for x in x0..x1 {
+                        let (p, q) = ((x.to_f64() - cx) / a, (y.to_f64() - cy) / b)
+                        if p * p + q * q >= 1.0 { continue }
+                        let r = scene_dice(_num(v, 9)?.to_u64(), (y - y0) * (x1 - x0) + x - x0)
+                        for c in 0..3 { on.bytes[y * on.stride + x * 3 + c] = (60 + r % 140 + (r >> (16 + c * 8)) % 20).to_u8() }
+                    }
+                }
+            }
+            "png" => {
+                let (rgb, sw, sh) = scene_png(std.sys.Fs.read("$pictures/${_word(v, 1)?}.png")?)?
+                let (tw, th) = (_num(v, 2)?.to_u64(), _num(v, 3)?.to_u64())
+                _lay(mut on, _resize(rgb, sw, sh, 3, tw, th, .Lanczos, .None), 3, tw, th, _num(v, 4)?, _num(v, 5)?)
+            }
+            "stamp" => {
+                let (what, which) = (_word(v, 1)?, _word(v, 2)?)
+                let (tw, th) = (_num(v, 3)?.to_u64(), _num(v, 4)?.to_u64())
+                let f: Filter = match _word(v, 5)? { "box" => .Box, "lanczos" => .Lanczos, _ => .Bicubic }
+                let (left, top) = (_num(v, 6)?, _num(v, 7)?)
+                match what {
+                    "beacon" => {
+                        let start = if which == "full" { 0 } else { 16384 }
+                        _lay(mut on, _resize_rgba(e.marks.beacon.view_of()[start..start + 16384], 64, 64, tw, th, f), 4, tw, th, left, top)
+                    }
+                    "plaque" => {
+                        let start = if which == "left" { 0 } else { 4200 }
+                        _lay(mut on, _resize(e.marks.plaque.view_of()[start..start + 4200], 75, 56, 1, tw, th, f, .None), 1, tw, th, left, top)
+                    }
+                    "map" => {
+                        let z = _map_icons(e.symbols)?
+                        let i = z.names.find_index({ n => n == which }) ?? { fail BadScene { what: which } }
+                        let n = z.side * z.side * 4
+                        _lay(mut on, _resize_rgba(z.icons.view_of()[i * n..(i + 1) * n], z.side, z.side, tw, th, f), 4, tw, th, left, top)
+                    }
+                    _ => {
+                        let .Some(icons) = e.icons else { fail BadScene { what: "no icons" } }
+                        let i = icons.names.find_index({ n => n == which }) ?? { fail BadScene { what: which } }
+                        _lay(mut on, _resize(icons.plain.view_of()[i * 1728..(i + 1) * 1728], 24, 24, 3, tw, th, f, .None), 3, tw, th, left, top)
+                    }
+                }
+            }
+            "number" => { _write(mut on, e.glyphs, _word(v, 1)?, _real(v, 2)?, _real(v, 3)?, _real(v, 4)?, _num(v, 5)?.to_u8()) }
+            "title" => {            // dark letters
+                let i = e.glyphs.titles.find_index({ t => t.name == (_word(v, 1) ?? "") }) ?? { fail BadScene { what: "no such title" } }
+                let (x, y) = (_real(v, 3)?, _real(v, 4)?)
+                let (mask, tw, th) = _lettering(e.glyphs.titles[i], e.glyphs.size / _real(v, 2)?, x - std.f64.floor(x))
+                _through(mut on, mask, tw, th, std.f64.floor(x).to_i64() - 1, std.f64.floor(y).to_i64() - 1, _num(v, 5)?.to_u8(), _num(v, 6)?.to_u8(), _num(v, 7)?.to_u8())
+            }
+            "counter" => { _counter(mut on, e.glyphs, _word(v, 1)?, _real(v, 2)?) }
+            "tab" => { _tab(mut on, e, _num(v, 1)?.to_u64(), _real(v, 2)?, _real(v, 3)?, _num(v, 4)?.to_u64()) }
+            _ => { fail BadScene { what: v.encode() } }
+        }
+    }
+    on
+}
+
+/// A picture file with eight bits for each of three colours: (red, green, blue ..., width, height).
+pub fn scene_png(raw: [u8]) -> (Vec<u8>, u64, u64) fails { BadData } {
+    if raw.len() < 33 || std.bytes.load_u32_be(raw, 0) != 0x8950_4e47 { fail BadData { what: "no png" } }
+    let (w, h) = (std.bytes.load_u32_be(raw, 16).to_u64(), std.bytes.load_u32_be(raw, 20).to_u64())
+    if raw[24] != 8 || raw[25] != 2 || raw[28] != 0 { fail BadData { what: "another kind of png" } }
+    let packed: Vec<u8> = []
+    let at: u64 = 8
+    while at + 12 <= raw.len() {
+        let n = std.bytes.load_u32_be(raw, at).to_u64()
+        if std.bytes.load_u32_be(raw, at + 4) == 0x4944_4154 { packed.push_bytes(raw[at + 8..at + 8 + n]) }     // IDAT
+        at += 12 + n
+    }
+    let line = w * 3
+    let size = (line + 1) * h
+    // two bytes in front and four behind belong to the wrapping
+    let rows = try { std.compress.deflate.inflate(packed.view_of()[2..packed.len() - 4], .{ max_out: size, size_hint: size })? } catch { _ => { fail BadData { what: "broken png" } } }
+    let out: Vec<u8> = Vec.filled(line * h, 0u8)
+    for y in 0..h {
+        let how = rows[y * (line + 1)]
+        for x in 0..line {
+            let left: i64 = if x >= 3 { out[y * line + x - 3].to_i64() } else { 0 }
+            let up: i64 = if y > 0 { out[(y - 1) * line + x].to_i64() } else { 0 }
+            let corner: i64 = if x >= 3 && y > 0 { out[(y - 1) * line + x - 3].to_i64() } else { 0 }
+            let guess = match how {
+                1 => left,
+                2 => up,
+                3 => (left + up) / 2,
+                4 => {
+                    let p = left + up - corner
+                    let (a, b, c) = ((p - left).abs(), (p - up).abs(), (p - corner).abs())
+                    if a <= b && a <= c { left } else if b <= c { up } else { corner }
+                }
+                _ => 0,
+            }
+            out[y * line + x] = ((rows[y * (line + 1) + 1 + x].to_i64() + guess) & 255).to_u8()
+        }
+    }
+    (out, w, h)
+}

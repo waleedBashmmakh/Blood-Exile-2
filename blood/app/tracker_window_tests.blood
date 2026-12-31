@@ -1,0 +1,110 @@
+/// What the stash tracker says, against the Python window (cases/tracker_window.json).
+namespace app.tracker_tests
+
+@derive(std.Json) struct Case {
+    range: u64
+    unit: str
+    at: f32
+    total: str
+    gain: str
+    moved: str
+    note: str
+    chart: Vec<str>
+    tabs: Vec<Vec<str>>
+    all: Vec<u64>
+    items: Vec<Vec<str>>
+    first: Vec<Vec<str>>
+    scale: Vec<f64> = []
+    points: u64 = 0
+}
+@derive(std.Json) struct Cases { windows: Vec<Case> }
+
+/// A player who lives where Python's answers were written: at Greenwich.
+layer Greenwich: std.sys.Clock {
+    fn now() -> u64 { 0 }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 1_000_000_000_000_000 } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(_d: std.time.Duration) { () }
+}
+
+fn texts(rows: [Vec<app.tracker.Cell>]) -> Vec<Vec<str>> { [[c.text.clone() for c in r] for r in rows] }
+
+test "all texts of the window as in Python" {
+    let (file, places) = provide { std.sys.Host } { (std.sys.Fs.read("app/cases/tracker_window.json")?, std.sys.Fs.read_text("../data/layouts.json")?) }
+    let want = std.json.decode_bytes<Cases>(file)?.windows
+    let layouts = eyes.layouts_from(places)?
+    provide { Greenwich } {
+        let league = "Runes of Aldur"
+        let t = app.hud_sample.tracker(layouts, app.hud_sample.prices(layouts))
+        assert want.len() == 16
+        for c in 0..want.len() {
+            let x = want[c]
+            if c == 12 { t.leagues.insert(league.clone(), book.League {}) }
+            if c == 14 { let _ = t.leagues.remove(league) }
+            if c == 15 { t.rates = .None }
+            let w = app.tracker.Window {}
+            assert w.on(.Range { at: x.range }) == .Again
+            w.show_now(t, league, x.unit, 1000000.0, layouts)
+            std.test.assert_eq("case $c total", x.total.contains(">${w.total}</span>") && x.total.contains(">${app.shop.short(x.unit)}</span>"), true)
+            std.test.assert_eq("case $c gain ${w.gain.text}${w.since}", x.gain.contains(">${w.gain.text}</span>") && x.gain.contains(">This session${w.since}</span>"), true)
+            let color = match w.gain.ink { .Up => "#8fc98a", .Down => "#ff858d", _ => "#f1f1f3" }
+            std.test.assert_eq("case $c colour", x.gain.contains("color:$color;font-size:28px"), true)
+            std.test.assert_eq("case $c moved", w.moved.clone(), x.moved.clone())
+            std.test.assert_eq("case $c note", if w.left.is_empty() { w.note.clone() } else { "${w.note}\n${w.left}" }, x.note.clone())
+            std.test.assert_eq("case $c tabs", texts(w.tabs), x.tabs.clone())
+            std.test.assert_eq("case $c changes", texts(w.items), x.items.clone())
+            let all = texts(w.all)
+            std.test.assert_eq("case $c first items", all[0..std.num.min(all.len(), 6)].to_vec(), x.first.clone())
+            let lines = std.text.join([std.text.join(r, "|") for r in all], "\n")
+            std.test.assert_eq("case $c all items", all.len() == x.all[0] && std.hash.crc32(std.bytes.of_str(lines)).to_u64() == x.all[1], true)
+            // the chart: numbers, times, and what stands beside the mouse
+            let says: Vec<str> = []
+            if app.tracker.drawable(w.line) {
+                let s = app.tracker.scale(w.line, 900.0, 262.0)
+                std.test.assert_eq("case $c scale", x.scale.len() == 2 && s.low == x.scale[0] && s.most == x.scale[1], true)
+                std.test.assert_eq("case $c points", w.line.len(), x.points)
+                for i in 0..4u64 { says.push(trade.show(.Some(s.low + (s.most - s.low) * i.to_f64() / 3.0))) }
+                for a in w.times { says.push(a.clone()) }
+                let _ = w.on(.Point { x: .Some(x.at) })
+                if w.told(s) is .Some(got) { says.push(got.2.clone()) }
+            } else { says.push("The line starts after the first change in your stash") }
+            std.test.assert_eq("case $c chart", says, x.chart.clone())
+        }
+    }
+}
+
+test "the line goes in steps, and what is closer than a point is one step" {
+    let line: Vec<(f64, f64)> = [(0.0, 10.0), (100.0, 20.0), (100.5, 40.0), (100.8, 5.0), (400.0, 30.0), (828.0, 30.0)]
+    let s = app.tracker.scale(line, 900.0, 262.0)                       // one point is one second here
+    assert s.wide == 828.0 && s.high == 224.0 && s.low == 1.5 && s.most == 43.5
+    let got = app.tracker.levels(line, s)
+    assert [(l.x0, l.x1) for l in got] == [(58.0, 158.0), (158.0, 458.0), (458.0, 886.0), (886.0, 886.0)]     // the last one draws the jump at the end
+    for i in 1..got.len() { assert got[i].x0 == got[i - 1].x1 }          // no gap
+    assert got[0].top == got[0].bottom && got[1].y == s.y(5.0) && got[1].top == s.y(40.0) && got[1].bottom == s.y(5.0)     // the short peak is still seen
+    assert app.tracker.under(line, s, 57.0) == .None && app.tracker.under(line, s, 887.0) == .None
+    assert app.tracker.under(line, s, 58.0) == .Some((0, 0.0)) && app.tracker.under(line, s, 457.0) == .Some((3, 399.0)) && app.tracker.under(line, s, 886.0) == .Some((5, 828.0))
+}
+
+test "years of points stay few steps" {
+    let line: Vec<(f64, f64)> = [(i.to_f64() * 600.0, ((i * 7919) % 101).to_f64()) for i in 0..20000u64]
+    let s = app.tracker.scale(line, 944.0, 300.0)
+    let got = app.tracker.levels(line, s)
+    assert got.len() <= 873
+    for l in got { assert l.top >= s.top && l.bottom <= s.top + s.high && l.top <= l.y && l.y <= l.bottom }
+}
+
+test "what the buttons do" {
+    let w = app.tracker.Window { open: true }
+    assert w.on(.Unit { unit: "chaos" }) == .Unit { unit: "chaos" }
+    assert w.on(.List { changed: true }) == .Nothing && w.changed
+    assert w.on(.New) == .NewSession
+    assert w.on(.Clear) == .Nothing && w.asks                            // it asks first
+    assert w.on(.Never) == .Nothing && !w.asks
+    assert w.on(.Clear) == .Nothing && w.on(.Really) == .Clear && !w.asks
+    assert w.on(.Clear) == .Nothing && w.on(.Close) == .Nothing && !w.open && !w.asks
+}
+
+test "how long ago and how much" {
+    assert [app.tracker.ago(1000000.0 - s, 1000000.0) for s in [0.0f64, 59.0, 60.0, 3599.0, 3600.0, 172799.0, 172800.0, 864000.0]] == ["now", "now", "1 min ago", "59 min ago", "1 h ago", "47 h ago", "2 days ago", "10 days ago"]
+    assert [app.tracker.signed(v) for v in [0.0f64, 1.5, -1234.0, -0.01]] == ["0", "+1.5", "−1.2k", "−<0.1"]
+}

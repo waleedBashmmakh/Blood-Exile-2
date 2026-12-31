@@ -1,0 +1,377 @@
+/// Reads the game's own log file (logs/Client.txt) to see where the player is and which passive points
+/// they already have.
+///
+/// The game writes a line for every area entered, every level and every passive point. Only those three
+/// kinds of line are looked at; chat is skipped and nothing of the file is kept or sent. The file can be
+/// over 100 MB: `read` takes only what is new since the last time, a piece at a time.
+/// Permanent buffs are not in the log, but a buff in an area never entered is surely missing.
+namespace book
+
+const FAR: i64 = 12                 // an area this many levels above a character is not being played by it
+const PIECE: u64 = 1 << 20          // so much of the log is in memory at once
+const TAIL: u64 = 4_000_000         // where the player is stands this near the end of an old log
+const WENT: str = "Generating level "
+const SAID: str = "] : "
+
+/// Where the game writes its log, or None.
+pub fn log_file() -> Option<str> needs { std.sys.Fs, Steam } {
+    let roots: Vec<str> = ["C:/Program Files (x86)/Grinding Gear Games/Path of Exile 2"]
+    if Steam.folder() is .Some(steam) {
+        let list = std.path.join(steam, "steamapps/libraryfolders.vdf")
+        if (try std.sys.Fs.read(list)) is .Ok(text) {
+            for folder in library_folders(steam, std.text.from_utf8_lossy(text)) { roots.push(std.path.join(folder, "steamapps/common/Path of Exile 2")) }
+        }
+    }
+    let best: Option<str> = .None
+    let newest: i64 = std.i64.MIN
+    for r in roots {
+        let log = std.path.join(r, "logs/Client.txt")
+        let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(log)) catch { _ => { continue } }
+        if st.kind is .File && st.modified.ns > newest {
+            newest = st.modified.ns
+            best = .Some(move log)
+        }
+    }
+    best
+}
+
+/// Steam's own folder and the others in its list (`"path"   "D:\\Games"`).
+priv fn library_folders(steam: str, list: str) -> Vec<str> {
+    let out: Vec<str> = [steam.clone()]
+    let at = list.find("\"path\"") ?? list.len()
+    while at < list.len() {
+        let q = at + 6
+        while q < list.len() && std.text.is_ascii_space(list.byte(q)) { q += 1 }
+        if q > at + 6 && q < list.len() && list.byte(q) == '"' {
+            let end = list.find_from("\"", q + 1) ?? list.len()
+            if end < list.len() && end > q + 1 { out.push(list[q + 1..end].clone().replace("\\\\", "\\")) }
+        }
+        at = list.find_from("\"path\"", at + 1) ?? list.len()
+    }
+    out
+}
+
+// ---------- where the player is ----------
+/// The area the player is in and the version of the game, from the end of the log.
+pub struct Place {
+    /// The log, or None to look for it at the first `read`.
+    pub path: Option<str>
+    /// So far it was read, in bytes.
+    pub at: u64 = 0
+    pub code: Option<str> = .None
+    pub level: i64 = 0
+    pub version: Option<str> = .None
+    /// The number the game made this area from: the same when coming back through a portal.
+    pub seed: i64 = 0
+}
+
+pub fn Place.new(path: Option<str> = .None) -> Place { Place { path: path.clone() } }
+
+/// True if the player went somewhere since the last time.
+pub fn Place.read(mut p: Place) -> bool needs { std.sys.Fs, Steam } {
+    if p.path is .None {
+        let .Some(whole) = log_file() else { return false }
+        let new = beside(whole, "LatestClient.txt")       // only this session, so it is short
+        let log = if is_file(new) { new } else { whole }
+        let size = file_size(log) ?? 0
+        p.at = if size > TAIL { size - TAIL } else { 0 }
+        p.path = .Some(move log)
+    }
+    let log: str = p.path ?? ""
+    let got = std.bytes.Bytes.new()
+    let size = read_from(log, p.at, mut got) catch { _ => { return false } }
+    if size < p.at {                                            // a new session began
+        p.at = 0
+        got.clear()
+        let _ = read_from(log, 0, mut got) catch { _ => { return false } }
+    }
+    let new = got.view_of()
+    new = new[0..after_last_line(new)]
+    p.at += new.len()
+    if last_version(new) is .Some(v) { p.version = .Some(move v) }
+    let last: Option<Went> = .None
+    let from: u64 = 0
+    while next_area(new, from) is .Some(w) {
+        from = w.end
+        last = .Some(w)
+    }
+    let .Some(w) = last else { return false }
+    p.level = w.level
+    p.code = .Some(ascii(new[w.from..w.to]))
+    p.seed = 0
+    let seed = " with seed "
+    if new[w.end..new.len()].starts_with(seed) {
+        let n = digits(new, w.end + seed.len())
+        p.seed = whole(new[w.end + seed.len()..n])
+    }
+    true
+}
+
+/// The last `poe2_production/tags/…` in the log.
+priv fn last_version(log: [u8]) -> Option<str> {
+    let tag = "poe2_production/tags/"
+    let end = log.len()
+    while std.bytes.rfind(log[0..end], tag) is .Some(at) {
+        let from = at + tag.len()
+        let to = from
+        while to < log.len() && (std.text.is_ascii_alnum(log[to]) || log[to] == '_' || log[to] == '.') { to += 1 }
+        if to > from { return .Some(ascii(log[from..to])) }
+        end = at + tag.len() - 1
+    }
+    .None
+}
+
+// ---------- the characters ----------
+pub struct Character {
+    /// None until level 2, when the log first names it.
+    pub name: Option<str> = .None
+    pub level: i64 = 1
+    /// area -> how many points had come in when it was first entered
+    pub zones: Map<str, u64> = Map.new()
+    /// (area, 2 or 1)
+    pub points: Vec<(str, i64)> = []
+}
+
+/// Follows the log; `read` takes only what is new since the last time.
+pub struct History {
+    pub path: Option<str>
+    pub at: u64 = 0
+    pub zone: Option<str> = .None
+    /// Every character with a name, the one played last at the end.
+    pub mine: Vec<Character> = []
+    /// The place in `mine` of the one played now,
+    priv playing: Option<u64> = .None
+    /// or this one alone: level 1, so its name is not known yet.
+    priv fresh: Vec<Character> = []
+}
+
+pub fn History.new(path: Option<str> = .None) -> History { History { path: path.clone() } }
+
+/// The character played now, or None. In Python this is the field `now`.
+pub fn History.now(h: History) -> Option<view Character> {
+    if h.playing is .Some(i) { return h.mine.get_view(i) }
+    h.fresh.get_view(0)
+}
+
+/// True if anything about the characters changed.
+pub fn History.read(mut h: History) -> bool needs { std.sys.Fs, Steam } fails { std.sys.IoError } {
+    if h.path is .None { h.path = log_file() }
+    let .Some(found) = h.path else { return false }
+    let log = found.clone()
+    let fd = std.sys.Fs.open(log, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    if std.sys.Fs.size(fd)? < h.at {                            // the file was emptied: begin again
+        h.at = 0
+        h.zone = .None
+        h.mine.clear()
+        h.playing = .None
+        h.fresh.clear()
+    }
+    let changed = false
+    let got = std.bytes.Bytes.new()
+    let next = h.at
+    while true {
+        let n = std.sys.Fs.read_at(fd, next, PIECE, mut got)?
+        if n == 0 { break }                                     // what is left has no end yet: it is still being written
+        next += n
+        let whole = after_last_line(got.view_of())
+        if h.lines(got.view_of()[0..whole]) { changed = true }
+        h.at += whole
+        got.consume(whole)
+    }
+    changed
+}
+
+/// Looks at whole lines. Only where one of the two texts stands is a line worth reading.
+priv fn History.lines(mut h: History, log: [u8]) -> bool {
+    let changed = false
+    let end = log.len()
+    let went = std.bytes.find(log, 0, end, WENT)
+    let said = std.bytes.find(log, 0, end, SAID)
+    while went < end || said < end {
+        let hit = if went < said { went } else { said }
+        let from = if std.bytes.rfind_byte(log[0..hit], '\n') is .Some(b) { b + 1 } else { 0 }
+        let to = std.bytes.find_byte(log, hit, end, '\n') + 1
+        if h.line(log[from..to]) { changed = true }
+        if went < to { went = std.bytes.find(log, to, end, WENT) }
+        if said < to { said = std.bytes.find(log, to, end, SAID) }
+    }
+    changed
+}
+
+priv fn History.line(mut h: History, line: [u8]) -> bool {
+    if next_area(line, 0) is .Some(w) {
+        h.entered(ascii(line[w.from..w.to]), w.level)
+        return true
+    }
+    let at = std.bytes.find(line, 0, line.len(), SAID)
+    while at < line.len() {
+        let from = at + SAID.len()
+        if levelled(line, from) is .Some(l) { return h.is_now(std.text.from_utf8_lossy(line[from..l.0]), l.1) }
+        if received(line, from) is .Some(size) {
+            let zone: str = h.zone ?? ""
+            h.change_now { mut c => c.points.push((zone.clone(), size)) }
+            return true
+        }
+        at = std.bytes.find(line, at + 1, line.len(), SAID)
+    }
+    false
+}
+
+priv fn History.entered(mut h: History, move zone: str, level: i64) {
+    h.zone = .Some(zone.clone())
+    if zone == "G1_1" && level == 1 {
+        h.playing = .None
+        h.fresh = [Character {}]                                // gets its name with level 2
+    } else if h.playing is .Some(i) {
+        let safe = zone.starts_with("Hideout") || zone.contains("_Town") || zone.contains("_town")      // their level says nothing about who is there
+        if level > h.mine[i].level + FAR && !safe {
+            for n in 0..h.mine.len() { if h.mine[n].level + FAR >= level { h.playing = .Some(n) } }
+        }
+    }
+    h.change_now { mut c =>
+        if !c.zones.contains(zone) { c.zones.insert(zone.clone(), c.points.len()) }
+    }
+}
+
+/// The log says that somebody reached a level. False if it is somebody else in the party.
+priv fn History.is_now(mut h: History, who: str, level: i64) -> bool {
+    let last = h.mine.len()
+    let known: Option<u64> = .None
+    for i in 0..last { if known is .None && h.mine[i].name == Option.Some(who.clone()) { known = .Some(i) } }
+    if known is .Some(i) {
+        let .Some(c) = h.mine.try_remove(i) else { return false }
+        h.mine.push(move c)                                     // the one played last stands last
+        h.playing = .Some(last - 1)
+        h.fresh.clear()
+    } else if level == 2 && !h.fresh.is_empty() {
+        h.mine.append_move(move std.mem.take(mut h.fresh))
+        h.mine[last].name = .Some(who.clone())
+        h.playing = .Some(last)
+    } else {
+        return false
+    }
+    h.change_now { mut c => c.level = level }
+    true
+}
+
+priv fn History.change_now(mut h: History, change: |mut Character| -> ()) {
+    if h.playing is .Some(i) {
+        change(mut h.mine[i])
+    } else if !h.fresh.is_empty() {
+        change(mut h.fresh[0])
+    }
+}
+
+// ---------- the bonuses of a character ----------
+/// {bonus name: "done", "open" or "one"} for every bonus that gives passive points; "one": it is one of
+/// several, and one of those is done. `table`: from `bonuses`.
+pub fn points(table: [Bonus], c: Character) -> Map<str, str> {
+    let todo: Vec<u64> = [i for i in 0..table.len() if table[i].reward == "2 passive points"]
+    let state: Map<str, str> = Map.new()
+    let left: Vec<(u64, str)> = []
+    for n in 0..c.points.len() {                                // taken where it was found
+        if c.points[n].1 != 2 { continue }
+        let zone = c.points[n].0.clone()
+        let fits: Option<u64> = .None
+        for i in todo { if fits is .None && table[i].zone == Option.Some(zone.clone()) && !state.contains(table[i].name) { fits = .Some(i) } }
+        if fits is .Some(i) {
+            state.insert(table[i].name.clone(), "done")
+        } else {
+            left.push((n, move zone))
+        }
+    }
+    // books can also be used later, in town: they fit an area of that act entered before
+    for wide in [false, true] {
+        let groups: Map<str, Vec<u64>> = Map.new()
+        for e in left { groups.push_entry(if wide { "" } else { first_two(e.1) }, e.0) }
+        left = []
+        for group in move groups.into_entries() {
+            let events: Vec<u64> = group.1.clone()
+            let fit: Vec<u64> = []
+            for i in todo {
+                if state.contains(table[i].name) || !(wide || "G${table[i].act}" == group.0) { continue }
+                let entered: Option<u64> = if table[i].zone is .Some(z) { c.zones.get_cloned(z) } else { .None }
+                if entered is .Some(before) {
+                    let could = false
+                    for n in events { if before <= n { could = true } }
+                    if could { fit.push(i) }
+                }
+            }
+            if !fit.is_empty() && fit.len() <= events.len() {
+                for i in fit { state.insert(table[i].name.clone(), "done") }
+                events.drop_front(fit.len())
+            } else if wide {
+                for i in fit { state.insert(table[i].name.clone(), "one") }
+                events.clear()
+            }
+            for n in events { left.push((n, c.points[n].0.clone())) }
+        }
+    }
+    let fish = false
+    let boon = false
+    for p in c.points {
+        if p.1 != 1 { continue }
+        if p.0.len() > 1 && p.0.byte(0) == 'G' && p.0.byte(1) >= '0' && p.0.byte(1) <= '9' { fish = true } else { boon = true }
+    }
+    let out: Map<str, str> = Map.new()
+    for i in todo { out.insert(table[i].name.clone(), state.get(table[i].name) ?? "open") }
+    out.insert("The fish", if fish { "done" } else { "open" })
+    out.insert("Olroth's Boon", if boon { "done" } else { "open" })
+    out
+}
+
+/// The first two letters: the act an area belongs to, as in G2.
+priv fn first_two(zone: str) -> str {
+    let out = ""
+    let n: u64 = 0
+    for c in zone.chars() {
+        if n < 2 { out.push_char(c) }
+        n += 1
+    }
+    out
+}
+
+/// What the log settles for the list beside the map: {name: "done", "open" or "away"}.
+pub fn known(table: [Bonus], c: Character) -> Map<str, str> {
+    let have = points(table, c)
+    have.retain { _, state => state != "one" }
+    for b in table {
+        if b.zone is .Some(zone) {
+            if !c.zones.contains(zone) && (have.get(b.name) ?? "") != "done" { have.insert(b.name.clone(), "away") }
+        }
+    }
+    have
+}
+
+/// The bonuses surely missing, those nobody can tell, and those the character has.
+pub struct Missing {
+    pub sure: Vec<Bonus> = []
+    pub unsure: Vec<Bonus> = []
+    pub done: Vec<Bonus> = []
+}
+
+/// `seen`: what the campaign map showed, {name: "open" or "done"}. In act 7 stands what is not of the
+/// campaign.
+pub fn missing(table: [Bonus], c: Character, seen: Map<str, str>) -> Missing {
+    let have = points(table, c)
+    let out = Missing {}
+    let boon: Vec<Bonus> = [Bonus { act: 7, name: "Olroth's Boon", area: "Expedition, endgame", reward: "1 passive point", zone: .None }]
+    for b in table { sort_in(mut out, b, have, c, seen) }
+    for b in boon { sort_in(mut out, b, have, c, seen) }
+    out
+}
+
+priv fn sort_in(mut out: Missing, b: Bonus, have: Map<str, str>, c: Character, seen: Map<str, str>) {
+    let state = have.get(b.name) ?? ""
+    if state == "one" { state = seen.get(b.name) ?? "one" }
+    if state.is_empty() {
+        let been = if b.zone is .Some(zone) { c.zones.contains(zone) } else { false }
+        state = if been { seen.get(b.name) ?? "ask" } else { "open" }
+    }
+    match state {
+        "open" => out.sure.push(b.clone())
+        "done" => out.done.push(b.clone())
+        _ => out.unsure.push(b.clone())
+    }
+}

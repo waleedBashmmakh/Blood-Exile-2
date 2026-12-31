@@ -1,0 +1,206 @@
+/// Tries on the real desktop what no test may touch. Nothing happens without the name of a trial:
+///
+///     blood build win.trial.main -o trial.exe
+///     trial.exe screen [picture.ppm]    copies the main screen, says how long it takes, and saves it if you name a file
+///     trial.exe game                    needs the game in front within 10 seconds: its place, its own picture, its text
+///     trial.exe keys                    25 seconds: every shortcut you press while the game is in front, Alt+E copies the item
+///     trial.exe clipboard               25 seconds: says what you copy (its length, not what it is); then puts a text there and the old one back
+///     trial.exe tray                    40 seconds: icon, message, menu with a right click, and the same menu beside the mouse
+///     trial.exe page                    opens poe.ninja in the browser, then Windows' cutting tool
+///     trial.exe idle                    20 seconds of waiting for shortcuts and copies: how much of the processor that costs
+namespace win.trial
+
+pub fn main() -> u8 {
+    provide { win.Windows, std.sys.Host } {
+        let args = std.os.args()
+        let what = if args.len() > 0 { args[0].clone() } else { "" }
+        win.start()
+        try {
+            match what {
+                "screen" => screen(if args.len() > 1 { args[1] } else { "" })?
+                "game" => game()?
+                "keys" => keys()?
+                "clipboard" => clipboard()?
+                "tray" => tray()?
+                "page" => page()?
+                "idle" => idle()?
+                _ => say("trial.exe screen | game | keys | clipboard | tray | page | idle")?
+            }
+            0
+        } catch {
+            win.Failed { code } => { let _ = try std.sys.Stdio.write_out("Windows says no: $code\n"); 1 }
+            std.sys.IoError { .. } => 1
+        }
+    }
+}
+
+fn say(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$line\n")? }
+
+/// Milliseconds since `start`, with two digits.
+fn ms(start: u64) -> str {
+    let hundredths = (std.perf.now_ns() - start) / 10_000
+    "${hundredths / 100}.${hundredths / 10 % 10}${hundredths % 10} ms"
+}
+
+/// What comes from Windows in the next seconds. keys: the shortcuts are ours while the game is in front.
+fn watch(mut d: win.Desk, seconds: u64, keys: bool, each: |mut win.Desk, win.Event| -> () from { each } fails E) needs { win.Windows } fails { E } {
+    let end = std.perf.now_ns() + seconds * 1_000_000_000
+    while std.perf.now_ns() < end {
+        if keys {
+            let front = win.game_rect().is_some()
+            d.keys.claim(front)
+            d.keys.ask(front)
+            d.keys.craft(front)
+        }
+        d.wait_alone(200)
+        while d.next() is .Some(e) { each(mut d, e)? }
+    }
+}
+
+fn screen(path: str) needs { win.Windows, std.sys.Host } fails { std.sys.IoError } {
+    for m in win.monitors() { say("screen ${m.area.w} x ${m.area.h} at ${m.area.x}, ${m.area.y}; without the taskbar ${m.work.w} x ${m.work.h}; ${m.scale} times; main ${m.primary}")? }
+    let (x, y) = win.cursor()
+    say("mouse $x, $y; the wheel moves ${win.wheel_lines()} lines, under the mouse: ${win.wheel_goes_to_mouse()}")?
+    let .Some(main) = win.monitor_at(0, 0) else { return }
+    let s = win.Screen.open(false)
+    let p = win.Picture {}
+    let ok = s.grab(0, 0, main.area.w, main.area.h, mut p)          // the first one asks for the memory
+    let start = std.perf.now_ns()
+    for _ in 0..20 { ok = s.grab(0, 0, main.area.w, main.area.h, mut p) && ok }
+    let whole = ms(start)
+    let small = win.Picture {}
+    start = std.perf.now_ns()
+    for _ in 0..100 { ok = s.peek(x.to_f64() - 20.0, y.to_f64() - 20.0, 41.0, 41.0, mut small) && ok }
+    let little = ms(start)
+    s.close()
+    say("worked: $ok; 20 times the whole screen $whole; 100 times 41 x 41 $little")?
+    if path != "" { std.sys.Fs.write(path, ppm(p))?; say("saved: compare $path with what you see, the colours too")? }
+}
+
+/// A picture as the simplest file there is.
+fn ppm(p: win.Picture) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(std.bytes.of_str("P6 ${p.w} ${p.h} 255\n"))
+    out.push_bytes(p.rgb)
+    out
+}
+
+fn game() needs { win.Windows, std.sys.Host } fails { std.sys.IoError, win.Failed } {
+    say("bring the game to the front")?
+    let place: Option<win.Rect> = .None
+    for _ in 0..50 {
+        place = win.game_rect()
+        if place.is_some() { break }
+        win.Os.sleep(200)
+    }
+    let .Some(r) = place else { return say("the game did not come to the front")? }
+    say("game ${r.w} x ${r.h} at ${r.x}, ${r.y}")?
+    for shared in [false, true] {               // the second way asks the game's window alone, for the screen share
+        let s = win.Screen.open(shared)
+        let p = win.Picture {}
+        let start = std.perf.now_ns()
+        let ok = s.grab(r.x, r.y, r.w, r.h, mut p)
+        let took = ms(start)
+        s.close()
+        let light: u64 = 0
+        for b in p.rgb { light += b.to_u64() }
+        say("window alone $shared: worked $ok, $took, mean brightness ${if p.rgb.is_empty() { 0 } else { light / p.rgb.len() }} (0 would be a black picture)")?
+        if !ok { continue }
+        let grey: Vec<u8> = []
+        for i in 0..p.w * p.h { grey.push(std.num.max(p.rgb[i * 3], std.num.max(p.rgb[i * 3 + 1], p.rgb[i * 3 + 2]))) }
+        let eye = win.Eye.open()
+        start = std.perf.now_ns()
+        let lines = try eye.read(grey, p.w, p.h)
+        let read = ms(start)
+        eye.close()
+        say("read ${lines?.len()} lines in $read")?
+    }
+}
+
+fn keys() needs { win.Windows, std.sys.Host } fails { std.sys.IoError, win.Failed } {
+    say("press Ctrl+Alt+U H T S M R G F A P, F5, Alt+E and Alt+C in the game, and then the same elsewhere: there they must not be taken")?
+    let d = win.Desk.open()?
+    d.keys.pick(.Some("F5"))
+    d.keys.with_sheet(true)
+    let done = try watch(mut d, 25, true) { mut d, e =>
+        match e {
+            .Hit { what } => {
+                say("shortcut: $what")?
+                if what == "ask" { say("copied: ${win.copy_item()}, Alt held: ${win.held([0x12])}")? }
+            }
+            .Copied => say("something was copied, ${d.clipboard_text().len()} bytes of text")?
+            _ => ()
+        }
+    }
+    d.close()
+    done?
+}
+
+fn clipboard() needs { win.Windows, std.sys.Host } fails { std.sys.IoError, win.Failed } {
+    say("copy a text, an item of the game, a picture with Win+Shift+S, a file")?
+    let d = win.Desk.open()?
+    let done = try watch(mut d, 25, false) { mut d, e =>
+        if e == .Copied {
+            let p = win.Picture {}
+            let ok = d.clipboard_picture(mut p)
+            say("copied: ${d.clipboard_text().len()} bytes of text; picture $ok ${p.w} x ${p.h}")?
+        }
+    }
+    let old = d.clipboard_text()
+    let put = d.set_clipboard_text("one\ntwo \u{2264}")
+    let same = d.clipboard_text() == "one\ntwo \u{2264}"
+    let back = old != "" && d.set_clipboard_text(old)       // a picture or a file that was there is gone
+    d.close()
+    done?
+    say("text put there: $put, read back the same: $same, the old text back: $back")?
+}
+
+fn tray() needs { win.Windows, std.sys.Host } fails { std.sys.IoError, win.Failed } {
+    say("a gold disc is in the tray: rest on it, click it, right-click it. In 10 seconds the menu opens beside the mouse and the window in front stays in front; a click elsewhere closes it")?
+    let d = win.Desk.open()?
+    let m = win.Menu.new()
+    m.add(1, "Cheat sheet\tCtrl+Alt+G")
+    m.tick(2, "Labels", true)
+    m.line()
+    m.open("Unit")
+    m.choice(3, "Exalted", false)
+    m.choice(4, "Divine", true)
+    m.close()
+    m.add(9, "Quit & more")
+    d.set_menu(move m)
+    let gold: Vec<u8> = []
+    for y in 0..32 { for x in 0..32 {
+        let inside = (x * 2 - 31) * (x * 2 - 31) + (y * 2 - 31) * (y * 2 - 31) < 960
+        gold.push_bytes(if inside { [230u8, 180, 60, 255] } else { [0u8, 0, 0, 0] })
+    } }
+    d.show_icon(gold, 32, 32, "Trial of the tray icon")
+    d.tell("Trial", "A message with our gold icon. Click it.")
+    let first = try watch(mut d, 10, false) { mut _d, e => say("$e")? }
+    let (x, y) = win.cursor()
+    d.open_menu(x, y)
+    let done = try watch(mut d, 30, false) { mut _d, e => say("$e")? }
+    d.hide_icon()
+    d.close()
+    first?
+    done?
+}
+
+fn page() needs { win.Windows, std.sys.Host } fails { std.sys.IoError } {
+    say("poe.ninja: ${win.open_page("https://poe.ninja/")}")?
+    win.Os.sleep(4000)
+    say("cutting tool: ${win.open_page("ms-screenclip:")}")?
+}
+
+fn idle() needs { win.Windows, std.sys.Host } fails { std.sys.IoError, win.Failed } {
+    let d = win.Desk.open()?
+    let cpu = win.processor_time()
+    let events: u64 = 0
+    let end = std.perf.now_ns() + 20_000_000_000
+    while std.perf.now_ns() < end {
+        d.wait_alone(200)
+        while d.next() is .Some(_) { events += 1 }
+    }
+    let used = win.processor_time() - cpu
+    d.close()
+    say("20 seconds, $events events, $used microseconds of processor time, ${(std.perf.rss_bytes() ?? 0) / 1024} KB of memory")?
+}

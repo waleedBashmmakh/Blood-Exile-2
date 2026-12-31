@@ -1,0 +1,269 @@
+namespace items
+
+// What `tests/test_craft.py` asks of this part (its classes Reading and Wishes). What the crafting adviser
+// makes of a wish is asked in `craft`, and reading a real picture with Windows in `win`.
+
+priv const RING: str = """
+    Item Class: Rings
+    Rarity: Rare
+    Doom Loop
+    Sapphire Ring
+    --------
+    Requirements:
+    Level: 65
+    --------
+    Item Level: 81
+    --------
+    { Implicit Modifier — Elemental, Cold, Resistance }
+    +27(20-30)% to Cold Resistance
+    --------
+    { Prefix Modifier "Virile" (Tier: 1) — Life }
+    +127(120-139) to maximum Life
+    { Suffix Modifier "of Magma" (Tier: 2) — Elemental, Fire, Resistance }
+    +38(36-40)% to Fire Resistance
+    { Suffix Modifier "of the Pupil" (Tier: 8) — Attribute }
+    +6(5-8) to Intelligence
+
+    """
+priv const PLAIN: str = """
+    Item Class: Rings
+    Rarity: Rare
+    Doom Loop
+    Sapphire Ring
+    --------
+    Requires: Level 65
+    --------
+    Item Level: 81
+    --------
+    +27% to Cold Resistance (implicit)
+    --------
+    +127 to maximum Life
+    +38% to Fire Resistance
+    +6 to Intelligence
+
+    """
+
+priv fn read(text: str, f: Facts) -> Item fails { NotFound } {
+    let .Some(it) = parse(text, f) else { fail NotFound {} }
+    it
+}
+
+/// The side and tier of every modifier of an item.
+priv fn tiers(it: Item) -> Vec<str> {
+    let out: Vec<str> = []
+    for a in it.affixes { out.push("${a.side} ${if a.mod is .Some(m) { m.tier } else { 0 }}") }
+    out
+}
+
+priv fn kinds(it: Item) -> Vec<str> { it.affixes.map({ a => a.kind.clone() }) }
+
+/// Names for the sentences these tests speak of, as short as in the Python tests.
+priv const NAMES: [(str, str); 16] = [
+    ("+# to maximum Life", "Life"), ("+#% to Fire Resistance", "Fire Res"), ("+#% to Cold Resistance", "Cold Res"), ("+#% to Lightning Resistance", "Lightning Res"),
+    ("+#% to Chaos Resistance", "Chaos Res"), ("#% increased Rarity of Items found", "Rarity %"), ("+# to Intelligence", "Intelligence"), ("#% increased Movement Speed", "Movement Speed"),
+    ("+# to Level of all Minion Skills", "Minion levels"), ("+# to Spirit", "Spirit"), ("#% increased Physical Damage", "Physical Damage %"), ("#% increased Attack Speed", "Attack Speed"),
+    ("+#% to Critical Damage Bonus", "Crit damage"), ("+# to maximum Energy Shield", "Energy Shield"), ("+# to Dexterity", "Dexterity"), ("+# to Strength", "Strength"),
+]
+
+priv fn tiny(goals: [Goal], p: Pool) -> Vec<str> {
+    let out: Vec<str> = []
+    for g in goals {
+        let lads = g.ladders(p)
+        let name = if lads.len() > 1 { "Any Res" } else { lads[0].text() }
+        for n in NAMES { if n.0 == name { name = n.1.clone() } }
+        out.push("$name T${g.tier}${if g.tier > 1 { "+" } else { "" }}")
+    }
+    out
+}
+
+priv fn want(f: Facts, base: str, text: str, level: i64) -> (Vec<str>, Vec<str>) fails { NotFound } {
+    let p = Pool.new(f, base)?
+    let (goals, lost) = wish(text, p, level)
+    (tiny(goals, p), lost)
+}
+
+test "the game's own words" {
+    let f = provide { std.sys.Host } { load_facts("../data")? }
+    let it = read(RING, f)?
+    assert it.base == "Sapphire Ring" && it.rarity == "Rare" && it.level == 81 && !it.guess
+    assert tiers(it) == ["prefix 1", "suffix 2", "suffix 8"]
+    assert it.others == ["+27% to Cold Resistance"]
+}
+
+test "without tiers" {
+    let f = provide { std.sys.Host } { load_facts("../data")? }
+    let it = read(PLAIN, f)?
+    assert it.guess
+    let got = tiers(it)
+    got.sort()
+    assert got == ["prefix 1", "suffix 2", "suffix 8"]
+}
+
+test "what is special" {
+    let f = provide { std.sys.Host } { load_facts("../data")? }
+    let special = RING.replace("{ Suffix Modifier \"of Magma", "{ Fractured Suffix Modifier \"of Magma").replace("{ Prefix Modifier \"Virile", "{ Crafted Prefix Modifier \"Virile")
+    let it = read("${special}{ Desecrated Suffix Modifier \"of Ulaman\" (Tier: 1) }\n+15(13-17)% to Lightning and Chaos Resistances\n", f)?
+    assert kinds(it) == ["crafted", "fractured", "", "desecrated"]
+    assert it.affixes[0].crafted
+    assert it.affixes[3].mod is .Some(m) && m.source == "abyss"
+    assert read("${RING}--------\nCorrupted\n", f)?.locked == "Corrupted"
+    let hidden = kinds(read("${RING}Desecrated Prefix\n", f)?)
+    assert hidden[hidden.len() - 1] == "unrevealed"
+}
+
+test "announced and marked lines" {
+    let f = provide { std.sys.Host } { load_facts("../data")? }
+    let it = read(PLAIN.replace("(implicit)", "(implicit) (unscalable value)"), f)?
+    assert it.affixes.len() == 3 && it.others == ["+27% to Cold Resistance"]
+    let more = read("${RING}{ Desecrated Prefix Modifier }\nUnrevealed Desecrated Prefix\n{ Rune Modifier }\n+9 to Dexterity\n", f)?
+    assert kinds(more) == ["", "", "", "unrevealed"]
+    assert more.others.contains("+9 to Dexterity")
+}
+
+test "odd texts are harmless" {
+    let f = provide { std.sys.Host } { load_facts("../data")? }
+    for text in ["", "hello", "Rarity: Rare\nItem Class: Rings", "Item Class: ", "Item Class: X\nRarity: Y\nZ\n--------\n--------\n", RING.replace("--------\n{ Prefix", "--------\n--------\n{ broken\n{ Prefix")] { let _ = parse(text, f) }
+    let orb = read("Item Class: Stackable Currency\nRarity: Currency\nChaos Orb\n--------\nStack Size: 12/20\n", f)?
+    assert orb.base == "Chaos Orb" && orb.affixes.is_empty()
+}
+
+/// A sentence with its lowest numbers in place, as the game writes it: `+36(36-40)% to Fire Resistance`.
+priv fn written(p: Part) -> str {
+    let out = ""
+    let n: u64 = 0
+    for piece in p.text.split("#") {
+        if n > 0 {
+            let r = p.ranges[n - 1]
+            out.push("${fmt_g(r.low)}(${fmt_g(r.low)}-${fmt_g(r.high)})")
+        }
+        out.push(piece)
+        n += 1
+    }
+    out
+}
+
+/// Every modifier of every kind of base, written as the game would, is read back as itself.
+test "every modifier is known again" {
+    let f = provide { std.sys.Host } { load_facts("../data")? }
+    let groups: Map<u64, str> = Map.new()
+    for i in 0..f.affixes.bases.len() { groups.put(f.affixes.bases.values_view()[i].group, f.affixes.bases.keys_view()[i].clone()) }
+    let asked: u64 = 0
+    for base in groups.values_view() {
+        let p = Pool.new(f, base)?
+        for l in p.ladders.values_view() {
+            if l.mods.is_empty() { continue }
+            for m in [l.mods[0].clone(), l.mods[l.mods.len() - 1].clone()] {
+                let got = as_named(p, Found { side: m.side.clone(), tier: m.tier, name: m.name.clone(), lines: m.parts.map({ x => written(x) }) })
+                let .Some(again) = got.mod else { fail NotFound {} }
+                assert ladder_key(again.side, keys_of(again.parts)) == l.key
+                assert got.side == m.side
+                asked += 1
+            }
+        }
+    }
+    assert asked > 4000
+}
+
+test "wishes as players write them" {
+    let f = provide { std.sys.Host } { load_facts("../data")? }
+    let asked: Vec<(str, str, Vec<str>)> = [
+        ("Sapphire Ring", "life, 2 res, rarity", ["Life T3+", "Any Res T3+", "Any Res T3+", "Rarity % T2+"]),
+        ("Sapphire Ring", "max life 120, fire and cold res 40, chaos res t2, int", ["Life T1", "Fire Res T2+", "Cold Res T2+", "Chaos Res T2+", "Intelligence T3+"]),
+        ("Laced Boots", "35% ms\nhp t1\ntriple res t3", ["Movement Speed T1", "Life T1", "Fire Res T3+", "Cold Res T3+", "Lightning Res T3+"]),
+        ("Laced Boots", "I want movement speed t1 and life and fire resistance and cold resistance", ["Movement Speed T1", "Life T3+", "Fire Res T3+", "Cold Res T3+"]),
+        ("Crimson Amulet", "+3 minion levels, spirit 50", ["Minion levels T1", "Spirit T1"]),
+        ("Tattered Robe", "all res", ["Fire Res T3+", "Cold Res T3+", "Lightning Res T3+"]),
+        ("Wooden Club", "% phys t1, attack speed, crit multi", ["Physical Damage % T1", "Attack Speed T3+", "Crit damage T3+"]),
+    ]
+    for (base, text, expected) in asked {
+        let (got, lost) = want(f, base, text, 82)?
+        assert got == expected
+        assert lost.is_empty()
+    }
+}
+
+test "how many resistances" {
+    let f = provide { std.sys.Host } { load_facts("../data")? }
+    let asked: Vec<(str, u64)> = [("2 res", 2), ("2x res", 2), ("res x2", 2), ("res", 1), ("4 res", 3), ("5 res", 3), ("triple res", 3)]
+    for (text, many) in asked {
+        let (got, lost) = want(f, "Sapphire Ring", text, 82)?
+        assert got.len() == many && lost.is_empty()
+        assert got.all { g => g.ends_with(" T3+") }
+    }
+    assert want(f, "Sapphire Ring", "2 res 40", 82)?.0 == ["Any Res T2+", "Any Res T2+"]
+}
+
+test "doubtful words are asked about" {
+    let f = provide { std.sys.Host } { load_facts("../data")? }
+    for text in ["es", "damage"] {
+        let (got, lost) = want(f, "Sapphire Ring", text, 82)?
+        assert got.is_empty() && lost == [text.clone()]
+    }
+    assert want(f, "Tattered Robe", "es", 82)?.0 == ["Energy Shield T3+"]
+    let (got, lost) = want(f, "Sapphire Ring", "life, blorp, fire res", 82)?
+    assert got == ["Life T3+", "Fire Res T3+"] && lost == ["blorp"]
+}
+
+test "the implicit of the base is no wish" {
+    let f = provide { std.sys.Host } { load_facts("../data")? }
+    let p = Pool.new(f, "Sapphire Ring")?
+    let own: Vec<str> = []
+    for t in f.craft.implicits.lookup_str("Sapphire Ring") ?? [] { own.push(key(t)) }
+    let (goals, _) = goals_from_lines(["Sapphire Ring", "Item Level: 81", "+27% to Cold Resistance", "+127 to maximum Life", "+38% to Fire Resistance"], p, own)
+    assert tiny(goals, p) == ["Life T1", "Fire Res T2+"]
+}
+
+test "any resistance beside a named one" {
+    let f = provide { std.sys.Host } { load_facts("../data")? }
+    let p = Pool.new(f, "Sapphire Ring")?
+    let (goals, lost) = wish("fire res t3, any res t3", p, 100)
+    assert tiny(goals, p) == ["Fire Res T3+", "Any Res T3+"] && lost.is_empty()
+    assert goals[1].keys.len() == 2
+    assert want(f, "Sapphire Ring", "fire res, 2 res", 82)?.0 == ["Fire Res T3+", "Cold Res T3+", "Lightning Res T3+"]
+    assert want(f, "Sapphire Ring", "2 res t99", 82)?.0 == ["Any Res T8+", "Any Res T8+"]
+}
+
+test "no more than the item level allows" {
+    let f = provide { std.sys.Host } { load_facts("../data")? }
+    let (got, lost) = want(f, "Sapphire Ring", "life, fire res", 10)?
+    assert got == ["Life T7+", "Fire Res T8+"] && lost.is_empty()
+}
+
+test "pictures with tags, ranges and an implicit" {
+    let f = provide { std.sys.Host } { load_facts("../data")? }
+    let p = Pool.new(f, "Sapphire Ring")?
+    assert tiny(goals_from_lines(["+127 to maximum Life T1", "+38% to Fire Resistance [S2]"], p, []).0, p) == ["Life T1", "Fire Res T2+"]
+    assert tiny(goals_from_lines(["+127 (120-139) to maximum Life", "+38(36-40)% to Fire Resistance"], p, []).0, p) == ["Life T1", "Fire Res T2+"]
+    assert tiny(goals_from_lines(["+27% to Cold Resistance", "+127 to maximum Life", "+43% to Cold Resistance"], p, []).0, p) == ["Life T1", "Cold Res T1"]
+    assert class_in(["Superior Sapphire Ring"], f) == .Some("Sapphire Ring")
+    assert class_in(["Virile Sapphire Ring of Magma"], f) == .Some("Sapphire Ring")
+    assert class_in(["Doom Loop"], f) is .None
+}
+
+test "half a word finds something" {
+    let f = provide { std.sys.Host } { load_facts("../data")? }
+    let p = Pool.new(f, "Sapphire Ring")?
+    let asked: Vec<(str, str)> = [("fir", "Fire"), ("lif", "Life"), ("chao", "Chaos"), ("dext", "Dexterity")]
+    for (typed, first) in asked {
+        let found = suggestions(typed, p, 100, 4)
+        assert found.any { s => s.ladder.text().contains(first) }
+    }
+}
+
+test "wishes from another item" {
+    let f = provide { std.sys.Host } { load_facts("../data")? }
+    let p = Pool.new(f, "Emerald Ring")?
+    assert tiny(goals_from_item(read(RING, f)?, p).0, p) == ["Life T1", "Fire Res T2+", "Intelligence T8+"]
+}
+
+test "from a picture with misreadings" {
+    let f = provide { std.sys.Host } { load_facts("../data")? }
+    let p = Pool.new(f, "Sapphire Ring")?
+    let lines: Vec<str> = ["Doom Loop", "Sapphire Ring", "Item Level: 81", "P1 +l27 to maximum Life", "S2 +38 % to Fire Resistance", "+6 to lntelligence", "Corrupted"]
+    let (goals, lost) = goals_from_lines(lines, p, [])
+    assert tiny(goals, p) == ["Life T1", "Fire Res T2+", "Intelligence T8+"] && lost == 0
+    assert class_in(lines, f) == .Some("Sapphire Ring")
+    let capitals: Vec<str> = lines.map { l => l.upper() }             // as the game writes them
+    assert class_in(capitals, f) == .Some("Sapphire Ring")
+    assert goals_from_lines(capitals, p, []).0.len() == 3
+}

@@ -1,0 +1,142 @@
+/// What all windows share: colours, letters and the small parts they are made of.
+/// Sizes are for a screen 1080 points high; the window scales as a whole.
+namespace app.look
+
+// White on black, and blood red for every line: what is framed or divided in red belongs together. No colour stands
+// for itself; green is good, light red is a warning.
+pub fn bright() -> ui.Color { ui.Color.from_rgb(0xffffffu32, 1.0) }
+pub fn text() -> ui.Color { ui.Color.from_rgb(0xf1f1f3u32, 1.0) }
+pub fn soft() -> ui.Color { ui.Color.from_rgb(0xd0d0d5u32, 1.0) }
+pub fn dim() -> ui.Color { ui.Color.from_rgb(0x9d9da6u32, 1.0) }
+pub fn blood() -> ui.Color { ui.Color.from_rgb(0xa51320u32, 1.0) }
+pub fn live() -> ui.Color { ui.Color.from_rgb(0xe5283au32, 1.0) }
+pub fn faint() -> ui.Color { ui.Color.from_rgb(0xb21422u32, 0.41) }
+pub fn warn() -> ui.Color { ui.Color.from_rgb(0xff858du32, 1.0) }
+pub fn good() -> ui.Color { ui.Color.from_rgb(0x8fc98au32, 1.0) }
+pub fn back() -> ui.Color { ui.Color.from_rgb(0x0c0c0eu32, 0.972) }
+pub fn tile() -> ui.Color { ui.Color.from_rgb(0x18181cu32, 1.0) }
+pub fn tile_edge() -> ui.Color { ui.Color.from_rgb(0x62161fu32, 1.0) }
+pub fn hot() -> ui.Color { ui.Color.from_rgb(0x3c0d14u32, 1.0) }
+pub fn pressed() -> ui.Color { ui.Color.from_rgb(0x6c121du32, 1.0) }
+pub fn green_back() -> ui.Color { ui.Color.from_rgb(0x1e2a1bu32, 1.0) }
+pub fn red_back() -> ui.Color { ui.Color.from_rgb(0x301015u32, 1.0) }
+
+pub fn face(px: f32, bold: bool = false, align: ui.TextAlign = .Left) -> ui.Font {
+    ui.Font.aligned(px, if bold { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }, align)
+}
+
+/// The style of a line of text.
+pub fn letters<Msg>(mut v: ui.View<Msg>, px: f32, color: ui.Color, bold: bool = false, align: ui.TextAlign = .Left) -> ui.StyleId {
+    v.style(ui.Style { font: face(px, bold, align), color: .Some(color) })
+}
+
+/// Text as wide as it is.
+pub fn say<Msg>(mut v: ui.View<Msg>, key: str, words: str, px: f32, color: ui.Color, bold: bool = false) {
+    let st = letters(mut v, px, color, bold)
+    v.text_box(key, words, .Hug, .Hug, st)
+}
+
+/// Text that takes the room that is left, on the left or on the right of it.
+pub fn say_wide<Msg>(mut v: ui.View<Msg>, key: str, words: str, px: f32, color: ui.Color, bold: bool = false, align: ui.TextAlign = .Left) {
+    let st = letters(mut v, px, color, bold, align)
+    v.text_box(key, words, .Fill, .Hug, st)
+}
+
+/// How a sign looks.
+@derive(Copy, Eq, Show) pub enum Tone { Plain, Main, Good, Quiet, Lit }
+
+/// A small sign that can be clicked.
+pub fn chip<Msg>(mut v: ui.View<Msg>, key: str, words: str, tone: Tone, px: f32, move msg: Msg, fill: bool = false) {
+    let ink = match tone { .Plain => soft(), .Main | .Lit => bright(), .Good => good(), .Quiet => dim() }
+    let st = v.style(ui.Style {
+        font: face(px, tone is .Lit, .Center), color: .Some(ink), hover_color: .Some(if tone is .Good { good() } else { text() })
+        bg: .Some(match tone { .Good => green_back(), .Lit => pressed(), _ => tile() }), hover_bg: .Some(hot()), pressed_bg: .Some(pressed())
+        border: .Some(match tone { .Good => good(), .Main | .Lit => blood(), _ => tile_edge() }), hover_border: .Some(live()), border_w: 1.0
+        radius: 6.0, pad: ui.Insets.xy(9.0, 4.0)
+    })
+    v.button_box(key, words, if fill { ui.Sizing.Fill } else { ui.Sizing.Hug }, .Hug, st, move msg)
+}
+
+/// A letter that can be clicked, such as × or ✕, without a frame.
+pub fn mark<Msg>(mut v: ui.View<Msg>, key: str, sign: str, px: f32, size: f32, color: ui.Color, move msg: Msg) {
+    let st = v.style(ui.Style {
+        font: face(px, false, .Center), color: .Some(color), hover_color: .Some(text()), hover_bg: .Some(hot()), pressed_bg: .Some(pressed())
+        radius: 6.0, pad: ui.Insets.all(0.0)
+    })
+    v.button_box(key, sign, .Fixed(size), .Fixed(size), st, move msg)
+}
+
+/// The frame around a whole window.
+pub fn window<Msg>(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(back()), border: .Some(blood()), border_w: 1.0, radius: 9.0, font: face(14.0), color: .Some(text()), clip_children: true })
+}
+
+/// A box with a picture in it.
+pub fn frame<Msg>(mut v: ui.View<Msg>, lit: bool) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(tile()), hover_bg: .Some(hot()), border: .Some(if lit { live() } else { tile_edge() }), hover_border: .Some(live()), border_w: if lit { 1.6 } else { 1.0 }, radius: 7.0 })
+}
+
+/// A thin line across.
+pub fn rule<Msg>(mut v: ui.View<Msg>, key: str) {
+    let st = v.style(ui.Style { bg: .Some(faint()) })
+    v.rect(key, ui.Box { h: .Fixed(1.0), style: st })
+}
+
+/// The light along the upper edge while something is on its way.
+pub fn loading<Msg>(mut v: ui.View<Msg>, on: bool, wide: f32) {
+    if !on {
+        v.spacer("loading", .Fill, .Fixed(3.0))
+        return
+    }
+    v.canvas("loading", ui.Size.new(wide, 3.0)) { mut c, _t =>
+        let st = ui.canvas.StrokeStyle { width: 2.6, ink: live(), s0: 0.0, s1: 0.3, caps: ui.CAP_ROUND, tail_feather_px: 90.0, drift: .Slide { period_ns: 1_100_000_000u64 } }
+        c.line(ui.canvas.Pt.new(8.0, 1.5), ui.canvas.Pt.new(wide - 8.0, 1.5), st)
+    }
+}
+
+/// A chance as a bar. Its colour says how good it is.
+pub fn chance_color(chance: f64) -> ui.Color { if chance > 0.5 { good() } else if chance > 0.12 { bright() } else { warn() } }
+
+pub fn chance_bar<Msg>(mut v: ui.View<Msg>, key: str, wide: f32, chance: f64) {
+    let under = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0xffffffu32, 0.086)), radius: 5.0 })
+    let over = v.style(ui.Style { bg: .Some(chance_color(chance)), radius: 5.0 })
+    let part = std.num.max<f32>(10.0, wide * chance.to_f32())
+    v.stack(key, ui.Box { w: .Fixed(wide), h: .Fixed(10.0), style: under }) { mut v => v.rect("part", ui.Box { w: .Fixed(part), h: .Fixed(10.0), style: over }) }
+}
+
+/// Signs of our own, drawn: a tick, a new base, the bench, the Well of Souls.
+@derive(Copy, Eq, Show) pub enum Sign { Done, Again, Base, Well, Bench }
+
+priv fn at(m: f32, r: f32, x: f32, y: f32) -> ui.canvas.Pt { ui.canvas.Pt.new(m + x * r, m + y * r) }
+
+pub fn sign<Msg>(mut v: ui.View<Msg>, key: str, size: f32, kind: Sign, color: ui.Color) {
+    v.canvas(key, ui.Size.new(size, size)) { mut c, _t =>
+        let r = size * 0.3
+        let m = size / 2.0
+        let st = ui.canvas.StrokeStyle { width: std.num.max<f32>(1.6, r * 0.16), ink: color, caps: ui.CAP_ROUND }
+        match kind {
+            .Done => {
+                c.line(at(m, r, -0.8, 0.0), at(m, r, -0.2, 0.6), st)
+                c.line(at(m, r, -0.2, 0.6), at(m, r, 0.9, -0.6), st)
+            }
+            .Again | .Base => {
+                c.arc(ui.canvas.Pt.new(m, m), r * 0.8, -1.05, 4.0, st)
+                c.line(at(m, r, 0.4, -0.69), at(m, r, 0.3, -1.19), st)
+                c.line(at(m, r, 0.4, -0.69), at(m, r, -0.12, -0.63), st)
+                if kind is .Base { c.arc(ui.canvas.Pt.new(m, m), r * 0.08, 0.0, 6.28, ui.canvas.StrokeStyle { width: r * 0.18, ..st }) }
+            }
+            .Well => {
+                for k in 0..3u64 {
+                    let part = 1.0 - k.to_f32() * 0.3
+                    let from_ = 0.7 + 2.1 * k.to_f32()
+                    c.arc(ui.canvas.Pt.new(m, m), r * part, from_, from_ + 4.0, st)
+                }
+            }
+            .Bench => {
+                let xs = [-1.0f32, 1.0, 0.55, 0.25, 0.4, -0.4, -0.25, -0.6, -1.0]
+                let ys = [-0.5f32, -0.5, 0.05, 0.1, 0.7, 0.7, 0.1, 0.0, -0.5]
+                for k in 1..9u64 { c.line(at(m, r, xs[k - 1], ys[k - 1]), at(m, r, xs[k], ys[k]), st) }
+            }
+        }
+    }
+}

@@ -1,0 +1,96 @@
+namespace items
+
+// ---------- words as players write them ----------
+/// How players write it -> the game's words.
+priv fn long_for(word: str) -> str {
+    match word {
+        "ms" | "movespeed" | "movement" => "movement speed"
+        "move" => "movement"
+        "res" | "resist" | "resists" | "resistances" | "reses" | "rez" => "resistance"
+        "ele" => "elemental"
+        "es" => "energy shield"
+        "ev" | "eva" => "evasion"
+        "ar" | "armor" | "armours" => "armour"
+        "hp" | "health" | "lifes" => "life"
+        "max" => "maximum"
+        "dmg" => "damage"
+        "phys" => "physical"
+        "crit" | "crits" => "critical"
+        "multi" | "multiplier" => "damage bonus"
+        "ias" | "aps" => "attack speed"
+        "ics" => "cast speed"
+        "str" => "strength"
+        "dex" => "dexterity"
+        "int" => "intelligence"
+        "mf" | "iir" | "rarity" => "rarity items found"
+        "regen" => "regeneration"
+        "acc" => "accuracy"
+        "lvl" | "lvls" | "levels" => "level"
+        "proj" | "projectiles" => "projectile"
+        "minions" => "minion"
+        "spells" => "spell"
+        "skills" => "skill"
+        "flat" => "adds"
+        "inc" | "incr" => "increased"
+        "attributes" | "attribute" | "atts" | "stats" => "attributes"
+        "light" => "lightning"
+        "fires" => "fire"
+        "leach" | "leeches" => "leech"
+        "attacks" => "attack"
+        "speeds" => "speed"
+        _ => word.clone()
+    }
+}
+
+/// Words that say nothing about which modifier is meant.
+priv fn is_filler(word: str) -> bool {
+    match word {
+        "a" | "an" | "the" | "to" | "of" | "and" | "or" | "with" | "on" | "in" | "at" | "for" | "want" | "i" | "my" | "me" | "please" | "it" | "be" |
+            "should" | "have" | "has" | "like" | "some" | "good" | "high" | "nice" | "big" | "best" | "top" | "as" | "plus" | "also" | "item" |
+            "least" | "more" | "better" | "ideally" | "maybe" | "than" | "from" | "by" | "tier" | "rolls" | "roll" | "mod" | "mods" | "stat" |
+            "give" | "make" | "ring" | "rings" | "amulet" | "belt" | "gloves" | "boots" | "helmet" | "weapon" => true
+        _ => false
+    }
+}
+
+/// Words of a modifier that may be missing in what the player wrote.
+priv fn is_light(word: str) -> bool {
+    match word {
+        "to" | "of" | "and" | "all" | "your" | "you" | "with" | "#" | "#%" | "%" | "increased" | "maximum" | "rating" | "per" | "second" | "from" |
+            "by" | "the" | "a" | "in" | "on" | "is" | "for" | "non" | "reduced" | "chance" | "total" | "global" => true
+        _ => false
+    }
+}
+
+priv fn is_sign(word: str) -> bool { word == "#" || word == "%" || word == "#%" }
+
+/// The words, `%` and `#` of a text, in the game's words.
+priv fn tokens(text: str) -> Vec<str> {
+    let low = items.re.lower(text)
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < low.len() {
+        let from = i
+        while i < low.len() && (std.text.is_ascii_lower(low.byte(i)) || low.byte(i) == 0x27) { i += 1 }
+        if i == from {
+            if low.byte(i) == '#' && i + 1 < low.len() && low.byte(i + 1) == '%' { i += 1 }
+            else if low.byte(i) != '#' && low.byte(i) != '%' {
+                i = items.re.at(low, i).1
+                continue
+            }
+            i += 1
+        }
+        let word = low[from..i].clone()
+        for w in long_for(word).split(" ") { out.push(w.clone()) }
+    }
+    out
+}
+
+/// A word without the s of the plural.
+priv fn stem(w: str) -> str {
+    if w.len() > 4 && w.ends_with("s") && !w.ends_with("ss") { w[..w.len() - 1].clone() } else { w.clone() }
+}
+
+priv fn insert_new(mut to: Vec<str>, move w: str) {
+    if !to.contains(w) { to.push(move w) }
+}

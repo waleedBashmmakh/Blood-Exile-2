@@ -1,0 +1,235 @@
+/// What helps right where the player is: the first page of the sheet, and which page belongs to an area.
+namespace book
+
+/// What the first page shows right now.
+pub struct Here {
+    pub title: str
+    pub about: str = ""
+    pub blocks: Vec<Block> = []
+    /// The parts of this page can be chosen as well (empty: there is none),
+    pub page: str = ""
+    /// and this comes after them.
+    pub below: Vec<Block> = []
+}
+
+/// What is known about the moment besides the area.
+pub struct Around {
+    /// The level of the area from the game's log; 0: its usual one.
+    pub level: i64 = 0
+    /// What is open in the game: a stash tab or "temple".
+    pub panel: Option<str> = .None
+    /// What that tab can hold.
+    pub items: Vec<str> = []
+    /// The level of the character from the log, if there is one.
+    pub me: Option<i64> = .None
+    /// (state, name, reward) of the bonuses in this area; state is "done", "open" or "".
+    pub bonuses: Vec<(str, str, str)> = []
+    /// Rows of the campaign's bonuses that are still missing.
+    pub missing: Vec<Row> = []
+    /// item -> how many are in the stash
+    pub held: Map<str, i64> = Map.new()
+    /// Some items worth a lot.
+    pub dear: Vec<str> = []
+}
+
+/// Hideouts and towns.
+pub fn safe(code: str) -> bool {
+    if code.contains("_town") || code.contains("_Town") || code.starts_with("CurrentTown") { return true }
+    let at = code.find("Hideout") ?? return false
+    for c in code[0..at].clone().chars() { if !is_word(c) { return false } }
+    true
+}
+
+/// (how often the keys in the stash are enough, how many parts of one key are there, how many it has), for the best
+/// way to pay.
+pub fn tries(need: [Vec<(i64, str)>], held: Map<str, i64>) -> (i64, i64, i64) {
+    let best: (i64, i64, i64) = (0, 0, 1)
+    for way in need {
+        let times = std.i64.MAX
+        let have: i64 = 0
+        let parts: i64 = 0
+        for x in way {
+            let got = held.get_cloned(x.1) ?? 0
+            times = std.num.min(times, got / x.0)
+            have += std.num.min(got, x.0)
+            parts += x.0
+        }
+        if times > best.0 || times == best.0 && have * best.2 > best.1 * parts { best = (times, have, parts) }
+    }
+    best
+}
+
+/// An area by the name the log uses, or None.
+pub fn Sheet.area(s: Sheet, code: str) -> Option<Area> { s.facts.areas.get_cloned(code) }
+
+/// The page that helps right here, "" for none. `code`: the area's name in the log; `panel`: what is open in the
+/// game, such as "temple" or a stash tab.
+pub fn Sheet.page_for(s: Sheet, code: Option<str>, panel: Option<str> = .None) -> str {
+    let names: Vec<str> = []
+    if panel is .Some(p) { if !p.is_empty() { names.push("panel:$p") } }
+    if code is .Some(c) { if !c.is_empty() && !safe(c) { names.push(c.clone()) } }
+    for name in names {
+        for a in s.areas {
+            if a.1.search(name) { return a.0.clone() }
+        }
+    }
+    ""
+}
+
+/// The boss that is fought here, if the guide knows it.
+pub fn Sheet.boss_at(s: Sheet, code: str) -> Option<view Row> { s.boss_of(s.fights, code) }
+
+/// The boss whose key drops here.
+pub fn Sheet.key_from(s: Sheet, code: str) -> Option<view Row> { s.boss_of(s.keys, code) }
+
+priv fn Sheet.boss_of(s: Sheet, patterns: [(u64, Pattern)], code: str) -> Option<view Row> from { s } {
+    if code.is_empty() { return .None }
+    for i in 0..patterns.len { if patterns[i].1.search(code) { return .Some(s.boss(patterns[i].0)) } }
+    .None
+}
+
+/// What the campaign takes from the resistances at this area level, in percent.
+pub fn Sheet.penalty(s: Sheet, level: i64) -> i64 {
+    let took: i64 = 0
+    for step in s.facts.penalty {
+        if level >= step.0 { took = step.1 }
+    }
+    took
+}
+
+/// What fits the place the player is in. `code`: the area's name in the game's log.
+pub fn Sheet.now(s: Sheet, code: Option<str>, a: Around = Around {}) -> Here {
+    let here: str = code ?? ""
+    let area = s.area(here)
+    if a.panel is .Some(panel) && !panel.is_empty() {
+        if panel == "temple" { return Here { title: "Temple console", page: "temple" } }
+        return Here { title: "Stash: $panel", blocks: s.tab(panel, a) }
+    }
+    if area.is_none() && !here.starts_with("Map") || safe(here) {
+        return Here { title: match area { .Some(x) => x.name.clone(), .None => "Now" }, blocks: s.home(a) }
+    }
+    let known = area.is_some()
+    let there = area ?? Area { name: "A new map", level: a.level, act: 10, bosses: [] }
+    let level = if a.level != 0 { a.level } else { there.level }
+    let says: Vec<str> = ["level $level"]
+    if here.starts_with("Map") && !here.starts_with("MapUber") && !here.starts_with("MapUnique") && level >= 65 && level <= 80 { says.push("Tier ${level - 64}") }
+    if a.me is .Some(mine) { if there.act < 7 { says.push("you are $mine") } }
+    let took = s.penalty(level)
+    if took != 0 { says.push("resistances $took%") }
+    let out = Here { title: there.name.clone(), about: std.text.join(says, " · ") }
+    let boss: Option<Row> = match s.boss_at(here) { .Some(b) => .Some(b.to_owned()), .None => .None }
+    if boss is .Some(b) && b.part("Fight").is_some() {
+        out.blocks.push(Block { kind: .Card, rows: [b.clone()] })       // only that boss
+        return out
+    }
+    let helps = before(s.page_for(.Some("$here")), "/")
+    let trial = match s.pages.get_view(helps) { .Some(p) => p.group == "Trials", .None => false }
+    let rows: Vec<Block> = []
+    if trial && (boss.is_some() || !there.bosses.is_empty()) { rows.push(heading("Who waits here")) }
+    let fought: Vec<str> = [f.clone() for f in there.bosses if !a.bonuses.any({ b => b.1 == f })]
+    if boss is .Some(b) {
+        rows.push(one(b.clone()))
+    } else if !fought.is_empty() {
+        rows.push(one(Row { title: std.text.join(fought, " and "), text: if there.act == 10 && helps.is_empty() { "Map boss" } else { "Boss" }, sign: "skull" }))
+    }
+    for b in a.bonuses {
+        rows.push(one(Row { title: b.1.clone(), text: b.2.clone(), tag: match b.0 { "done" => "have it", "open" => "take it", _ => "" }, sign: if known && there.bosses.contains(b.1) { "skull" } else { "plus" } }))
+    }
+    if there.act < 7 && s.supplies(there.name) is .Some(gives) { rows.push(one(Row { title: "Supplies", text: "The first chest also gives: $gives", pic: gives.clone(), sign: "plus" })) }
+    if s.key_from(here) is .Some(b) {
+        rows.push(heading("A key drops here"))
+        rows.push(one(b.to_owned()))
+    }
+    if !helps.is_empty() {
+        out.page = helps.clone()
+    } else if there.act < 7 {
+        rows.push(heading("What you may meet"))
+        rows.push(s.mechanics())
+    } else {
+        rows.push(one(Row { title: "Waystone dangers", text: "What kills you, and texts to find the safe ones", go: "waystones", sign: "warn", tag: "deadly" }))
+        let bad: Vec<Row> = []
+        if s.pages.get_view("waystones") is .Some(p) { p.each { r => if !r.mark.is_empty() && r.tag == "deadly" { bad.push(r.clone()) } } }
+        if !bad.is_empty() { rows.push(Block { kind: .Chips, rows: bad }) }
+        rows.push(one(Row { title: "Worth picking up", text: "Everything that stacks, by today's price", go: "worth", sign: "coin", pics: a.dear.clone() }))
+        rows.push(heading("What you may meet"))
+        rows.push(s.mechanics())
+    }
+    if trial { out.below = rows } else { out.blocks = rows }
+    out
+}
+
+/// What the first chest of a campaign area gives besides, or None.
+priv fn Sheet.supplies(s: Sheet, area: str) -> Option<str> {
+    let name = without(std.text.lower(area), "the ")
+    let .Some(p) = s.pages.get_view("supplies") else { return .None }
+    let out: Option<str> = .None
+    p.each { r => if out.is_none() && without(std.text.lower(r.title), "the ") == name { out = .Some(r.text.clone()) } }
+    out
+}
+
+priv fn Sheet.mechanics(s: Sheet) -> Block {
+    let rows: Vec<Row> = []
+    for id in s.topics("Mechanics") {
+        if s.pages.get_view(id) is .Some(p) { rows.push(Row { title: p.title.clone(), text: p.about.clone(), go: id.clone(), pic: p.pic.clone() }) }
+    }
+    Block { kind: .Topics, rows }
+}
+
+/// Bosses with a part of their key in the stash: those that can be fought first, then the ones that lack least.
+priv fn Sheet.ready(s: Sheet, held: Map<str, i64>) -> Vec<Row> {
+    let some: Vec<(i64, i64, i64, u64)> = []
+    for i in 0..s.boss_count() {
+        let t = tries(s.boss(i).need, held)
+        if t.1 > 0 { some.push((std.num.min(t.0, 1), t.1, t.2, i)) }
+    }
+    some.sort_by { a, b => b.0.cmp(a.0).then((b.1 * a.2).cmp(a.1 * b.2)) }
+    [s.boss(x.3).to_owned() for x in some]
+}
+
+/// In a hideout or a town: what can be fought, what can be found, what is still missing.
+priv fn Sheet.home(s: Sheet, a: Around) -> Vec<Block> {
+    let out: Vec<Block> = []
+    let ready = s.ready(a.held)
+    let fights = !ready.is_empty()
+    if fights {
+        out.push(one(Row { title: "Your boss keys", head: true, few: 5 }))
+        for b in move ready { out.push(one(move b)) }
+    }
+    out.push(heading("Find in your stash: click to copy"))
+    out.push(Block { kind: .Chips, rows: s.texts.clone() })
+    if !a.missing.is_empty() {
+        out.push(one(Row { title: "Still missing in the campaign", head: true, few: 4, value: "${a.missing.len()}" }))
+        for r in a.missing { out.push(one(r.clone())) }
+    }
+    if !fights {
+        out.push(heading("Look up"))
+        out.push(s.mechanics())
+    }
+    out
+}
+
+/// What helps with a stash tab that is open.
+priv fn Sheet.tab(s: Sheet, panel: str, a: Around) -> Vec<Block> {
+    let page = s.page_for(.None, .Some("$panel"))
+    let out: Vec<Block> = []
+    if s.pages.get_view(before(page, "/")) is .Some(p) {
+        if page.starts_with("waystones") { return p.parts[0].blocks.clone() }
+        let part = p.parts[s.part(page)]
+        let named = page.contains("/")
+        if panel != "Fragments" {
+            out.push(one(Row { title: if named { "${p.title}: ${part.title}" } else { p.title.clone() }, text: if named && !part.about.is_empty() { part.about.clone() } else { p.about.clone() }
+                go: page.clone(), pic: p.pic.clone(), sign: "topic" }))
+        }
+    }
+    let rows: Vec<Row> = [s.item(n) for n in a.items if s.facts.items.contains(n) || gone(n) || a.held.contains(n)]
+    if panel == "Fragments" {
+        let keys = s.ready(a.held)
+        if !keys.is_empty() {
+            out.push(heading("Your boss keys"))
+            for b in move keys { out.push(one(move b)) }
+        }
+        out.push(heading("All keys"))
+    }
+    if panel == "Ritual" || panel == "Abyss" { for r in move rows { out.push(one(move r)) } } else { out.push(Block { kind: .Pics, rows }) }
+    out
+}

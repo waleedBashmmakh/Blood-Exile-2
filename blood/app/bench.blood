@@ -1,0 +1,457 @@
+/// The crafting adviser's window: what the player wants, what the last step brought, what to use now, and the way after it.
+namespace app.bench
+
+pub const WIDE: f32 = 620.0
+pub const TALL: f32 = 800.0
+/// So many items at a time.
+pub const MOST: u64 = 8
+
+/// One step that was done, as the item showed it when it was copied again.
+pub struct Work {
+    /// the step that was advised; without a title something else was done
+    pub kind: str = ""
+    pub title: str = ""
+    pub items: Vec<str> = []
+    /// the texts of the new modifiers, and of those that went
+    pub came: Vec<str> = []
+    pub gone: Vec<str> = []
+    /// wishes that were filled, less those that were lost
+    pub good: i64 = 0
+    /// in Exalted Orbs
+    pub cost: f64 = 0.0
+}
+
+pub fn Work.says(w: Work) -> str {
+    let came = std.text.join(w.came, " and ").replace("\n", " / ")
+    let gone = std.text.join(w.gone, " and ").replace("\n", " / ")
+    if w.kind == "restart" { return "A new base" }
+    if w.good > 0 { return "✓  ${if came.is_empty() { "One step closer" } else { came }}: what you wanted" }
+    if w.good < 0 { return "✗  Lost $gone${if came.is_empty() { "" } else { ", got $came" }}" }
+    if !came.is_empty() { return "Got $came: not on your list" }
+    if gone.is_empty() { "Changed" } else { "Took away $gone" }
+}
+
+/// One item being worked on, with all that belongs to it.
+pub struct Job {
+    pub item: Option<items.Item> = .None
+    /// `.None`: a base the adviser does not know
+    pub pool: Option<items.Pool> = .None
+    pub goals: Vec<items.Goal> = []
+    /// wishes left out for now: a click takes them back
+    pub spare: Vec<items.Goal> = []
+    pub plan: Option<craft.Plan> = .None
+    /// it is being worked out, or waits for that
+    pub busy: bool = false
+    /// the other ways and the cheaper wishes are there too
+    pub whole: bool = false
+    pub way: str = "Cheapest"
+    /// another first step
+    pub alt: Option<u64> = .None
+    /// what comes after bad luck
+    pub branch: bool = false
+    pub work: Vec<Work> = []
+    /// the frame on the item in the game
+    pub frame: app.frame.Frame = app.frame.Frame.new()
+    /// counts the questions: an answer to an older one finds nobody
+    pub turn: u64 = 0
+}
+
+/// The plan of the way that is chosen.
+pub fn Job.shown(j: Job) -> Option<view craft.Plan> {
+    let .Some(p) = j.plan else { return .None }
+    for i in 0..p.ways.len() { if p.ways[i].0 == j.way { return .Some(p.ways[i].1) } }
+    .Some(p)
+}
+
+/// The step the player is shown.
+pub fn Job.step(j: Job) -> Option<view craft.Step> {
+    let .Some(p) = j.shown() else { return .None }
+    if j.alt is .Some(k) && k < p.other.len() && !p.other[k].1.is_empty() { return .Some(p.other[k].1[0]) }
+    p.steps.get_view(0)
+}
+
+pub struct Bench {
+    pub open: bool = false
+    pub jobs: Vec<Job> = [Job {}]
+    pub at: u64 = 0
+    pub several: bool = false
+    /// the view of all items together
+    pub all: bool = false
+    /// the other ways are unfolded
+    pub more: bool = false
+    pub find: str = ""
+    pub say: str = ""
+    pub say_bad: bool = false
+    /// there is a picture in the clipboard: Ctrl+V reads it
+    pub clip: bool = false
+}
+
+@derive(Eq) pub enum Msg {
+    Close, Several, All, Picture, BasePrice, Clear, Same, More, Enter, Hush
+    /// the mouse went into the line for wishes; Escape there; Ctrl+V with a picture in the clipboard
+    Type, Empty, Paste
+    Pick { at: u64 }
+    Shut { at: u64 }
+    CopyName { name: str }
+    Base { name: str }
+    Add { key: str }
+    Drop { at: u64 }
+    Weaker { at: u64 }
+    Stronger { at: u64 }
+    Back { at: u64 }
+    Way { name: str }
+    Or { at: Option<u64> }
+    Branch { bad: bool }
+    Less { at: u64 }
+    Find { text: str }
+}
+
+/// What the main program has to do for it.
+@derive(Eq) pub enum Wish {
+    Nothing
+    /// work out the open item, and keep its wishes
+    Ask
+    Keep
+    Picture
+    BasePrice
+    Copy { text: str }
+    Named { base: str }
+    /// the player types: the window needs the keyboard
+    Type
+    /// read the picture in the clipboard
+    Paste
+}
+
+/// Which wishes are on an item.
+pub fn filled(item: items.Item, goals: [items.Goal], pool: items.Pool) -> Vec<bool> {
+    let out: Vec<bool> = Vec.filled(goals.len, false)
+    let used: Vec<bool> = Vec.filled(item.affixes.len(), false)
+    for size in 1..=8u64 {                              // a wish for one thing chooses before one for several
+        for i in 0..goals.len {
+            if goals[i].keys.len() != size { continue }
+            for k in 0..item.affixes.len() {
+                if used[k] || out[i] { continue }
+                if item.affixes[k].mod is .Some(m) && goals[i].met_by(m, pool) {
+                    out[i] = true
+                    used[k] = true
+                }
+            }
+        }
+    }
+    out
+}
+
+/// What a step does to an item: (fewest, most) modifiers that come, and that go.
+priv fn changes(kind: str) -> (u64, u64, u64, u64) {
+    match kind {
+        "transmute" => (1, 2, 0, 0), "augment" | "regal" | "essence" => (1, 1, 0, 0), "alchemy" => (4, 4, 0, 2), "exalt" => (1, 2, 0, 0), "chaos" | "swap" | "reveal" => (1, 1, 1, 1),
+        "annul" => (0, 0, 1, 1), "bone" => (1, 1, 0, 1), "flux" => (1, 3, 1, 3), _ => (0, 9, 0, 9),
+    }
+}
+
+/// The texts of `a` that are not in `b`, each as often as it is missing.
+priv fn less(a: items.Item, b: items.Item) -> Vec<str> {
+    let left: Vec<str> = [x.text.clone() for x in b.affixes]
+    let out: Vec<str> = []
+    for x in a.affixes {
+        match (left.find_index { t => t == x.text }) {
+            .Some(i) => { let _ = left.remove(i) ?? "" }
+            .None => out.push(x.text.clone())
+        }
+    }
+    out
+}
+
+/// The item was copied again: what the step did to it. worth: name -> its price in Exalted Orbs.
+pub fn Job.note(mut j: Job, later: items.Item, worth: Map<str, f64>) {
+    let .Some(was) = j.item else { return }
+    let .Some(pool) = j.pool else { return }
+    let came = less(later, was)
+    let gone = less(was, later)
+    if came.is_empty() && gone.is_empty() && was.rarity == later.rarity { return }          // only looked at
+    let done = Work { came, gone }
+    let same = later.affixes.len() > done.came.len()
+    if j.step() is .Some(s) {
+        let (a, b, c, d) = changes(s.kind)
+        let fits = if s.kind == "restart" { later.rarity == "Normal" || !same } else { done.came.len() >= a && done.came.len() <= b && done.gone.len() >= c && done.gone.len() <= d }
+        if fits {
+            done.kind = s.kind.clone()
+            done.title = s.title.clone()
+            done.items = s.items.clone()
+            for k in 0..s.items.len() { done.cost += (worth.get_cloned(s.items[k]) ?? 0.0) * (if k == 0 { s.count.to_f64() } else { 1.0 }) }
+        }
+    }
+    if done.kind != "restart" {
+        for ok in filled(later, j.goals, pool) { if ok { done.good += 1 } }
+        for ok in filled(was, j.goals, pool) { if ok { done.good -= 1 } }
+    }
+    j.work.push(move done)
+    if j.work.len() > 60 { let _ = j.work.remove(0) ?? Work {} }
+}
+
+/// (which of the three steps the player is at, what to do in one sentence)
+pub fn Bench.now(b: Bench) -> (u64, str) {
+    let j = b.jobs[b.at]
+    let .Some(item) = j.item else { return (0, "Point at an item in your bag or stash and press Alt+C.") }
+    if j.goals.is_empty() { return (1, "What do you want on it? Click it below, write it, or show a picture.") }
+    if j.plan is .Some(p) {
+        if p.done { return (3, "Finished. Point at the next item and press Alt+C.") }
+        if !p.trouble.is_empty() { return (1, "That does not work: change what you want.") }
+    }
+    let .Some(s) = j.step() else { return (2, "Working out the best way …") }
+    if s.kind == "restart" { return (2, "Take a new white ${item.base}. Then point at it and press Alt+C.") }
+    let what = if s.items.is_empty() { "${s.title}." } else if s.items.len() == 1 { "Use ${s.items[0]} on it." } else { "Use ${s.items[0]} with ${std.text.join(s.items.slice(1, s.items.len()), " and ")} on it." }
+    (2, "$what Then point at it and press Alt+C again.")
+}
+
+pub fn Bench.loading(b: Bench) -> bool { !b.all && b.jobs[b.at].busy }
+
+pub fn Bench.tell(mut b: Bench, text: str, bad: bool = false) {
+    b.say = text.clone()
+    b.say_bad = bad
+}
+
+/// An item was copied: a new one, or one that is on the bench already, after a step. kept: the wishes saved for its kind.
+pub fn Bench.take(mut b: Bench, item: items.Item, facts: items.Facts, move kept: Vec<items.Goal>, worth: Map<str, f64>) -> Wish {
+    b.open = true
+    let known = b.known(item)
+    if b.several && b.jobs[b.at].item.is_some() {
+        match known {
+            .Some(i) => b.at = i
+            .None => {
+                if b.jobs.len() >= MOST { let _ = b.jobs.remove(0) ?? Job {} }
+                b.jobs.push(Job {})
+                b.at = b.jobs.len() - 1
+            }
+        }
+        b.all = false
+    }
+    if known.is_some() { b.jobs[b.at].note(item, worth) } else { b.jobs[b.at].work = [] }
+    let same = match b.jobs[b.at].item { .Some(old) => old.cls == item.cls, .None => false }
+    let pool: Option<items.Pool> = match (try items.Pool.new(facts, item.base)) { .Ok(p) => .Some(move p), .Err(_) => .None }
+    let goals = if same { b.jobs[b.at].goals.clone() } else { move kept }
+    if !same { b.jobs[b.at].spare = [] }
+    if pool is .Some(p) { goals.retain { g => g.keys.all { k => p.ladders.contains(k) } } } else { goals = [] }
+    b.jobs[b.at].goals = goals
+    b.jobs[b.at].pool = pool
+    b.jobs[b.at].item = .Some(item.clone())
+    b.fresh()
+    .Ask
+}
+
+/// The place of the item on the bench that this one is after a step.
+priv fn Bench.known(b: Bench, item: items.Item) -> Option<u64> {
+    for i in 0..b.jobs.len() {
+        let .Some(old) = b.jobs[i].item else { continue }
+        if old.base != item.base { continue }
+        if old.rarity == "Rare" && item.rarity == "Rare" && old.name == item.name { return .Some(i) }
+        if !b.several {
+            if old.level == item.level && old.same_as(item) { return .Some(i) }
+            if b.jobs[i].step() is .Some(s) && s.kind == "restart" { return .Some(i) }      // the new base that was asked for
+        }
+    }
+    .None
+}
+
+/// The question changed: what is shown belongs to the one before.
+priv fn Bench.fresh(mut b: Bench) {
+    b.jobs[b.at].plan = .None
+    b.jobs[b.at].alt = .None
+    b.jobs[b.at].branch = false
+    b.jobs[b.at].whole = false
+    b.jobs[b.at].turn += 1
+    b.jobs[b.at].busy = !b.jobs[b.at].goals.is_empty() && b.jobs[b.at].pool.is_some()
+}
+
+/// Wishes from a picture take the place of those before.
+pub fn Bench.wish_for(mut b: Bench, move goals: Vec<items.Goal>, move spare: Vec<items.Goal>) {
+    b.jobs[b.at].goals = move goals
+    b.jobs[b.at].spare = move spare
+    b.fresh()
+}
+
+/// The same question again, because prices or a setting changed.
+pub fn Bench.ask_again(mut b: Bench) { if b.jobs[b.at].item.is_some() { b.fresh() } }
+
+/// A plan came in for a job. last: nothing more will come.
+pub fn Bench.answer(mut b: Bench, at: u64, turn: u64, move plan: craft.Plan, last: bool) {
+    if at >= b.jobs.len() || b.jobs[at].turn != turn { return }
+    let before = match b.jobs[at].plan { .Some(p) if !p.steps.is_empty() => p.steps[0].title.clone(), _ => "" }
+    if !plan.steps.is_empty() && plan.steps[0].title != before {
+        b.jobs[at].alt = .None
+        b.jobs[at].branch = false
+    }
+    b.jobs[at].plan = .Some(move plan)
+    b.jobs[at].busy = false
+    b.jobs[at].whole = last
+}
+
+/// Adds wishes; the same modifier wished again only changes its strength.
+priv fn Bench.want(mut b: Bench, move goals: Vec<items.Goal>) {
+    let mine = std.mem.take(mut b.jobs[b.at].goals)
+    for g in move goals {
+        let old = if g.keys.len() == 1 { mine.find_index { o => o.keys == g.keys } } else { Option<u64>.None }
+        b.jobs[b.at].spare.retain { x => x.keys != g.keys }
+        match old {
+            .Some(i) => {
+                mine[i].tier = g.tier
+                mine[i].least = g.least
+            }
+            .None => mine.push(move g)
+        }
+    }
+    b.jobs[b.at].goals = items.settled(move mine)
+    b.fresh()
+}
+
+/// What is typed becomes wishes; what was not understood stays in the line.
+priv fn Bench.enter(mut b: Bench) -> Wish {
+    let text = b.find.trim().clone()
+    if text.is_empty() { return .Nothing }
+    let level = match b.jobs[b.at].item { .Some(i) => i.level, .None => return .Named { base: text } }
+    let (goals, lost) = match b.jobs[b.at].pool { .Some(p) => items.wish(text, p, level), .None => return .Named { base: text } }
+    let any = !goals.is_empty()
+    if any { b.want(move goals) }
+    b.find = std.text.join(lost, ", ")
+    if !lost.is_empty() { b.tell("I did not understand: ${b.find}", true) } else if !any { b.tell("Nothing new in that.", true) }
+    if any { .Ask } else { .Nothing }
+}
+
+/// The part of the line that is being typed.
+pub fn typed(text: str) -> str {
+    let parts = text.replace(";", ",").split(",")
+    if parts.is_empty() { "" } else { parts[parts.len() - 1].trim().clone() }
+}
+
+/// What a click does.
+pub fn Bench.on(mut b: Bench, move msg: Msg) -> Wish {
+    let at = b.at
+    match move msg {
+        .Close => { b.open = false; .Keep }
+        .Several => {
+            b.several = !b.several
+            if !b.several {                             // only the one that is open stays
+                let mine = b.jobs.remove(b.at) ?? Job {}
+                b.jobs = [move mine]
+                b.at = 0
+                b.all = false
+            }
+            b.tell(if b.several { "Point at the next item and press Alt+C to add it." } else { "One item at a time." })
+            .Keep
+        }
+        .All => { b.all = true; .Nothing }
+        .Pick { at: i } => {
+            b.at = i
+            b.all = false
+            b.find = ""
+            .Nothing
+        }
+        .Shut { at: i } => {
+            let _ = b.jobs.remove(i) catch { _ => return .Nothing }
+            if b.jobs.is_empty() { b.jobs.push(Job {}) }
+            if b.at >= b.jobs.len() { b.at = b.jobs.len() - 1 }
+            b.all = b.all && b.jobs.len() > 1
+            .Nothing
+        }
+        .Picture => { b.tell("Draw a box around the item you want."); .Picture }
+        .CopyName { name } => { b.tell("Copied: $name"); .Copy { text: name } }
+        .Base { name } => { b.find = ""; .Named { base: name } }
+        .BasePrice => .BasePrice
+        .Add { key } => {
+            let words = b.find.clone()
+            let level = match b.jobs[at].item { .Some(i) => i.level, .None => return .Nothing }
+            let goal = match b.jobs[at].pool {
+                .Some(p) => match p.ladders.get_view(key) {
+                    .Some(l) => if words.trim().is_empty() { items.Goal { keys: [key.clone()], tier: items.usual_tier(l, level) } } else { items.goal_from_words(l, typed(words), 0, level) }
+                    .None => return .Nothing
+                }
+                .None => return .Nothing
+            }
+            b.want([move goal])
+            let parts = words.replace(";", ",").split(",")
+            b.find = if parts.len() < 2 { "" } else { std.text.join(parts.slice(0, parts.len() - 1), ",").trim().clone() }
+            .Ask
+        }
+        .Drop { at: i } => {
+            let g = b.jobs[at].goals.remove(i) catch { _ => return .Nothing }
+            b.jobs[at].spare.insert(0, move g) catch { _ => () }
+            b.jobs[at].spare.truncate(8)
+            b.fresh()
+            .Ask
+        }
+        .Weaker { at: i } => b.tier(i, false)
+        .Stronger { at: i } => b.tier(i, true)
+        .Back { at: i } => {
+            let g = b.jobs[at].spare.remove(i) catch { _ => return .Nothing }
+            b.want([move g])
+            .Ask
+        }
+        .Way { name } => {
+            b.jobs[at].way = name
+            b.jobs[at].alt = .None
+            b.jobs[at].branch = false
+            .Nothing
+        }
+        .Or { at: k } => {
+            b.jobs[at].alt = k
+            b.jobs[at].branch = false
+            .Nothing
+        }
+        .Branch { bad } => { b.jobs[at].branch = bad; .Nothing }
+        .Clear => {
+            b.jobs[at].goals = []
+            b.jobs[at].spare = []
+            b.fresh()
+            .Ask
+        }
+        .Same => {
+            let (goals, spare) = match (b.jobs[at].item, b.jobs[at].pool) {
+                (.Some(it), .Some(p)) => {
+                    let (all, _) = items.goals_from_item(it, p)
+                    items.main_ones(move all, p)
+                }
+                _ => return .Nothing
+            }
+            b.jobs[at].goals = goals
+            b.jobs[at].spare = spare
+            b.fresh()
+            b.tell("Now point at the item you want to change and press Alt+C.")
+            .Ask
+        }
+        .Less { at: i } => {
+            let goals = match b.jobs[at].plan { .Some(p) if i < p.cheaper.len() => p.cheaper[i].2.clone(), _ => return .Nothing }
+            b.jobs[at].goals = goals
+            b.fresh()
+            .Ask
+        }
+        .More => { b.more = !b.more; .Keep }
+        .Find { text } => { b.find = text; .Nothing }
+        .Enter => b.enter()
+        .Type => .Type
+        .Empty => { b.find = ""; .Nothing }
+        .Paste => .Paste
+        .Hush => { b.say = ""; .Nothing }
+    }
+}
+
+/// One tier weaker or stronger; beyond the last one it begins again at the other end.
+priv fn Bench.tier(mut b: Bench, i: u64, up: bool) -> Wish {
+    let at = b.at
+    if i >= b.jobs[at].goals.len() { return .Nothing }
+    let level = match b.jobs[at].item { .Some(x) => x.level, .None => return .Nothing }
+    let (low, most) = match b.jobs[at].pool {
+        .Some(p) => {
+            let l = b.jobs[at].goals[i].ladders(p)
+            let low: i64 = 99
+            for m in l[0].mods { if m.level <= level && m.tier < low { low = m.tier } }
+            if low == 99 { low = 1 }
+            (low, std.num.max(l[0].mods.len().to_i64(), low))
+        }
+        .None => return .Nothing
+    }
+    let t = b.jobs[at].goals[i].tier
+    b.jobs[at].goals[i].tier = if up { if t <= low { most } else { t - 1 } } else if t >= most { low } else { t + 1 }
+    b.jobs[at].goals[i].least = 0.0
+    b.fresh()
+    .Ask
+}

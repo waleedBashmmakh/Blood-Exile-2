@@ -1,0 +1,146 @@
+namespace trade
+
+test "numbers are written as Python writes them" {
+    provide { std.sys.Host } {
+        let c = case_file("ninja.json")?
+        for r in list(c, "general") {
+            let x = n_at(r, 0)?
+            std.r#test.assert_eq("g of $x", short(x), s_at(r, 1)?)
+            std.r#test.assert_eq("round 1 of $x", rounded(x, 1), n_at(r, 2)?)
+            std.r#test.assert_eq("round 3 of $x", rounded(x, 3), n_at(r, 3)?)
+        }
+        for r in list(c, "sums") {
+            let xs: Vec<f64> = []
+            for i in 0..nth(r, 0)?.len() { xs.push(n_at(nth(r, 0)?, i)?) }
+            std.r#test.assert_eq("sum", total(xs), n_at(r, 1)?)
+        }
+        for r in list(c, "quote") { std.r#test.assert_eq("quote", quote(s_at(r, 0)?), s_at(r, 1)?) }
+        for r in list(c, "files") { std.r#test.assert_eq("file", picture_file(s_at(r, 0)?), s_at(r, 1)?) }
+    }
+}
+
+test "prices are shown as in Python" {
+    provide { std.sys.Host } {
+        let c = case_file("ninja.json")?
+        for r in list(c, "show") { std.r#test.assert_eq("show", show(has_n(nth(r, 0)?)), s_at(r, 1)?) }
+        let rates: Map<str, f64> = Map.new()
+        rates.insert("divine", 1.0)
+        rates.insert("exalted", 380.0)
+        rates.insert("chaos", 25.0)
+        for r in list(c, "readable") {
+            let (price, unit) = readable(n_at(r, 0)?, s_at(r, 1)?, rates)
+            std.r#test.assert_eq("price", price, n_at(r, 2)?)
+            std.r#test.assert_eq("unit", unit, s_at(r, 3)?)
+        }
+    }
+}
+
+priv fn ninja_pages(c: std.json.Value) -> Vec<Page> {
+    let pages: Vec<Page> = []
+    for p in list(c, "pages") { pages.push(Page { kind: word(p, "kind").to_owned(), data: p.to_owned() }) }
+    pages
+}
+
+priv fn check_book(b: Book, want: std.json.Value) needs { std.test.Asserts } fails { NotFound } {
+    assert same_numbers(b.divine, under(want, "divine")?)
+    assert same_numbers(b.rates, under(want, "rates")?)
+    assert same_numbers(b.trend, under(want, "trend")?)
+    let (images, more) = (under(want, "images")?, under(want, "more")?)
+    std.r#test.assert_eq("images", b.images.len(), images.len())
+    for k in b.images.keys_view() { std.r#test.assert_eq("image", b.images.get_cloned(k) ?? "", word(images, k)) }
+    std.r#test.assert_eq("more", b.more.len(), more.len())
+    for k in b.more.keys_view() {
+        let (kind, id, traded) = b.more.get_cloned(k) ?? ("", "", 0.0)
+        let w = under(more, k)?
+        assert kind == s_at(w, 0)? && id == s_at(w, 1)? && traded == n_at(w, 2)?
+    }
+}
+
+test "pages of poe.ninja become the same book, and the file keeps it" {
+    provide { std.sys.Host } {
+        let c = case_file("ninja.json")?
+        provide { std.sys.Clock.Test, std.sys.MemFs } {
+            let b = parse("L", ninja_pages(c))?
+            check_book(b, under(c, "book")?)?
+            for r in list(c, "price") { assert b.price(s_at(r, 0)?, s_at(r, 1)?) == has_n(nth(r, 2)?) }
+            let path = "prices.json"
+            save(b, path)?
+            check_book(load(path, "L") ?? fail NotFound {}, under(c, "book")?)?
+            assert load(path, "Other league").is_none()
+            assert load("nothing.json", "L").is_none()
+            std.sys.Fs.write_atomic(path, "{broken")?
+            assert load(path, "L").is_none()
+        }
+    }
+}
+
+test "the days of a price" {
+    provide { std.sys.Host } {
+        let c = case_file("ninja.json")?
+        let rates: Map<str, f64> = Map.new()
+        rates.insert("exalted", 373.7)
+        for r in list(c, "days") {
+            let (unit, days) = days_of(nth(r, 0)?, rates)?
+            let want = nth(r, 1)?
+            std.r#test.assert_eq("unit", unit, s_at(want, 0)?)
+            std.r#test.assert_eq("days", days.len(), nth(want, 1)?.len())
+            for i in 0..days.len() {
+                let w = nth(nth(want, 1)?, i)?
+                assert days[i].0 == s_at(w, 0)? && days[i].1 == n_at(w, 1)? && days[i].2 == n_at(w, 2)?
+            }
+        }
+    }
+}
+
+test "prices and facts of uniques" {
+    provide { std.sys.Host } {
+        let c = case_file("ninja.json")?
+        let u = under(c, "uniques")?
+        let pages: Vec<Page> = []
+        for i in 0..nth(u, 0)?.len() { pages.push(Page { kind: "", data: nth(nth(u, 0)?, i)?.to_owned() }) }
+        let found = parse_uniques(pages)?
+        std.r#test.assert_eq("how many", found.len(), nth(u, 1)?.len())
+        for k in found.keys_view() {
+            let (low, high, n) = found.get_cloned(k) ?? (0.0, 0.0, 0i64)
+            let w = under(nth(u, 1)?, k)?
+            assert low == n_at(w, 0)? && high == n_at(w, 1)? && n.to_f64() == n_at(w, 2)?
+        }
+        let facts = unique_facts(pages)
+        std.r#test.assert_eq("how many facts", facts.len(), nth(u, 2)?.len())
+        for k in facts.keys_view() {
+            let .Some(f) = facts.get_view(k) else { continue }
+            let w = under(nth(u, 2)?, k)?
+            assert f.0 == s_at(w, 0)? && f.2 == has_n(nth(w, 2)?) && f.1.len() == nth(w, 1)?.len()
+            for i in 0..f.1.len() { assert f.1[i] == s_at(nth(w, 1)?, i)? }
+        }
+    }
+}
+
+test "fetching: currency has to answer, the other pages may be missing, and nothing about us is told" {
+    provide { std.sys.Clock.Test, FakeNet, std.tasks.PoolTasks } {
+        let page = "{\"core\":{\"primary\":\"divine\",\"rates\":{\"exalted\":300,\"chaos\":20},\"items\":[]},\"items\":[{\"id\":\"a\",\"name\":\"A\"}],\"lines\":[{\"id\":\"a\",\"primaryValue\":2}]}"
+        Script.says(reply(200, [], page))
+        let b = fetch("Fate of the Vaal")?
+        assert b.price("A", "exalted") == .Some(600.0)
+        let asked = Script.asked()
+        std.r#test.assert_eq("questions", asked.len(), KINDS.len)
+        std.r#test.assert_eq("address", asked[0].url, "https://poe.ninja/poe2/api/economy/exchange/current/overview?league=Fate+of+the+Vaal&type=Currency")
+        for a in asked { assert a.method == "GET" && a.body.is_empty() && !a.cookies }
+        Script.says(reply(503, [], page))
+        assert (try fetch("L")) is .Err(_)
+    }
+}
+
+test "a picture is fetched once, and only from poe.ninja" {
+    provide { FakeNet, std.sys.MemFs, std.tasks.PoolTasks } {
+        let images: Map<str, str> = Map.new()
+        images.insert("Chaos Orb", "https://assets.poe.ninja/x.png")
+        images.insert("Bad", "https://example.com/x.png")
+        Script.says(reply(200, [], "picture"))
+        for _ in 0..2u64 {
+            let got = drawings(images, "pictures")?
+            assert got.len() == 1 && (got.get_cloned("Chaos Orb") ?? []) == std.bytes.of_str("picture")
+        }
+        std.r#test.assert_eq("questions", Script.asked().len(), 1)
+    }
+}

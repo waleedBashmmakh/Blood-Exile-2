@@ -1,0 +1,85 @@
+/// Runs the planner on pictures without showing anything: `trial FOLDER STORE PICTURE...` writes one line for each
+/// answer, with the milliseconds since the start and since the picture was handed over. "refresh" in place of a
+/// picture presses that button, "wait:N" waits N milliseconds, "js:..." runs a line of script; "show:X,Y,W,H" and "hide"
+/// show and hide the planner, so use them only on a desktop that nobody sees.
+namespace temple.trial
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } { provide { win.Windows, temple.Web } {
+        try { run()?; 0 } catch {
+            temple.Trouble { why, code } => { std.sys.Stdio.eprintln("$why (${code})"); 1 }
+            _ => 2
+        }
+    } }
+}
+
+fn now() -> u64 needs { std.sys.Clock } { std.perf.now_ns() / 1_000_000 }
+
+fn run() needs { std.sys.Host, win.Windows, temple.Web } fails { temple.Trouble, std.sys.IoError } {
+    let args = std.os.args()
+    let pictures: Vec<(Vec<u8>, u64, u64)> = []
+    for a in args.view_of()[2..] {
+        if a.starts_with("wait:") || a.starts_with("js:") || a == "refresh" || a.starts_with("show:") || a == "hide" { pictures.push(([], 0, 0)); continue }
+        let bytes = std.sys.Fs.read(a)?
+        let img = image.decode(bytes, image.Caps.default()) catch { _ => { std.sys.Stdio.eprintln("no picture: $a"); return } }
+        let rgb: Vec<u8> = Vec.with_capacity<u8>(img.pixels.len() / 4 * 3)
+        let i: u64 = 0
+        let px = img.pixels.view_of()
+        while i < px.len() {
+            rgb.push(px[i])
+            rgb.push(px[i + 1])
+            rgb.push(px[i + 2])
+            i += 4
+        }
+        pictures.push((move rgb, img.w.to_u64(), img.h.to_u64()))
+    }
+    let start = now()
+    let t = temple.Temple.open(args[0], args[1])?
+    std.sys.Stdio.write_out("open ${now() - start}\n") catch { _ => () }
+    let at: u64 = 0
+    let asked = now()
+    let waiting = false
+    let until: u64 = 0
+    while now() - start < 18000 {
+        if !waiting && now() >= until {
+            if at >= pictures.len() { break }
+            let a = args[2 + at].clone()
+            at += 1
+            asked = now()
+            if a == "refresh" { t.refresh() }
+            else if a.starts_with("wait:") { until = now() + (std.num.parse_u64(a[5..]) ?? 0) }
+            else if a.starts_with("js:") { t.run(a[3..]) }
+            else if a.starts_with("show:") {
+                let n: Vec<i64> = []
+                let places = a[5..].clone()
+                for p in places.split(",") { n.push(std.num.parse_i64(p) ?? 0) }
+                t.show_planner(win.Rect { x: n[0], y: n[1], w: n[2], h: n[3] })
+            }
+            else if a == "hide" { t.hide_planner() }
+            else {
+                t.look(pictures[at - 1].0, pictures[at - 1].1, pictures[at - 1].2)
+                std.sys.Stdio.write_out("look ${now() - asked} $a\n") catch { _ => () }
+                waiting = true
+            }
+        }
+        while t.next() is .Some(e) {
+            let ms = "${now() - start} ${now() - asked}"
+            match e {
+                .Ready => std.sys.Stdio.write_out("ready $ms process ${t.process()}\n") catch { _ => () }
+                .Plan { answer } => { std.sys.Stdio.write_out("plan $ms ${temple.write(answer)}\n") catch { _ => () }; if !answer.more { waiting = false } }
+                .Problem { answer } => { std.sys.Stdio.write_out("problem $ms ${temple.write(answer)}\n") catch { _ => () }; waiting = false }
+                .PlannerClosed => std.sys.Stdio.write_out("closed $ms\n") catch { _ => () }
+                .Failed { why, code } => { std.sys.Stdio.write_out("failed $ms $why $code\n") catch { _ => () }; at = pictures.len(); waiting = false }
+            }
+        }
+        let _ = win.Os.wait_for_message(0, 0, 20, 0x04FF, 0x0004)
+        let m = win.Message {}
+        while win.Os.peek_message(mut m, 0, 0, 0, 1) != 0 {
+            let _ = win.Os.translate(m)
+            let _ = win.Os.dispatch(m)
+        }
+    }
+    let (served, refused) = t.asked()
+    std.sys.Stdio.write_out("end ${now() - start} process ${t.process()} served $served refused ${std.text.join(refused, " ")}\n") catch { _ => () }
+    t.close()
+}

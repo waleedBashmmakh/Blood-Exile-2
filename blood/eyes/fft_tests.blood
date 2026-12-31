@@ -1,0 +1,32 @@
+namespace eyes
+
+test "a transform is what the formula says" {
+    for n in [2u64, 6, 12, 20, 60, 90, 128] {
+        let f = fft_new(n)
+        let xr: Vec<f32> = Vec.filled(n * 8, 0.0)
+        let xi: Vec<f32> = Vec.filled(n * 8, 0.0)
+        for i in 0..n * 8 {
+            xr[i] = ((i * 7919) % 101).to_f32() - 50.0
+            xi[i] = ((i * 104729) % 97).to_f32() - 48.0
+        }
+        let (ar, ai): (Vec<f32>, Vec<f32>) = (Vec.filled(n * 8, 0.0), Vec.filled(n * 8, 0.0))
+        let (br, bi): (Vec<f32>, Vec<f32>) = (Vec.filled(n * 8, 0.0), Vec.filled(n * 8, 0.0))
+        let first = fft_run(f, xr, xi, mut ar, mut ai, mut br, mut bi)
+        for k in 0..n {
+            for lane in [0u64, 5] {
+                let (re, im) = (0.0f64, 0.0f64)
+                for i in 0..n {
+                    let a = -std.f64.TAU * ((i * k) % n).to_f64() / n.to_f64()
+                    let (c, s) = (std.f64.cos(a), std.f64.sin(a))
+                    let (x, y) = (xr[i * 8 + lane].to_f64(), xi[i * 8 + lane].to_f64())
+                    re += x * c - y * s
+                    im += x * s + y * c
+                }
+                let at = k * 8 + lane
+                let (gr, gi) = if first { (ar[at], ai[at]) } else { (br[at], bi[at]) }
+                assert (gr.to_f64() - re).abs() < 0.01
+                assert (gi.to_f64() - im).abs() < 0.01
+            }
+        }
+    }
+}

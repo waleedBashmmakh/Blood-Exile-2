@@ -1,0 +1,277 @@
+/// The calls into Windows, as they are. Nothing outside this package needs them.
+namespace win
+
+/// All that a program has to provide to use this package.
+pub layer Windows = { Os, Desktop.Live, std.sys.Threads.Live }
+
+pub shareable extern service Os {
+    // memory. An address that Windows gives is a plain number here, and only these two calls follow it.
+    fn copy_out(@ptr mut to: [u8], from: u64, n: u64) = "RtlMoveMemory"
+    fn copy_in(to: u64, @ptr from: [u8], n: u64) = "RtlMoveMemory"
+    fn copy_units_out(@ptr mut to: [u16], from: u64, n: u64) = "RtlMoveMemory"
+    fn copy_units_in(to: u64, @ptr from: [u16], n: u64) = "RtlMoveMemory"
+    fn word_at(mut to: u64, from: u64, n: u64) = "RtlMoveMemory"
+    fn units_address(@ptr units: [u16]) -> u64 = "win_units_address"
+    fn global_alloc(flags: u32, n: u64) -> u64 = "GlobalAlloc"
+    fn global_free(h: u64) -> u64 = "GlobalFree"
+    fn global_lock(h: u64) -> u64 = "GlobalLock"
+    fn global_unlock(h: u64) -> i32 = "GlobalUnlock"
+    fn global_size(h: u64) -> u64 = "GlobalSize"
+
+    // the process
+    fn module(name: u64) -> u64 = "GetModuleHandleW"
+    fn error() -> u32 = "GetLastError"
+    fn process_id() -> u32 = "GetCurrentProcessId"
+    fn this_process() -> u64 = "GetCurrentProcess"
+    fn this_thread() -> u64 = "GetCurrentThread"
+    fn thread_priority(thread: u64, level: i32) -> i32 = "SetThreadPriority"
+    fn sleep(ms: u32) = "Sleep"
+    fn process_times(process: u64, mut made: u64, mut ended: u64, mut kernel: u64, mut user: u64) -> i32 = "GetProcessTimes"
+    fn gui_objects(process: u64, kind: u32) -> u32 = "GetGuiResources"
+
+    // files, for the lock
+    fn create_file(@ptr path: [u16], access: u32, share: u32, security: u64, how: u32, flags: u32, like: u64) -> u64 = "CreateFileW"
+    fn write_file(file: u64, @ptr data: [u8], n: u32, mut written: u32, overlapped: u64) -> i32 = "WriteFile"
+    fn close_handle(h: u64) -> i32 = "CloseHandle"
+    fn delete_file(@ptr path: [u16]) -> i32 = "DeleteFileW"
+
+    // windows and messages
+    fn register_class(c: WindowClass) -> u16 = "RegisterClassExW"
+    fn create_window(
+        ex: u32, @ptr class: [u16], title: u64, style: u32, x: i32, y: i32, w: i32, h: i32,
+        parent: u64, menu: u64, instance: u64, param: u64,
+    ) -> u64 = "CreateWindowExW"
+    fn destroy_window(hwnd: u64) -> i32 = "DestroyWindow"
+    fn usual_answer(hwnd: u64, msg: u32, w: u64, l: i64) -> i64 = "DefWindowProcW"
+    fn window_word(hwnd: u64, at: i32) -> u64 = "GetWindowLongPtrW"
+    fn set_window_word(hwnd: u64, at: i32, v: u64) -> u64 = "SetWindowLongPtrW"
+    fn peek_message(mut m: Message, hwnd: u64, first: u32, last: u32, how: u32) -> i32 = "PeekMessageW"
+    fn translate(m: Message) -> i32 = "TranslateMessage"
+    fn dispatch(m: Message) -> i64 = "DispatchMessageW"
+    fn post(hwnd: u64, msg: u32, w: u64, l: i64) -> i32 = "PostMessageW"
+    fn send(hwnd: u64, msg: u32, w: u64, l: i64) -> i64 = "SendMessageW"
+    fn message_number(@ptr name: [u16]) -> u32 = "RegisterWindowMessageW"
+    fn wait_for_message(n: u32, handles: u64, ms: u32, wake: u32, flags: u32) -> u32 = "MsgWaitForMultipleObjectsEx"
+    fn set_timer(hwnd: u64, id: u64, ms: u32, proc: u64) -> u64 = "SetTimer"
+    fn kill_timer(hwnd: u64, id: u64) -> i32 = "KillTimer"
+    fn foreground() -> u64 = "GetForegroundWindow"
+    fn top_window(parent: u64) -> u64 = "GetTopWindow"
+    fn beside(hwnd: u64, which: u32) -> u64 = "GetWindow"
+    fn shown(hwnd: u64) -> i32 = "IsWindowVisible"
+    fn iconic(hwnd: u64) -> i32 = "IsIconic"
+    fn outer_rect(hwnd: u64, mut r: Box4) -> i32 = "GetWindowRect"
+    fn dwm_get(hwnd: u64, what: u32, mut out: u32, size: u32) -> i32 = "DwmGetWindowAttribute"
+    fn set_foreground(hwnd: u64) -> i32 = "SetForegroundWindow"
+    fn window_text(hwnd: u64, @ptr mut to: [u16], n: i32) -> i32 = "GetWindowTextW"
+    fn class_name(hwnd: u64, @ptr mut to: [u16], n: i32) -> i32 = "GetClassNameW"
+    fn client_rect(hwnd: u64, mut r: Box4) -> i32 = "GetClientRect"
+    fn client_to_screen(hwnd: u64, mut p: Point) -> i32 = "ClientToScreen"
+    fn window_process(hwnd: u64, mut pid: u32) -> u32 = "GetWindowThreadProcessId"
+    fn next_window(parent: u64, after: u64, @ptr class: [u16], title: u64) -> u64 = "FindWindowExW"
+    fn window_at(move p: Point) -> u64 = "WindowFromPoint"
+    fn set_affinity(hwnd: u64, kind: u32) -> i32 = "SetWindowDisplayAffinity"
+    @c_symbol("win_desk_proc") fn desk_proc() -> std.ffi.CFn<fn(u64, u32, u64, i64) -> i64>
+    @c_symbol("win_menu_proc") fn menu_proc() -> std.ffi.CFn<fn(u64, u32, u64, i64) -> i64>
+
+    // keyboard, mouse, screens
+    fn cursor_pos(mut p: Point) -> i32 = "GetCursorPos"
+    fn key_state(key: i32) -> i16 = "GetAsyncKeyState"
+    fn send_input(n: u32, @ptr keys: [Press], size: i32) -> u32 = "SendInput"
+    fn register_hotkey(hwnd: u64, id: i32, mods: u32, key: u32) -> i32 = "RegisterHotKey"
+    fn unregister_hotkey(hwnd: u64, id: i32) -> i32 = "UnregisterHotKey"
+    fn setting(what: u32, param: u32, mut value: u32, flags: u32) -> i32 = "SystemParametersInfoW"
+    fn each_monitor(dc: u64, clip: u64, f: std.ffi.CFn<fn(u64, u64, u64, u64) -> i32>, param: u64) -> i32 = "EnumDisplayMonitors"
+    @c_symbol("win_monitor_proc") fn monitor_proc() -> std.ffi.CFn<fn(u64, u64, u64, u64) -> i32>
+    fn monitor_info(monitor: u64, mut m: MonitorInfo) -> i32 = "GetMonitorInfoW"
+    fn monitor_dpi(monitor: u64, kind: i32, mut x: u32, mut y: u32) -> i32 = "GetDpiForMonitor"
+    fn dpi_awareness(context: i64) -> i32 = "SetProcessDpiAwarenessContext"
+    fn metric(what: i32) -> i32 = "GetSystemMetrics"
+
+    // clipboard
+    fn listen(hwnd: u64) -> i32 = "AddClipboardFormatListener"
+    fn unlisten(hwnd: u64) -> i32 = "RemoveClipboardFormatListener"
+    fn open_clipboard(hwnd: u64) -> i32 = "OpenClipboard"
+    fn close_clipboard() -> i32 = "CloseClipboard"
+    fn empty_clipboard() -> i32 = "EmptyClipboard"
+    fn clipboard_data(format: u32) -> u64 = "GetClipboardData"
+    fn set_clipboard_data(format: u32, h: u64) -> u64 = "SetClipboardData"
+    fn has_format(format: u32) -> i32 = "IsClipboardFormatAvailable"
+
+    // menu and icon
+    fn create_menu() -> u64 = "CreatePopupMenu"
+    fn destroy_menu(menu: u64) -> i32 = "DestroyMenu"
+    fn insert_item(menu: u64, at: u32, by_position: i32, item: MenuItem) -> i32 = "InsertMenuItemW"
+    fn track_menu(menu: u64, flags: u32, x: i32, y: i32, hwnd: u64, area: u64) -> i32 = "TrackPopupMenuEx"
+    fn end_menu() -> i32 = "EndMenu"
+    fn menu_count(menu: u64) -> i32 = "GetMenuItemCount"
+    fn menu_id(menu: u64, at: i32) -> u32 = "GetMenuItemID"
+    fn menu_state(menu: u64, item: u32, flags: u32) -> u32 = "GetMenuState"
+    fn menu_text(menu: u64, item: u32, @ptr mut to: [u16], n: i32, flags: u32) -> i32 = "GetMenuStringW"
+    fn sub_menu(menu: u64, at: i32) -> u64 = "GetSubMenu"
+    fn icon_of_bytes(@ptr bits: [u8], n: u32, icon: i32, version: u32, w: i32, h: i32, flags: u32) -> u64 = "CreateIconFromResourceEx"
+    fn load_image(module: u64, name: u64, kind: u32, w: i32, h: i32, flags: u32) -> u64 = "LoadImageW"
+    fn destroy_icon(icon: u64) -> i32 = "DestroyIcon"
+    fn notify_icon(what: u32, d: TrayData) -> i32 = "Shell_NotifyIconW"
+
+    // pictures
+    fn get_dc(hwnd: u64) -> u64 = "GetDC"
+    fn release_dc(hwnd: u64, dc: u64) -> i32 = "ReleaseDC"
+    fn print_window(hwnd: u64, dc: u64, flags: u32) -> i32 = "PrintWindow"
+    fn memory_dc(like: u64) -> u64 = "CreateCompatibleDC"
+    fn delete_dc(dc: u64) -> i32 = "DeleteDC"
+    fn create_dib(dc: u64, head: BitmapHead, usage: u32, mut bits: u64, section: u64, at: u32) -> u64 = "CreateDIBSection"
+    fn select(dc: u64, thing: u64) -> u64 = "SelectObject"
+    fn delete_object(thing: u64) -> i32 = "DeleteObject"
+    fn blit(to: u64, x: i32, y: i32, w: i32, h: i32, from: u64, fx: i32, fy: i32, how: u32) -> i32 = "BitBlt"
+    fn finish_drawing() -> i32 = "GdiFlush"
+    fn draw_dib(
+        dc: u64, x: i32, y: i32, w: u32, h: u32, fx: i32, fy: i32, first: u32, lines: u32, bits: u64, head: u64, usage: u32,
+    ) -> i32 = "SetDIBitsToDevice"
+
+    // the shell and the text reader
+    fn shell_execute(hwnd: u64, @ptr verb: [u16], @ptr what: [u16], params: u64, folder: u64, show: i32) -> u64 = "ShellExecuteW"
+    fn com_for_all_threads(mut cookie: u64) -> u32 = "CoIncrementMTAUsage"
+    fn ro_factory(name: u64, @ptr iid: [u8], mut out: u64) -> u32 = "RoGetActivationFactory"
+    fn make_string(@ptr text: [u16], n: u32, mut out: u64) -> u32 = "WindowsCreateString"
+    fn free_string(s: u64) -> u32 = "WindowsDeleteString"
+    fn string_units(s: u64, mut n: u32) -> u64 = "WindowsGetStringRawBuffer"
+    // our own functions, see eye.blood
+    fn eye_open() -> u64 = "win_eye_open"
+    fn eye_read(engine: u64, @ptr grey: [u8], w: u32, h: u32, mut wrong: u32) -> u64 = "win_eye_read"
+    fn eye_close(engine: u64) = "win_eye_close"
+}
+
+// ---------- the structs of Windows, field for field ----------
+@repr(C) @derive(Copy)
+pub struct Point { pub x: i32 = 0, pub y: i32 = 0 }
+
+/// RECT
+@repr(C) @derive(Copy)
+pub struct Box4 { pub left: i32 = 0, pub top: i32 = 0, pub right: i32 = 0, pub bottom: i32 = 0 }
+
+/// MSG
+@repr(C) @derive(Copy)
+pub struct Message {
+    pub hwnd: u64 = 0
+    pub what: u32 = 0
+    pub w: u64 = 0
+    pub l: i64 = 0
+    pub time: u32 = 0
+    pub at: Point = Point {}
+    pub extra: u32 = 0
+}
+
+/// WNDCLASSEXW
+@repr(C) @derive(Copy)
+pub struct WindowClass {
+    pub size: u32
+    pub style: u32 = 0
+    pub proc: std.ffi.CFn<fn(u64, u32, u64, i64) -> i64>
+    pub class_extra: i32 = 0
+    pub window_extra: i32 = 0
+    pub instance: u64
+    pub icon: u64 = 0
+    pub cursor: u64 = 0
+    pub brush: u64 = 0
+    pub menu: u64 = 0
+    pub name: u64
+    pub small_icon: u64 = 0
+}
+
+/// INPUT with a KEYBDINPUT in it. The mouse's part is longer, so eight bytes stay empty.
+@repr(C) @derive(Copy)
+pub struct Press {
+    pub kind: u32 = 1
+    pub gap: u32 = 0
+    pub vk: u16
+    pub scan: u16
+    pub flags: u32 = 0
+    pub time: u32 = 0
+    pub gap2: u32 = 0
+    pub extra: u64 = 0
+    pub rest: u64 = 0
+}
+
+/// BITMAPINFOHEADER
+@repr(C) @derive(Copy)
+pub struct BitmapHead {
+    pub size: u32 = 40
+    pub w: i32
+    pub h: i32
+    pub planes: u16 = 1
+    pub bits: u16 = 32
+    pub comp: u32 = 0
+    pub image: u32 = 0
+    pub xp: i32 = 0
+    pub yp: i32 = 0
+    pub used: u32 = 0
+    pub imp: u32 = 0
+}
+
+/// MONITORINFO
+@repr(C) @derive(Copy)
+pub struct MonitorInfo {
+    pub size: u32 = 40
+    pub area: Box4 = Box4 {}
+    pub work: Box4 = Box4 {}
+    pub flags: u32 = 0
+}
+
+/// MENUITEMINFOW
+@repr(C) @derive(Copy)
+pub struct MenuItem {
+    pub size: u32 = 80
+    pub mask: u32
+    pub kind: u32
+    pub state: u32
+    pub id: u32
+    pub sub: u64
+    pub checked: u64 = 0
+    pub unchecked: u64 = 0
+    pub data: u64 = 0
+    pub text: u64
+    pub text_size: u32 = 0
+    pub bitmap: u64 = 0
+}
+
+/// NOTIFYICONDATAW
+@repr(C) @derive(Copy)
+pub struct TrayData {
+    pub size: u32 = 976
+    pub hwnd: u64
+    pub id: u32 = 1
+    pub flags: u32
+    pub message: u32
+    pub icon: u64
+    pub tip: [u16; 128]
+    pub state: u32 = 0
+    pub state_mask: u32 = 0
+    pub info: [u16; 256]
+    pub version: u32 = 0
+    pub info_title: [u16; 64]
+    pub info_flags: u32 = 0
+    pub guid: [u8; 16]
+    pub balloon_icon: u64 = 0
+}
+
+// ---------- text ----------
+/// The address of these units, for a field of a struct. The owner has to stay alive while Windows reads them.
+@export("win_units_address")
+pub fn units_address(units: std.ffi.Ptr<u16>) -> u64 { units.raw() }
+
+/// Text as Windows wants it: UTF-16 with a zero at the end.
+pub fn wide(s: str) -> Vec<u16> {
+    let units = std.utf16.utf8_to_utf16(s)
+    units.push(0)
+    units
+}
+
+/// The text up to the first zero.
+pub fn narrow(units: [u16]) -> str {
+    let n: u64 = 0
+    while n < units.len() && units[n] != 0 { n += 1 }
+    std.utf16.utf16_to_utf8_lossy(units[..n])
+}
+
+/// Keeps `v` alive to the end of the block: Blood frees a value after its last use, and an address is no use.
+priv fn keep<T>(_v: T) {}

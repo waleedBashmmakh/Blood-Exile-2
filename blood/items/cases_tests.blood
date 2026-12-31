@@ -1,0 +1,254 @@
+namespace items
+
+// The answers of the Python reference (`cases.py` writes them) against ours, every field as text.
+
+/// A number as Python's `repr` writes it, without a last `.0`.
+priv fn num(x: f64) -> str {
+    if x == 0.0 { return "0" }
+    let s = ""
+    s.push_f64_shortest(x)
+    if s.ends_with(".0") { return s[..s.len() - 2].clone() }
+    if s.contains("e-") { s } else { s.replace("e", "e+") }
+}
+
+priv fn flag(x: bool) -> str { if x { "yes" } else { "" } }
+
+priv fn mod_text(m: Mod) -> str { "${m.id} ${m.source} ${m.tier} ${m.lord} ${m.vial} ${num(m.weight)}" }
+
+priv fn item_rows(found: Option<Item>) -> Vec<Vec<str>> {
+    let .Some(it) = found else { return [["none"]] }
+    let out: Vec<Vec<str>> = [[it.cls.clone(), it.rarity.clone(), it.name.clone(), it.base.clone(), "${it.level}", it.locked.clone(), flag(it.unidentified), "${it.quality}", flag(it.guess)], it.others.clone()]
+    for a in it.affixes {
+        let values: Vec<str> = []
+        for v in a.values { values.push(num(v)) }
+        out.push([a.text.clone(), a.side.clone(), if a.mod is .Some(m) { mod_text(m) } else { "-" }, std.text.join(values, " "), a.kind.clone(), flag(a.crafted)])
+    }
+    out
+}
+
+priv fn goal_row(g: Goal, p: Pool) -> Vec<str> {
+    let (text, tier) = g.label(p)
+    [std.text.join(g.keys, " & "), "${g.tier}", num(g.least), g.text.clone(), text, tier, g.side(p)]
+}
+
+priv fn goal_rows(first: Vec<str>, goals: Vec<Goal>, p: Pool) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = [first.clone()]
+    for g in goals { out.push(goal_row(g, p)) }
+    out
+}
+
+@overflow(wrap)
+priv fn fnv(rows: Vec<str>) -> str {
+    let h: u64 = 0xcbf29ce484222325
+    for b in std.bytes.of_str(std.text.join(rows, "\n")) { h = (h ^ b.to_u64()) * 0x100000001b3 }
+    std.text.fmt_hex_u64(h, 16)
+}
+
+/// All there is to know about a pool, as `cases.py` tells it.
+priv fn whole_pool(p: Pool) -> Vec<str> {
+    let out: Vec<str> = ["${p.base}; ${p.group}; ${p.cls}; ${std.text.join(p.tags, " ")}; ${p.sure}; ${p.most}"]
+    for l in p.ladders.values_view() {
+        let best = ""
+        for ilvl in [1i64, 50, 100] {
+            if !best.is_empty() { best.push(" ") }
+            best.push(if l.best(ilvl) is .Some(m) { "${m.id}" } else { "-" })
+        }
+        out.push("= ${l.key}; ${l.side}; ${l.text()}; ${usual_tier(l, 100)} ${usual_tier(l, 30)}; $best")
+        for m in l.mods { out.push(one_mod(m)) }
+        out.push("+")
+        for m in l.special { out.push(one_mod(m)) }
+    }
+    for e in p.essences {
+        let gives: Vec<str> = []
+        for g in e.out { gives.push("${mod_text(g.mod)} x${num(g.p)}") }
+        out.push("! ${e.name}; ${flag(e.swap)}; ${std.text.join(gives, "; ")}")
+    }
+    out.push("abyss")
+    for m in p.abyss { out.push(mod_text(m)) }
+    out.push("blood")
+    for m in p.blood { out.push(mod_text(m)) }
+    for i in 0..p.lines.len() {
+        let of: Vec<str> = []
+        for place in p.lines.values_view()[i] { of.push("${mod_text(p.at(place))} ${p.ladder_at(place).key}") }
+        out.push("> ${p.lines.keys_view()[i]}: ${std.text.join(of, ", ")}")
+    }
+    let ids = p.mods.keys()
+    ids.sort()
+    for id in ids {
+        if p.mods.lookup(id) is .Some(place) {
+            let m = p.at(place)
+            out.push("by id $id: ${mod_text(m)} ${if p.ladder(m) is .Some(l) { l.key.clone() } else { "-" }}")
+        }
+    }
+    for e in ["Fire", "Cold", "Lightning", "Chaos"] { out.push(if p.resistance(e) is .Some(l) { l.key.clone() } else { "-" }) }
+    out
+}
+
+priv fn one_mod(m: Mod) -> str {
+    let parts: Vec<str> = []
+    for p in m.parts {
+        let t = p.text.clone()
+        for r in p.ranges { t.push("<${num(r.low)},${num(r.high)}>") }
+        parts.push(move t)
+    }
+    "${mod_text(m)}; ${m.name}; ${m.side}; ${m.level}; ${std.text.join(m.family, " ")}; ${num(m.top())}; ${std.text.join(parts, "|")}"
+}
+
+priv fn pool_of(facts: Facts, base: str) -> Pool fails { NotFound } { Pool.new(facts, base)? }
+
+priv fn int(s: str) -> i64 { std.num.parse_i64(s) ?? 0 }
+
+/// What we say to a question of `cases.py`.
+priv fn answer(q: Vec<str>, facts: Facts) -> Vec<Vec<str>> fails { NotFound, std.json.Bad } {
+    match q[0] {
+        "parse" => item_rows(parse(q[1], facts))
+        "wish" => {
+            let p = pool_of(facts, q[1])?
+            let (goals, lost) = wish(q[2], p, int(q[3]))
+            goal_rows(lost, goals, p)
+        }
+        "from item" => {
+            let p = pool_of(facts, q[2])?
+            let .Some(it) = parse(q[1], facts) else { fail NotFound {} }
+            let (goals, lost) = goals_from_item(it, p)
+            goal_rows(lost, goals, p)
+        }
+        "lines" => {
+            let p = pool_of(facts, q[1])?
+            let own: Vec<str> = []
+            if q[2] == "own" && facts.craft.implicits.get_view_str(q[1]) is .Some(texts) {
+                for t in texts { own.push(key(t)) }
+            }
+            let lines = q.slice(3, q.len())
+            let (goals, lost) = goals_from_lines(lines, p, own)
+            let (main, spare) = main_ones(move goals, p)
+            let out = goal_rows(["$lost"], main, p)
+            out.append_move(goal_rows(["spare"], spare, p))
+            out
+        }
+        "base" => [[class_in(q.slice(1, q.len()), facts) ?? "none"]]
+        "kind" => [[kind_of(q.slice(1, q.len()), facts) ?? "none"]]
+        "line" => {
+            let row: Vec<str> = [key(q[1]), shown(q[1]), clean(q[1])]
+            for v in numbers(q[1]) { row.push(num(v)) }
+            [row]
+        }
+        "suggest" => {
+            let p = pool_of(facts, q[1])?
+            let out: Vec<Vec<str>> = []
+            for f in suggestions(q[2], p, 100, int(q[3]).to_u64()) { out.push([f.ladder.key.clone(), std.text.fmt_f64_fixed_ties_even(f.score, 6)]) }
+            out
+        }
+        "words" => {
+            let p = pool_of(facts, q[1])?
+            let .Some(lad) = p.ladders.get_view_str(q[2]) else { fail NotFound {} }
+            let g = goal_from_words(lad, q[3], int(q[4]), int(q[5]))
+            // through the settings and back it is still the same
+            let again = Goal.from_saved(g.save())?
+            assert goal_row(again, p) == goal_row(g, p)
+            let saved = g.save()
+            let mid = "],${g.tier},"
+            let keys_end = saved.find(mid)?
+            let text = std.json.encode(g.text)
+            assert saved.ends_with(",$text]")
+            [goal_row(g, p), [saved[2..keys_end].clone(), text]]
+        }
+        "met" => {
+            let p = pool_of(facts, q[1])?
+            let g = Goal { keys: q[2].split(" & "), tier: int(q[3]) }
+            let out: Vec<Vec<str>> = []
+            for l in p.ladders.values_view() {
+                let first = l.key.split("|")[1].clone()
+                if !q[2].contains(first) { continue }
+                let row: Vec<str> = []
+                for m in l.mods { row.push(flag(g.met_by(m, p))) }
+                for m in l.special { row.push(flag(g.met_by(m, p))) }
+                out.push(move row)
+            }
+            out
+        }
+        "same" => {
+            let .Some(a) = parse(q[1], facts) else { fail NotFound {} }
+            let .Some(b) = parse(q[2], facts) else { fail NotFound {} }
+            [[flag(a.same_as(b))]]
+        }
+        "rows" => {
+            let found: Vec<Seen> = []
+            let c = std.json.Pull.new(q[1])
+            c.enter_array()?
+            while c.next_elem_kind()? is .Some(_) {
+                c.enter_array()?
+                next(mut c)?
+                let text = c.read_str()?
+                next(mut c)?
+                let left = c.read_f64()?
+                next(mut c)?
+                let top = c.read_f64()?
+                next(mut c)?
+                let right = c.read_f64()?
+                next(mut c)?
+                let bottom = c.read_f64()?
+                close(mut c)?
+                found.push(Seen { text, left, top, right, bottom })
+            }
+            [rows_of(found)]
+        }
+        "number" => {
+            let x = std.num.parse_f64(q[1]) ?? 0.0
+            [[fmt_g(x), num(round1(x))]]
+        }
+        "pool" => {
+            let rows = whole_pool(pool_of(facts, q[1])?)
+            [["${rows.len()}", fnv(rows)]]
+        }
+        "whole pool" => {
+            let out: Vec<Vec<str>> = []
+            for r in whole_pool(pool_of(facts, q[1])?) { out.push([r.clone()]) }
+            out
+        }
+        _ => fail NotFound {}
+    }
+}
+
+/// Asks every question of a file. Tells the first few that differ, and returns how many were right and wrong.
+priv fn compare(text: str, facts: Facts) -> (u64, u64) needs { std.sys.Stdio } fails { NotFound, std.json.Bad } {
+    let cases: Vec<Vec<Vec<str>>> = std.json.decode<Vec<Vec<Vec<str>>>>(text)?
+    let right: u64 = 0
+    let wrong: u64 = 0
+    for c in cases {
+        let got = answer(c[0], facts)?
+        let same = got.len() + 1 == c.len()
+        let first = got.len()
+        for i in 0..std.num.min(got.len(), c.len() - 1) {
+            if got[i] != c[i + 1] {
+                same = false
+                first = std.num.min(first, i)
+            }
+        }
+        if same {
+            right += 1
+            continue
+        }
+        wrong += 1
+        if wrong > 8 { continue }
+        let none = "nothing"
+        let want = if first + 1 < c.len() { std.json.encode(c[first + 1]) } else { none.clone() }
+        let have = if first < got.len() { std.json.encode(got[first]) } else { none.clone() }
+        std.sys.Stdio.eprintln("${std.json.encode(c[0])}\n  row $first of ${c.len() - 1}, we have ${got.len()}\n  Python $want\n  Blood  $have")
+    }
+    (right, wrong)
+}
+
+/// `blood test` runs in the folder of the workspace: the data lie beside it, the answers in ours.
+priv fn same_as_python(file: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.Malformed, std.sys.IoError, std.compress.gzip.Error, std.json.Bad, NotFound } {
+    let facts = load_facts("../data")?
+    let (right, wrong) = compare(std.sys.Fs.read_text("items/cases/$file.json")?, facts)?
+    std.sys.Stdio.eprintln("$file: $right the same, $wrong different")
+    assert right > 100
+    assert wrong == 0
+}
+
+test "item texts are read as Python reads them" { provide { std.sys.Host } { same_as_python("parse")? } }
+test "wishes are understood as Python does" { provide { std.sys.Host } { same_as_python("wishes")? } }
+test "lines from pictures are read as Python does" { provide { std.sys.Host } { same_as_python("lines")? } }
+test "pools and the small functions answer as Python" { provide { std.sys.Host } { same_as_python("small")? } }

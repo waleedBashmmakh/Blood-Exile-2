@@ -1,0 +1,30 @@
+/// Everything that can happen, for all windows.
+namespace app
+
+@derive(Eq) pub enum Msg {
+    Cost { m: app.cost.Msg }
+    Bench { m: app.bench.Msg }
+    /// what sits on the game, and the stash tracker
+    Hud { m: app.hud.Msg }
+    Tracker { m: app.tracker.Msg }
+    Sheet { m: app.sheet.Msg }
+    /// a button beside the temple's proposal
+    Temple { press: temple.view.Press }
+    Tick
+    /// a window is dragged
+    Drag { win: Win, phase: Phase }
+    Quit
+}
+
+@derive(Copy, Eq, Show) pub enum Win { Cost, Bench, Hud, Temple, TempleBar, Tracker, Sheet, Stash, Bar, Stashes, Aside, Map, Items }
+
+/// The window of what sits on the game.
+pub fn window_of(p: app.hud.Pane) -> Win { match p { .Stash => .Stash, .Bar => .Bar, .Stashes => .Stashes, .Aside => .Aside, .Map => .Map, .Items => .Items } }
+
+pub fn pane_of(w: Win) -> Option<app.hud.Pane> {
+    match w { .Stash => .Some(.Stash), .Bar => .Some(.Bar), .Stashes => .Some(.Stashes), .Aside => .Some(.Aside), .Map => .Some(.Map), .Items => .Some(.Items), _ => .None }
+}
+
+@derive(Copy, Eq, Show) pub enum Phase { Down, Move, Up }
+
+pub fn phase(k: ui.DragKind) -> Phase { match k { .Start => .Down, .Move => .Move, _ => .Up } }

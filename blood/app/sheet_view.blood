@@ -1,0 +1,1179 @@
+/// How the cheat sheet looks, and what it does with its window in `ui`.
+///
+/// `ui` scrolls the contents. Some pages have 900 rows, so only the lines near what is seen are laid out; empty room
+/// stands for the others.
+namespace app.sheet
+
+/// Lines so far outside of what is seen are laid out too: the wheel must not get ahead of the drawing.
+priv const AHEAD: f32 = 420.0
+/// The head up to the contents, the line at the bottom.
+priv const FOOT: f32 = 42.0
+
+@derive(Copy) priv struct Known { w: view Window, shop: view app.shop.Shop }
+
+/// A place in the window by the names on the way to it.
+priv fn body_id(w: Window) -> ui.Id { ui.key("root").child("mid").child(w.body()) }
+priv fn field_id() -> ui.Id { ui.key("root").child("find").child("field") }
+
+priv fn mark_color(tag: str, usual: ui.Color) -> ui.Color {
+    match tag {
+        "deadly" => ui.Color.from_rgb(0xff5a67u32, 1.0)
+        "careful" => ui.Color.from_rgb(0xf0e2a0u32, 1.0)
+        "good" | "have it" => app.look.good()
+        "take it" => app.look.bright()
+        "amulet only" => ui.Color.from_rgb(0x7fc4ffu32, 1.0)
+        "fine" => app.look.dim()
+        _ => usual
+    }
+}
+
+/// The marks as the player reads them.
+priv fn mark_says(tag: str) -> str { match tag { "deadly" => "Danger", "careful" => "Careful", "fine" => "Fine", "good" => "Good", _ => "" } }
+
+// ---------- small parts ----------
+/// One line of text in the middle of its height, cut with … where there is no room.
+priv fn line<M>(mut v: ui.View<M>, key: str, words: str, px: f32, color: ui.Color, w: ui.Sizing, h: f32, bold: bool = false, align: ui.TextAlign = .Left, hot: Option<ui.Color> = .None) {
+    let st = v.style(ui.Style { font: app.look.face(px, bold, align), color: .Some(color), hover_color: hot, inherit_hover: hot.is_some(), text_trim: .Cap })
+    v.text_box(key, words, w, .Fixed(h), st)
+}
+
+/// Words over as many lines as they need.
+priv fn words<M>(mut v: ui.View<M>, key: str, text: str, px: f32, color: ui.Color, wide: f32) {
+    let st = v.style(ui.Style { font: app.look.face(px), color: .Some(color) })
+    v.text_box(key, text, .Fixed(wide), .Hug, st)
+}
+
+priv fn long<M>(mut v: ui.View<M>, text: str, px: f32, bold: bool = false) -> f32 { v.measure_text(text, app.look.face(px, bold)) }
+
+/// A tip for what was drawn last: its name, and in a second line more about it.
+priv fn hint<M>(mut v: ui.View<M>, mut tip: str, words: str) -> bool {
+    let on = v.is_hovered(v.last_id())
+    if on && !words.is_empty() { tip = "$words" }
+    on
+}
+
+/// A small sign that can be clicked; without a message it only says something.
+priv fn chip<M>(mut v: ui.View<M>, key: str, words: str, px: f32, ink: ui.Color, edge: Option<ui.Color>, wide: f32, move msg: Option<M>) {
+    let border = edge ?? if ink == app.look.bright() { app.look.blood() } else { app.look.tile_edge() }
+    let clicks = msg.is_some()
+    let st = v.style(ui.Style {
+        font: app.look.face(px, false, .Center), color: .Some(ink), hover_color: .Some(ink), pressed_color: .Some(ink), text_trim: .Cap, radius: 6.0, pad: ui.Insets.xy(7.0, 0.0)
+        bg: .Some(app.look.tile()), hover_bg: .Some(if clicks { app.look.hot() } else { app.look.tile() }), pressed_bg: .Some(if clicks { app.look.pressed() } else { app.look.tile() })
+        border: .Some(border), hover_border: .Some(if clicks { app.look.live() } else { border }), pressed_border: .Some(if clicks { app.look.live() } else { border }), border_w: 1.0
+    })
+    match move msg {
+        .Some(m) => v.button_box(key, words, .Fixed(wide), .Fixed(27.0), st, move m)
+        .None => v.col(key, ui.Box { w: .Fixed(wide), h: .Fixed(27.0), style: st }) { mut v => line(mut v, "t", words, px, ink, .Fill, 27.0, false, .Center) }
+    }
+}
+
+/// A letter that can be clicked, without a ground of its own.
+priv fn letter<M>(mut v: ui.View<M>, key: str, sign: str, px: f32, wide: f32, high: f32, color: ui.Color, move msg: M) {
+    let st = v.style(ui.Style { font: app.look.face(px, px > 18.0, .Center), color: .Some(color), hover_color: .Some(app.look.bright()), bg: .Some(ui.Color.clear()), hover_bg: .Some(app.look.hot()), pressed_bg: .Some(app.look.pressed()), radius: 6.0, text_trim: .Cap, pad: ui.Insets.all(0.0) })
+    v.button_box(key, sign, .Fixed(wide), .Fixed(high), st, move msg)
+}
+
+priv fn ground<M>(mut v: ui.View<M>, clicks: bool) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(app.look.tile()), hover_bg: if clicks { .Some(app.look.hot()) } else { .None }, pressed_bg: if clicks { .Some(app.look.pressed()) } else { .None }, radius: 6.0 })
+}
+
+/// A dark label on a picture.
+priv fn badge<M>(mut v: ui.View<M>, key: str, words: str, ink: ui.Color, px: f32 = 12.0) {
+    let st = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x060608u32, 0.84)), radius: 4.0 })
+    let wide = long(mut v, words, px, true) + 8.0
+    v.col(key, ui.Box { w: .Fixed(wide), h: .Fixed(px * 1.35), style: st }) { mut v => line(mut v, "t", words, px, ink, .Fill, px * 1.35, true, .Center) }
+}
+
+/// A picture, or the first letters while there is none.
+priv fn picture<M>(mut v: ui.View<M>, key: str, name: str, size: f32, pics: Pictures) {
+    if pics.get(name, size) is .Some(id) { v.image(key, ui.Size.new(size, size), id); return }
+    let short = ""
+    let n: u64 = 0
+    for w in name.split(" ") { if n < 3 && !w.is_empty() { short.push(w[0..std.text.decode_char(w, 0).len]); n += 1 } }
+    v.col(key, ui.Box { w: .Fixed(size), h: .Fixed(size) }) { mut v => line(mut v, "t", if pics.waits(name) { "" } else { short }, size * 0.36, app.look.soft(), .Fill, size, true, .Center) }
+}
+
+/// The picture of an item, or one of the drawn signs, in a square of this size.
+priv fn face<M>(mut v: ui.View<M>, key: str, what: str, size: f32, color: ui.Color, pics: Pictures) {
+    if what.is_empty() { v.spacer(key, .Fixed(size), .Fixed(size)); return }
+    if is_sign(what) { sign(mut v, key, what, size, size, size * 0.432, color) } else { picture(mut v, key, what, size, pics) }
+}
+
+/// Greater and Perfect orbs have the picture of the plain one.
+priv fn rank(name: str) -> str { if !name.contains("Orb") { "" } else if name.starts_with("Greater ") { "II" } else if name.starts_with("Perfect ") { "III" } else { "" } }
+
+// ---------- the drawn signs, each in a field from -1 to 1 ----------
+pub fn is_sign(what: str) -> bool {
+    match what {
+        "Now" | "Endgame" | "Mechanics" | "Trials" | "Craft" | "Character" | "compass" | "skull" | "plus" | "shield" | "warn" | "find" | "close" | "book" | "gem" | "node" | "stone" | "coin" | "dot" | "person" => true
+        _ => false
+    }
+}
+
+/// r: how long 1 is.
+priv fn sign<M>(mut v: ui.View<M>, key: str, kind: str, wide: f32, high: f32, r: f32, color: ui.Color) {
+    v.canvas(key, ui.Size.new(wide, high)) { mut c, _t => strokes(mut c, kind, wide / 2.0, high / 2.0, r, color) }
+}
+
+/// The pen for one sign.
+@derive(Copy) priv struct Pen { x: f32, y: f32, r: f32, st: ui.canvas.StrokeStyle }
+
+priv fn Pen.at(p: Pen, x: f32, y: f32) -> ui.canvas.Pt { ui.canvas.Pt.new(p.x + x * p.r, p.y + y * p.r) }
+priv fn Pen.lines(p: Pen, mut c: ui.canvas.Ctx, points: [(f32, f32)]) { for i in 1..points.len { c.line(p.at(points[i - 1].0, points[i - 1].1), p.at(points[i].0, points[i].1), p.st) } }
+priv fn Pen.ring(p: Pen, mut c: ui.canvas.Ctx, x: f32, y: f32, size: f32) { c.arc(p.at(x, y), size * p.r, 0.0, 6.2831855, p.st) }
+/// A filled circle.
+priv fn Pen.spot(p: Pen, mut c: ui.canvas.Ctx, x: f32, y: f32, size: f32) { c.arc(p.at(x, y), size * p.r / 2.0, 0.0, 6.2831855, ui.canvas.StrokeStyle { width: size * p.r, ..p.st }) }
+priv fn Pen.curve(p: Pen, mut c: ui.canvas.Ctx, a: (f32, f32), b: (f32, f32), d: (f32, f32), e: (f32, f32)) { c.cubic_bezier(p.at(a.0, a.1), p.at(b.0, b.1), p.at(d.0, d.1), p.at(e.0, e.1), p.st) }
+
+priv fn strokes(mut c: ui.canvas.Ctx, kind: str, x: f32, y: f32, r: f32, color: ui.Color) {
+    let p = Pen { x, y, r, st: ui.canvas.StrokeStyle { width: r * 0.2, ink: color, caps: ui.CAP_ROUND } }
+    match kind {
+        "Now" => {
+            p.curve(mut c, (0.0, 1.1), (-0.35, 0.55), (-0.8, 0.2), (-0.8, -0.3))
+            c.arc(p.at(0.0, -0.3), 0.8 * r, 3.1415927, 6.2831855, p.st)
+            p.curve(mut c, (0.8, -0.3), (0.8, 0.2), (0.35, 0.55), (0.0, 1.1))
+            p.spot(mut c, 0.0, -0.3, 0.2)
+        }
+        "Endgame" | "compass" => {
+            p.ring(mut c, 0.0, 0.0, 1.0)
+            let sharp = ui.engine.TRI_SHARP_CA
+            c.tri_solid(p.at(0.5, -0.5), p.at(0.17, 0.17), p.at(-0.17, -0.17), color, sharp)
+            c.tri_solid(p.at(-0.5, 0.5), p.at(-0.17, -0.17), p.at(0.17, 0.17), color, sharp)
+        }
+        "Mechanics" => {
+            for k in 0..3u64 {
+                let from_ = -(40.0 + 120.0 * k.to_f32()) * 0.017453292
+                c.arc(p.at(0.0, 0.0), (1.05 - k.to_f32() * 0.36) * r, from_ - 235.0 * 0.017453292, from_, p.st)
+            }
+        }
+        "Trials" => {
+            p.lines(mut c, [(-0.75, -1.0), (0.75, -1.0)])
+            p.lines(mut c, [(-0.75, 1.0), (0.75, 1.0)])
+            p.lines(mut c, [(-0.55, -1.0), (-0.55, -0.6), (0.55, 0.6), (0.55, 1.0)])
+            p.lines(mut c, [(0.55, -1.0), (0.55, -0.6), (-0.55, 0.6), (-0.55, 1.0)])
+        }
+        "Craft" => p.lines(mut c, [(-1.0, -0.55), (1.0, -0.55), (0.6, 0.02), (0.25, 0.08), (0.42, 0.75), (-0.42, 0.75), (-0.25, 0.08), (-0.6, 0.0), (-1.0, -0.55)])
+        "Character" | "person" => {
+            p.ring(mut c, 0.0, -0.52, 0.45)
+            p.curve(mut c, (-0.9, 1.0), (-0.85, 0.1), (0.85, 0.1), (0.9, 1.0))
+        }
+        "skull" => {
+            p.lines(mut c, [(0.45, 0.55), (0.45, 1.0), (-0.45, 1.0), (-0.45, 0.55)])
+            p.curve(mut c, (-0.45, 0.55), (-1.25, 0.2), (-1.05, -1.05), (0.0, -1.05))
+            p.curve(mut c, (0.0, -1.05), (1.05, -1.05), (1.25, 0.2), (0.45, 0.55))
+            p.spot(mut c, -0.38, -0.12, 0.2)
+            p.spot(mut c, 0.38, -0.12, 0.2)
+        }
+        "plus" => {
+            p.ring(mut c, 0.0, 0.0, 1.0)
+            p.lines(mut c, [(-0.45, 0.0), (0.45, 0.0)])
+            p.lines(mut c, [(0.0, -0.45), (0.0, 0.45)])
+        }
+        "shield" => {
+            p.curve(mut c, (0.0, -1.05), (0.4, -0.8), (0.7, -0.75), (0.9, -0.75))
+            p.curve(mut c, (0.9, -0.75), (0.95, 0.2), (0.6, 0.8), (0.0, 1.1))
+            p.curve(mut c, (0.0, 1.1), (-0.6, 0.8), (-0.95, 0.2), (-0.9, -0.75))
+            p.curve(mut c, (-0.9, -0.75), (-0.7, -0.75), (-0.4, -0.8), (0.0, -1.05))
+        }
+        "warn" => {
+            p.lines(mut c, [(0.0, -0.95), (1.05, 0.85), (-1.05, 0.85), (0.0, -0.95)])
+            p.lines(mut c, [(0.0, -0.3), (0.0, 0.22)])
+            p.spot(mut c, 0.0, 0.53, 0.12)
+        }
+        "find" => {
+            p.ring(mut c, -0.2, -0.2, 0.7)
+            p.lines(mut c, [(0.32, 0.32), (0.95, 0.95)])
+        }
+        "close" => {
+            p.lines(mut c, [(-0.65, -0.65), (0.65, 0.65)])
+            p.lines(mut c, [(0.65, -0.65), (-0.65, 0.65)])
+        }
+        "book" => {
+            p.lines(mut c, [(0.0, -0.65), (-1.0, -0.85), (-1.0, 0.65), (0.0, 0.85), (1.0, 0.65), (1.0, -0.85), (0.0, -0.65)])
+            p.lines(mut c, [(0.0, -0.65), (0.0, 0.85)])
+        }
+        "gem" => {
+            p.lines(mut c, [(-0.55, -0.8), (0.55, -0.8), (1.0, -0.2), (0.0, 0.95), (-1.0, -0.2), (-0.55, -0.8)])
+            p.lines(mut c, [(-1.0, -0.2), (1.0, -0.2)])
+            p.lines(mut c, [(-0.35, -0.2), (0.0, 0.95), (0.35, -0.2)])
+        }
+        "node" => {
+            p.ring(mut c, 0.0, 0.0, 0.55)
+            for d in [(0.0f32, -1.0f32), (1.0, 0.0), (0.0, 1.0), (-1.0, 0.0)] { p.lines(mut c, [(d.0 * 0.6, d.1 * 0.6), d]) }
+            p.spot(mut c, 0.0, 0.0, 0.14)
+        }
+        "stone" => {
+            p.lines(mut c, [(0.0, -1.05), (0.8, -0.55), (0.8, 0.55), (0.0, 1.05), (-0.8, 0.55), (-0.8, -0.55), (0.0, -1.05)])
+            p.lines(mut c, [(0.0, -0.5), (0.38, 0.0), (0.0, 0.5), (-0.38, 0.0), (0.0, -0.5)])
+        }
+        "coin" => {
+            p.ring(mut c, 0.0, 0.0, 1.0)
+            p.ring(mut c, 0.0, 0.0, 0.5)
+        }
+        _ => {
+            let sharp = ui.engine.TRI_SHARP_CA
+            c.tri_solid(p.at(-0.42, 0.0), p.at(0.0, -0.42), p.at(0.42, 0.0), color, sharp)
+            c.tri_solid(p.at(-0.42, 0.0), p.at(0.0, 0.42), p.at(0.42, 0.0), color, sharp)
+        }
+    }
+}
+
+// ---------- the window ----------
+/// say: turns what was clicked into a message of the program.
+pub fn Window.draw<M>(w: Window, shop: app.shop.Shop, say: fn(Msg) -> M, mut v: ui.View<M>) {
+    let k = Known { w, shop }
+    let tip = ""
+    let root = app.look.window(mut v)
+    v.col("root", ui.Box { h: .Fill, style: root }) { mut v =>
+        head(w, say, mut v, mut tip)
+        finder(w, say, mut v)
+        tabs(w, say, mut v)
+        v.col("over", ui.Box { h: .Fixed(1.0), pad: ui.Insets.xy(SIDE, 0.0) }) { mut v => app.look.rule(mut v, "r") }
+        v.spacer("gap", .Fill, .Fixed(6.0))
+        topics(w, say, mut v)
+        parts(w, say, mut v)
+        v.stack("mid", ui.Box { h: .Fill }) { mut v =>
+            contents(k, say, mut v, mut tip)
+            if w.top() > 1.0 {                              // there is more above
+                v.col("above", ui.Box { h: .Fixed(1.0), pad: ui.Insets { left: SIDE, right: WIDE - SIDE - ROOM } }) { mut v => app.look.rule(mut v, "r") }
+            }
+            if w.most > 0.0 { bar(w, say, mut v) }
+        }
+        v.col("under", ui.Box { h: .Fixed(1.0), pad: ui.Insets.xy(SIDE, 0.0) }) { mut v => app.look.rule(mut v, "r") }
+        foot(w, say, mut v, tip)
+        v.key(.Escape, ui.Mods {}, say(.Escape))
+        v.key(.Char { ch: 'f' }, ui.Mods { cmd: true }, say(.Type))
+        v.key(.Left, ui.Mods { opt: true }, say(.Back))
+        v.key(.Char { ch: 'g' }, ui.Mods { cmd: true, opt: true }, say(.Close))
+        v.key(.Char { ch: 'f' }, ui.Mods { cmd: true, opt: true }, say(.Type))
+    }
+    v.on_drag { e => .Some(say(.Drag { phase: app.phase(e.kind) })) }
+}
+
+/// Where the player is or what is shown.
+priv fn head<M>(w: Window, say: fn(Msg) -> M, mut v: ui.View<M>, mut tip: str) {
+    v.row("head", ui.Box { h: .Fixed(46.0), align: .Center, pad: ui.Insets { left: if w.back.is_empty() { 14.0 } else { 6.0 }, right: 6.0 } }) { mut v =>
+        if !w.back.is_empty() {
+            letter(mut v, "back", "‹", 22.0, 28.0, 32.0, app.look.soft(), say(.Back))
+            let to = w.back[w.back.len() - 1]
+            let _ = hint(mut v, mut tip, "Back to ${if to.searching { "the search" } else if to.page.is_empty() { "Now" } else { match w.page_of(to.page) { .Some(p) => p.title.clone(), .None => "the page before" } }}")
+        }
+        let room = WIDE - 60.0 - (if w.back.is_empty() { 0.0f32 } else { 20.0 })
+        let text = "You are in ${w.strip} now: show"
+        let strip = if w.strip.is_empty() { 0.0 } else { std.num.min<f32>(long(mut v, text, 12.5) + 20.0, room - 118.0) }
+        if strip > 0.0 { room -= strip + 8.0 }
+        let title = std.num.min<f32>(long(mut v, w.title, 18.0, true) + 3.0, room)
+        line(mut v, "title", w.title, 18.0, app.look.bright(), .Fixed(title), 34.0, true)
+        if !w.about.is_empty() && room - title > 60.0 {
+            v.spacer("s", .Fixed(9.0), .Fixed(1.0))
+            line(mut v, "about", w.about, 12.5, app.look.dim(), .Fill, 32.0)
+        } else { v.space() }
+        if strip > 0.0 {
+            chip(mut v, "strip", text, 12.5, app.look.bright(), .Some(app.look.live()), strip, .Some(say(.Now)))
+            let _ = hint(mut v, mut tip, "You are in ${w.strip} now. Click to see what helps there.")
+            v.spacer("e", .Fixed(8.0), .Fixed(1.0))
+        }
+        letter(mut v, "close", "✕", 15.0, 31.0, 31.0, app.look.soft(), say(.Close))
+        let _ = hint(mut v, mut tip, "Close")
+    }
+}
+
+priv fn finder<M>(w: Window, say: fn(Msg) -> M, mut v: ui.View<M>) {
+    v.stack("find", ui.Box { h: .Fixed(38.0), pad: ui.Insets.xy(SIDE, 0.0) }) { mut v =>
+        let st = v.style(ui.Style {
+            bg: .Some(app.look.tile()), hover_bg: .Some(app.look.tile()), pressed_bg: .Some(app.look.tile()), border: .Some(app.look.tile_edge()), hover_border: .Some(app.look.tile_edge()), pressed_border: .Some(app.look.live()), border_w: 1.0
+            radius: 6.0, font: app.look.face(15.0), color: if w.field.value.is_empty() { .Some(app.look.dim()) } else { .Some(app.look.text()) }, caret_ink: .Some(app.look.bright()), pad: ui.Insets { left: 41.0, right: 38.0 }
+        })
+        v.text_field("field", "Search: an item, a boss, a modifier, a word …", w.field, ui.FieldSpec { h: .Fixed(33.0), style: st }) { move change => say(.Edit { e: Edit.from_change(move change) }) }
+        v.on_key(.Enter, ui.Mods {}, say(.First))
+        v.on_input_masked(ui.InputMask.of(.Focus)) { move _ev => .Send(say(.Press)) }
+        sign(mut v, "sign", "find", 33.0, 33.0, 5.6, app.look.soft())
+        if !w.field.value.is_empty() {
+            v.row("right", ui.Box { h: .Fixed(33.0), align: .Center, justify: .End, pad: ui.Insets { left: WIDE - 2.0 * SIDE - 34.0 } }) { mut v => letter(mut v, "clear", "✕", 12.0, 27.0, 25.0, app.look.soft(), say(.Clear)) }
+        }
+    }
+}
+
+/// The tabs: a sign and a word.
+priv fn tabs<M>(w: Window, say: fn(Msg) -> M, mut v: ui.View<M>) {
+    let wide = (WIDE - 16.0) / book.TABS.len.to_f32()
+    let on_page = if w.page.is_empty() { true } else { match w.page_of(w.page) { .Some(p) => p.group == w.tab, .None => false } }
+    v.row("tabs", ui.Box { h: .Fixed(46.0), pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+        for i in 0..book.TABS.len {
+            let tab = book.TABS[i]
+            let on = tab == w.tab && !w.searching && on_page
+            let hot = v.is_hovered(v.scope_id().index(i))
+            let color = if on { app.look.bright() } else if hot { app.look.text() } else { app.look.dim() }
+            v.col_ix(i, ui.Box { w: .Fixed(wide), h: .Fill, align: .Center }) { mut v =>
+                v.on_click(say(.Tab { name: "$tab" }))
+                sign(mut v, "s", tab, 32.0, 27.0, 8.4, if on { app.look.live() } else { color })
+                line(mut v, "t", tab, 12.5, color, .Fill, 16.0, true, .Center)
+                v.space()
+                let st = v.style(ui.Style { bg: .Some(if on { app.look.live() } else { ui.Color.clear() }), radius: 1.0 })
+                v.rect("u", ui.Box { w: .Fixed(wide - 16.0), h: .Fixed(2.0), style: st })
+            }
+        }
+    }
+}
+
+/// The topics of the tab, as chips with pictures.
+priv fn topics<M>(w: Window, say: fn(Msg) -> M, mut v: ui.View<M>) {
+    if w.searching || w.page.is_empty() { return }
+    let .Some(now) = w.page_of(w.page) else { return }
+    if now.group != w.tab { return }
+    let ids = w.sheet.topics(w.tab)
+    let wide: Vec<f32> = []
+    for id in ids { wide.push(match w.page_of(id) { .Some(p) => long(mut v, p.title, 13.0) + 40.0, .None => 0.0 }) }
+    let starts = app.cost.rows_of(wide, WIDE - 2.0 * SIDE, 5.0)
+    v.col("topics", ui.Box { pad: ui.Insets { left: SIDE, bottom: 6.0 }, gap: 4.0 }) { mut v =>
+        for r in 0..starts.len() {
+            v.row_ix(r, ui.Box { h: .Fixed(28.0), gap: 5.0 }) { mut v =>
+                for i in starts[r]..if r + 1 < starts.len() { starts[r + 1] } else { ids.len() } {
+                    let .Some(p) = w.page_of(ids[i]) else { continue }
+                    let on = p.id == w.page
+                    let ink = if on { app.look.bright() } else { app.look.text() }
+                    let st = v.style(ui.Style { bg: .Some(if on { app.look.pressed() } else { app.look.tile() }), hover_bg: .Some(if on { app.look.pressed() } else { app.look.hot() }), pressed_bg: .Some(app.look.pressed()), border: .Some(if on { app.look.live() } else { app.look.tile_edge() }), hover_border: .Some(app.look.live()), border_w: if on { 1.4 } else { 1.0 }, radius: 6.0 })
+                    v.row_ix(i, ui.Box { w: .Fixed(wide[i]), h: .Fixed(28.0), align: .Center, gap: 6.0, pad: ui.Insets { left: 7.0 }, style: st }) { mut v =>
+                        v.on_click(say(.Go { to: p.id.clone() }))
+                        face(mut v, "f", p.pic, 20.0, if on { app.look.bright() } else { app.look.soft() }, w.pics)
+                        line(mut v, "t", p.title, 13.0, ink, .Fill, 28.0)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The parts of the page, as words with a line under the one that is shown.
+priv fn parts<M>(w: Window, say: fn(Msg) -> M, mut v: ui.View<M>) {
+    if w.partly.is_empty() { return }
+    let .Some(p) = w.page_of(w.partly) else { return }
+    if p.parts.len() < 2 { return }
+    let now = w.part_of(w.partly)
+    v.row("parts", ui.Box { h: .Fixed(29.0), pad: ui.Insets { left: SIDE } }) { mut v =>
+        for i in 0..p.parts.len() {
+            let on = i == now
+            let wide = long(mut v, p.parts[i].title, 13.0, true) + 18.0
+            v.col_ix(i, ui.Box { w: .Fixed(wide), h: .Fixed(26.0), align: .Center }) { mut v =>
+                v.on_click(say(.Part { at: i }))
+                line(mut v, "t", p.parts[i].title, 13.0, if on { app.look.bright() } else { app.look.dim() }, .Fill, 24.0, true, .Center, .Some(if on { app.look.bright() } else { app.look.text() }))
+                let st = v.style(ui.Style { bg: .Some(if on { app.look.live() } else { ui.Color.clear() }), radius: 1.0 })
+                v.rect("u", ui.Box { w: .Fixed(wide - 18.0), h: .Fixed(1.6), style: st })
+            }
+        }
+    }
+}
+
+/// The bar beside the contents, to see where one is and to pull.
+priv fn bar<M>(w: Window, say: fn(Msg) -> M, mut v: ui.View<M>) {
+    let (at, tall) = w.bar(w.seen - 8.0)
+    let hot = v.is_hovered(v.scope_id().child("bar"))
+    let st = v.style(ui.Style { bg: .Some(if w.hold { app.look.live() } else if hot { app.look.blood() } else { app.look.tile_edge() }), radius: 2.0 })
+    v.row("side", ui.Box { h: .Fill, justify: .End, pad: ui.Insets { left: WIDE - 16.0 } }) { mut v =>
+        v.col("bar", ui.Box { w: .Fixed(14.0), h: .Fill, pad: ui.Insets { left: 4.0, top: 4.0 + at } }) { mut v => v.rect("thumb", ui.Box { w: .Fixed(4.0), h: .Fixed(tall), style: st }) }
+        v.on_input_masked(ui.InputMask.of(.Down).with(.Move).with(.Up).with(.Cancel)) { move ev =>
+            match ev.kind {
+                .Down { button: .Left, .. } => .Send(say(.Bar { at: .Some(ui.clamp01(ev.y / std.num.max<f32>(1.0, ev.rect.h))) }))
+                .Move => if w.hold { .Send(say(.Bar { at: .Some(ui.clamp01(ev.y / std.num.max<f32>(1.0, ev.rect.h))) })) } else { .Pass }
+                .Up { .. } | .Cancel => .Send(say(.Bar { at: .None }))
+                _ => .Pass
+            }
+        }
+    }
+}
+
+/// What the mouse points at, or how fresh all this is.
+priv fn foot<M>(w: Window, say: fn(Msg) -> M, mut v: ui.View<M>, tip: str) {
+    v.row("foot", ui.Box { h: .Fixed(FOOT - 1.0), align: .Center, gap: 8.0, pad: ui.Insets { left: 16.0, right: 14.0 } }) { mut v =>
+        let help = v.is_hovered(v.scope_id().child("help"))
+        let says = if help { "Keys and tips\nWhat the overlay can do, and the keys for it" } else { tip }
+        let quiet = says.is_empty()
+        let cut = (if quiet { w.foot } else { says }).split("\n")
+        v.col("words", ui.Box { h: .Fill, justify: .Center }) { mut v =>
+            if quiet {
+                for i in 0..cut.len() { line(mut v, "q$i", cut[i], 12.0, if w.foot_warn { app.look.warn() } else { app.look.dim() }, .Fill, 17.0) }
+            } else if cut.len() == 1 { line(mut v, "one", cut[0], 13.0, app.look.soft(), .Fill, 20.0) }
+            else {
+                line(mut v, "name", cut[0], 13.0, app.look.text(), .Fill, 18.0, true)
+                let more: Vec<str> = [cut[i].clone() for i in 1..cut.len()]
+                line(mut v, "more", std.text.join(more, " · "), 12.5, app.look.soft(), .Fill, 17.0)
+            }
+        }
+        let st = v.style(ui.Style { font: app.look.face(13.0, true, .Center), color: .Some(app.look.soft()), hover_color: .Some(app.look.bright()), bg: .Some(app.look.tile()), hover_bg: .Some(app.look.hot()), pressed_bg: .Some(app.look.pressed()), border: .Some(app.look.tile_edge()), hover_border: .Some(app.look.live()), border_w: 1.0, corners: .Circle, text_trim: .Cap, pad: ui.Insets.all(0.0) })
+        v.button_box("help", "?", .Fixed(22.0), .Fixed(22.0), st, say(.Help))
+    }
+}
+
+// ---------- the contents ----------
+/// The lines near what is seen: (number, how much room above it is empty), and what is empty after the last one.
+priv fn near(w: Window) -> (Vec<(u64, f32)>, f32) {
+    let (from_, until) = (w.top() - AHEAD, w.top() + w.seen + AHEAD)
+    let out: Vec<(u64, f32)> = []
+    let y: f32 = 6.0
+    let empty: f32 = 0.0
+    for i in 0..w.lines.len() {
+        let (tall, sure) = w.talls[i]
+        if sure && (y + tall < from_ || y > until) { empty += tall } else {
+            out.push((i, empty))
+            empty = 0.0
+        }
+        y += tall
+    }
+    (out, empty)
+}
+
+priv fn contents<M>(k: Known, say: fn(Msg) -> M, mut v: ui.View<M>, mut tip: str) {
+    let w = k.w
+    let (some, after) = near(w)
+    v.scroll(w.body(), ui.Box { h: .Fill, pad: ui.Insets { left: SIDE, top: 6.0, right: WIDE - SIDE - ROOM, bottom: 8.0 } }) { mut v =>
+        for s in some {
+            if s.1 > 0.0 { v.col_at("skip", s.0, ui.Box { h: .Fixed(s.1) }) { mut _v => () } }
+            let g = v.open_col_at("line", s.0, ui.Box {})
+            one_line(k, w.lines[s.0], say, mut v, mut tip)
+            v.end(move g)
+        }
+        if after > 0.0 { v.spacer("after", .Fill, .Fixed(after)) }
+    }
+}
+
+priv fn one_line<M>(k: Known, l: Line, say: fn(Msg) -> M, mut v: ui.View<M>, mut tip: str) {
+    let w = k.w
+    match l {
+        .Heading { block, first } => heading(w.blocks[block].rows[0], first, mut v)
+        .More { block, many } => {
+            let st = v.style(ui.Style { font: app.look.face(13.0, false, .Center), color: .Some(app.look.soft()), hover_color: .Some(app.look.bright()), bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.clear()), pressed_bg: .Some(ui.Color.clear()), text_trim: .Cap })
+            v.button_box("more", "${app.shop.grouped(many.to_i64())} more", .Fill, .Fixed(28.0), st, say(.Open { key: w.key(w.blocks[block].rows[0]) }))
+            v.spacer("gap", .Fill, .Fixed(6.0))
+        }
+        .Row { block } => row(k, w.blocks[block].rows[0], say, mut v, mut tip)
+        .Topics { block, from_, until } => ways(w, w.blocks[block].rows.view_of()[from_..until], say, mut v, mut tip)
+        .Pics { block, from_, until } => pictures(k, w.blocks[block].rows.view_of()[from_..until], ROOM, 0, "", say, mut v, mut tip)
+        .Detail { block, row: r } => detail(k, w.blocks[block].rows[r], ROOM, say, mut v, mut tip)
+        .Chips { block } => chips(k, w.blocks[block].rows, say, mut v, mut tip)
+        .Card { block } => {
+            let boss = w.blocks[block].rows[0]
+            v.row("name", ui.Box { h: .Fixed(40.0), align: .Center, gap: 12.0, pad: ui.Insets { left: 4.0, bottom: 4.0 } }) { mut v =>
+                sign(mut v, "s", "skull", 26.0, 26.0, 10.4, app.look.live())
+                line(mut v, "t", boss.title, 19.0, app.look.bright(), .Fill, 34.0, true)
+            }
+            about_boss(k, boss, ROOM, say, mut v, mut tip)
+        }
+    }
+}
+
+priv fn heading<M>(r: book.Row, first: bool, mut v: ui.View<M>) {
+    if !first { v.col("line", ui.Box { h: .Fixed(8.0), justify: .Center }) { mut v => app.look.rule(mut v, "r") } }
+    let at = if r.few > 0 { r.title.len() } else { r.title.find(": ") ?? r.title.len() }
+    let more = if at < r.title.len() { r.title[at + 2..r.title.len()] } else { "" }
+    v.row("head", ui.Box { h: .Fixed(if first { 28.0 } else { 26.0 }), align: .Center, gap: 9.0, pad: ui.Insets.xy(2.0, 0.0) }) { mut v =>
+        line(mut v, "name", r.title[0..at], 13.5, app.look.bright(), .Hug, 22.0, true)
+        line(mut v, "more", more, 12.5, app.look.dim(), .Fill, 22.0)
+        if !r.value.is_empty() { line(mut v, "value", r.value, 12.5, app.look.dim(), .Hug, 22.0) }
+    }
+}
+
+/// Pages to go to, two beside each other.
+priv fn ways<M>(w: Window, rows: [book.Row], say: fn(Msg) -> M, mut v: ui.View<M>, mut tip: str) {
+    v.row("ways", ui.Box { h: .Fixed(51.0), gap: 5.0 }) { mut v =>
+        for i in 0..rows.len {
+            let r = rows[i]
+            let st = ground(mut v, true)
+            if v.is_hovered(v.scope_id().index(i)) { tip = "${r.title}\n${r.text}" }
+            v.row_ix(i, ui.Box { w: .Fixed((ROOM - 5.0) / 2.0), h: .Fixed(46.0), align: .Center, gap: 9.0, pad: ui.Insets { left: 7.0, right: 6.0 }, style: st }) { mut v =>
+                v.on_click(say(.Go { to: r.go.clone() }))
+                face(mut v, "f", r.pic, 32.0, app.look.soft(), w.pics)
+                v.col("words", ui.Box {}) { mut v =>
+                    line(mut v, "t", r.title, 14.5, app.look.text(), .Fill, 20.0)
+                    line(mut v, "a", r.text, 12.5, app.look.dim(), .Fill, 17.0)
+                }
+            }
+        }
+    }
+}
+
+/// Chips in lines that fit; what one of them opens stands under its line.
+priv fn chips<M>(k: Known, rows: Vec<book.Row>, say: fn(Msg) -> M, mut v: ui.View<M>, mut tip: str) {
+    let w = k.w
+    let wide: Vec<f32> = []
+    for r in rows { wide.push(long(mut v, if r.short.is_empty() { r.title } else { r.short }, 13.0) + 20.0) }
+    let starts = app.cost.rows_of(wide, ROOM, 6.0)
+    v.spacer("top", .Fill, .Fixed(3.0))
+    for n in 0..starts.len() {
+        let end = if n + 1 < starts.len() { starts[n + 1] } else { rows.len() }
+        v.row_at("chips", n, ui.Box { h: .Fixed(32.0), gap: 6.0 }) { mut v =>
+            for i in starts[n]..end {
+                let r = rows[i]
+                let key = w.key(r)
+                let on = w.opened.contains(key)
+                let edge: Option<ui.Color> = if on || r.tag == "deadly" { .Some(app.look.live()) } else { .None }
+                let quiet = r.copy.is_empty() && r.sign == "find"
+                let done = w.done == key
+                let ink = if done { app.look.good() } else if quiet { app.look.dim() } else if r.tag == "fine" { app.look.text() } else { mark_color(r.tag, app.look.text()) }
+                let msg: Option<M> = if quiet { .None } else if !r.copy.is_empty() { .Some(say(.Copy { key: key.clone(), text: r.copy.clone() })) } else if !r.go.is_empty() { .Some(say(.Go { to: r.go.clone() })) } else { .Some(say(.Open { key: key.clone() })) }
+                chip(mut v, "c$i", if done { "✓ Copied" } else if r.short.is_empty() { r.title } else { r.short }, 13.0, ink, edge, std.num.min<f32>(wide[i], ROOM), move msg)
+                if v.is_hovered(v.last_id()) { tip = "${r.title}\n${book.brief(r.text)}" }
+            }
+        }
+        for i in starts[n]..end { if w.is_open(rows[i]) { let g = v.open_col_at("detail", i, ui.Box {}); detail(k, rows[i], ROOM, say, mut v, mut tip); v.end(move g) } }
+    }
+    v.spacer("low", .Fill, .Fixed(5.0))
+}
+
+priv fn number<M>(mut v: ui.View<M>, key: str, text: str) {
+    let st = v.style(ui.Style { corners: .Circle, border: .Some(app.look.live()), border_w: 1.4 })
+    v.col(key, ui.Box { w: .Fixed(32.0), h: .Fixed(32.0), pad: ui.Insets.all(4.0) }) { mut v =>
+        v.col("ring", ui.Box { w: .Fixed(24.0), h: .Fixed(24.0), style: st }) { mut v => line(mut v, "n", text, 13.0, app.look.bright(), .Fill, 24.0, true, .Center) }
+    }
+}
+
+/// One thing in one or two lines; opened, all there is to say about it.
+priv fn row<M>(k: Known, r: book.Row, say: fn(Msg) -> M, mut v: ui.View<M>, mut tip: str) {
+    let w = k.w
+    if r.title.is_empty() {                                 // only words
+        v.col("words", ui.Box { pad: ui.Insets { left: 2.0, top: 1.0, bottom: 8.0 } }) { mut v => words(mut v, "t", book.unnamed(r.text), 13.0, app.look.dim(), ROOM - 8.0) }
+        return
+    }
+    let key = w.key(r)
+    let second = w.second(r)
+    let on = w.opened.contains(key)
+    let go = leads(r)
+    let open = on && !go
+    let boss = r.is_boss()
+    let title = if !r.mark.is_empty() { r.short.clone() } else { no_number(book.unnamed(r.title)) }
+    let high: f32 = if second.is_empty() { 38.0 } else { 46.0 }
+    let left: f32 = if r.sign == "none" && r.item.is_empty() { 11.0 } else { 48.0 }
+    let price = cost(k.shop, r.item, r.times)
+    let room = ROOM - 8.0 - left
+    let more = !r.item.is_empty() || boss || !r.go.is_empty() || !r.mark.is_empty() || r.text.contains("\n") || !r.pics.is_empty()
+        || long(mut v, title, 14.5) + (if r.value.is_empty() { 24.0 } else { long(mut v, r.value, 12.5) + 40.0 }) > room || long(mut v, second, 12.5) + 24.0 > room
+    let act: Option<Msg> = if go { .Some(.Go { to: r.go.clone() }) } else if !r.copy.is_empty() { .Some(.Copy { key: key.clone(), text: r.copy.clone() }) } else if more { .Some(.Open { key: key.clone() }) } else { .None }
+    // how much the right side takes, for the words of an open row have to end before it
+    let says = if !r.mark.is_empty() || !mark_says(r.tag).is_empty() && r.sign != "warn" { mark_says(r.tag) } else { "" }
+    let tag = if says.is_empty() && !r.tag.is_empty() && mark_says(r.tag).is_empty() { r.tag.clone() } else { "" }
+    let (keys, enough) = if boss { w.keys_on_row(r) } else { ("", false) }
+    let mark = if says.is_empty() { 0.0 } else { std.num.max<f32>(long(mut v, says, 12.5) + 18.0, if r.mark.is_empty() { 0.0 } else { 66.0 }) }
+    let copied = long(mut v, "✓ Copied", 13.0) + 20.0
+    let right = (if r.copy.is_empty() { 20.0f32 } else { copied + 8.0 }) + (if says.is_empty() { 0.0f32 } else { mark + 8.0 }) + (if tag.is_empty() { 0.0f32 } else { long(mut v, tag, 12.5, true) + 8.0 }) + (if keys.is_empty() { 0.0f32 } else { long(mut v, keys, 12.5, enough) + 10.0 })
+        + (if price.is_empty() { 0.0f32 } else { long(mut v, price, 14.0, true) + 11.0 }) + (if r.value.is_empty() { 0.0f32 } else { std.num.min<f32>(long(mut v, r.value, 12.5) + 2.0, ROOM * 0.42) + 9.0 }) + r.pics.len().to_f32() * 28.0
+    let wide = room - right
+    let frame = if open { v.style(ui.Style { bg: .Some(app.look.tile()), border: .Some(app.look.live()), border_w: 1.0, radius: 6.0 }) } else { ui.StyleId.none() }
+    let under = if open { ui.StyleId.none() } else { ground(mut v, act.is_some()) }
+    let what = w.face(r)
+    let all = v.open_stack("row", ui.Box { style: frame, min_h: high })
+    // of an open row only the first line closes it: under the words lies a place to click of its height
+    let hot = v.is_hovered(v.scope_id().child("hit"))
+    if open { v.rect("hit", ui.Box { h: .Fixed(high) }); if act is .Some(a) { v.on_click(say(a.clone())) } }
+    v.col("in", ui.Box {}) { mut v =>
+        let first = v.open_row("first", ui.Box { align: .Start, style: under })
+        // a click belongs to what was opened or closed last, so it has to come before all that is inside
+        if !open { if act is .Some(a) { v.on_click(say(a.clone())) } }
+        if left > 40.0 {
+            v.stack("face", ui.Box { w: .Fixed(left), h: .Fixed(high), pad: ui.Insets { left: 7.0, top: (high - 32.0) / 2.0 } }) { mut v =>
+                if what.starts_with("#") { number(mut v, "n", what[1..what.len()]) }
+                else {
+                    let color = if what == "warn" { mark_color(r.tag, app.look.soft()) } else if what == "plus" && r.tag != "take it" { app.look.good() } else if what == "dot" { app.look.live() } else { app.look.soft() }
+                    if is_sign(what) { sign(mut v, "f", what, 32.0, 32.0, 9.5, color) } else { picture(mut v, "f", what, 32.0, w.pics) }
+                    if !rank(what).is_empty() { badge(mut v, "rank", rank(what), app.look.bright(), 11.0) }
+                }
+            }
+        } else { v.spacer("face", .Fixed(left), .Fixed(high)) }
+        let unfold = open && !boss
+        v.col("words", ui.Box { w: .Fixed(wide), pad: ui.Insets { top: if second.is_empty() && !unfold { 0.0 } else { 4.0 } } }) { mut v =>
+            if unfold && long(mut v, title, 14.5) > wide { words(mut v, "t", title, 14.5, app.look.text(), wide) } else { line(mut v, "t", title, 14.5, app.look.text(), .Fill, if second.is_empty() && !unfold { 38.0 } else { 20.0 }) }
+            if unfold { v.spacer("s", .Fill, .Fixed(2.0)); about(k, r, wide, say, mut v, mut tip) } else if !second.is_empty() { line(mut v, "s", second, 12.5, app.look.dim(), .Fill, 17.0) }
+        }
+        v.row("right", ui.Box { w: .Fixed(right), h: .Fixed(high), align: .Center, justify: .End }) { mut v =>
+            for i in 0..r.pics.len() {
+                picture(mut v, "p$i", r.pics[i], 25.0, w.pics)
+                v.spacer("g$i", .Fixed(3.0), .Fixed(1.0))
+            }
+            if !r.value.is_empty() {
+                v.spacer("gv", .Fixed(9.0), .Fixed(1.0))
+                line(mut v, "value", r.value, 12.5, app.look.dim(), .Fixed(std.num.min<f32>(long(mut v, r.value, 12.5) + 2.0, ROOM * 0.42)), high, false, .Right)
+            }
+            if !price.is_empty() {
+                v.spacer("gp", .Fixed(9.0), .Fixed(1.0))
+                line(mut v, "price", price, 14.0, app.look.bright(), .Hug, high, true, .Right)
+            }
+            if !keys.is_empty() {
+                v.spacer("gk", .Fixed(8.0), .Fixed(1.0))
+                line(mut v, "keys", keys, 12.5, if enough { app.look.good() } else { app.look.dim() }, .Hug, high, enough, .Right)
+            }
+            if !tag.is_empty() {
+                v.spacer("gt", .Fixed(8.0), .Fixed(1.0))
+                line(mut v, "tag", tag, 12.5, mark_color(tag, app.look.dim()), .Hug, high, true, .Right)
+            }
+            if !says.is_empty() {
+                let color = if r.tag == "fine" { app.look.soft() } else { mark_color(r.tag, app.look.text()) }
+                let msg: Option<M> = if !r.mark.is_empty() { .Some(say(.Mark { mod: r.mark.clone() })) } else { match act { .Some(a) => .Some(say(a.clone())), .None => .None } }
+                v.spacer("gm", .Fixed(8.0), .Fixed(1.0))
+                chip(mut v, "mark", says, 12.5, color, if r.tag == "deadly" { .Some(app.look.live()) } else { .None }, mark, move msg)
+                if !r.mark.is_empty() { let _ = hint(mut v, mut tip, "How this modifier feels to your character. Click to change it: Danger, Good, Fine, Careful.") }
+            }
+            if !r.copy.is_empty() {
+                let done = w.done == key
+                v.spacer("gc", .Fixed(8.0), .Fixed(1.0))
+                chip(mut v, "copy", if done { "✓ Copied" } else { "Copy" }, 13.0, if done { app.look.good() } else { app.look.bright() }, .None, copied, .Some(say(.Copy { key: key.clone(), text: r.copy.clone() })))
+                let _ = hint(mut v, mut tip, r.copy)
+            } else {
+                v.spacer("end", .Fixed(6.0), .Fixed(1.0))
+                line(mut v, "arrow", if go { "›" } else if !more { "" } else if on { "▴" } else { "▾" }, if go { 16.0 } else { 14.0 }, if hot { app.look.bright() } else { app.look.dim() }, .Fixed(14.0), high, false, .Center, .Some(app.look.bright()))
+            }
+        }
+        v.end(move first)
+        if open && boss { v.col("boss", ui.Box { pad: ui.Insets { left: 7.0, top: 2.0, right: 7.0, bottom: 5.0 } }) { mut v => about_boss(k, r, ROOM - 14.0, say, mut v, mut tip) } }
+    }
+    v.end(move all)
+    v.spacer("gap", .Fill, .Fixed(3.0))
+}
+
+/// "3. Mend it" -> "Mend it": the number stands in front, in a ring.
+priv fn no_number(title: str) -> str {
+    let n: u64 = 0
+    while n < title.len() && title.byte(n) >= '0' && title.byte(n) <= '9' { n += 1 }
+    if n > 0 && title[n..title.len()].starts_with(". ") { title[n + 2..title.len()].clone() } else { title.clone() }
+}
+
+/// A text with its {items} in white and their prices behind them, in lines of this width.
+priv fn flow<M>(shop: app.shop.Shop, text: str, px: f32, wide: f32, mut v: ui.View<M>) {
+    // words are cut only at blanks; an item and its price belong together
+    let lines: Vec<Vec<(str, u64)>> = [[]]                  // pieces of one colour: 0 the text, 1 an item, 2 a price
+    let blank = long(mut v, "a a", px) - long(mut v, "aa", px)
+    let x: f32 = 0.0
+    let word: Vec<(str, u64)> = []
+    let pieces: Vec<(str, u64)> = []
+    let from_: u64 = 0
+    for n in book.items_in(text) {
+        pieces.push((text[from_..n.start].clone(), 0))
+        pieces.push((n.name.clone(), 1))
+        let price = cost(shop, n.name)
+        if !price.is_empty() { pieces.push(("\u{a0}${price.replace(" ", "\u{a0}")}", 2)) }
+        from_ = n.end
+    }
+    pieces.push((text[from_..text.len()].clone(), 0))
+    pieces.push((" ", 0))
+    for p in pieces {
+        let cut = p.0.replace("\n", " \n ").split(" ")
+        for i in 0..cut.len() {
+            if i > 0 {                                      // a word ends here
+                if word.len() == 1 && word[0].0 == "\n" { lines.push([]); x = 0.0; word = [] }
+                if !word.is_empty() {
+                    let needs: f32 = 0.0
+                    for w in word { needs += long(mut v, w.0, px) }
+                    if x > 0.0 && x + blank + needs > wide { lines.push([]); x = 0.0 }
+                    let at = lines.len() - 1
+                    let gap = x > 0.0
+                    for w in move std.mem.take(mut word) {
+                        let last = lines[at].len()
+                        if last > 0 && lines[at][last - 1].1 == w.1 { lines[at][last - 1].0.push(if gap { " " } else { "" }); lines[at][last - 1].0.push(w.0) }
+                        else { lines[at].push((if gap && last > 0 { " ${w.0}" } else { w.0.clone() }, w.1)) }
+                        gap = false
+                    }
+                    x += needs + (if x > 0.0 { blank } else { 0.0 })
+                }
+            }
+            if !cut[i].is_empty() { word.push((cut[i].clone(), p.1)) }
+        }
+    }
+    for i in 0..lines.len() {
+        v.row_at("flow", i, ui.Box { h: .Fixed((px * 1.34).round()) }) { mut v =>
+            for n in 0..lines[i].len() {
+                let p = lines[i][n]
+                // a blank at the start of a piece is room, for letters are measured without it
+                let gap = p.0.starts_with(" ")
+                if gap { v.spacer("g$n", .Fixed(blank), .Fixed(1.0)) }
+                line(mut v, "p$n", if gap { p.0[1..p.0.len()] } else { p.0 }, px, match p.1 { 0 => app.look.soft(), 1 => app.look.bright(), _ => app.look.text() }, .Hug, (px * 1.34).round())
+            }
+        }
+    }
+}
+
+/// All the words of a row, how its price moved, how many are in the stash, and what can be done.
+priv fn about<M>(k: Known, r: book.Row, wide: f32, say: fn(Msg) -> M, mut v: ui.View<M>, mut tip: str) {
+    let w = k.w
+    let text = if r.mark.is_empty() { r.text.clone() } else { "${r.title}\n${r.text}" }
+    if !text.is_empty() {
+        if book.items_in(text).is_empty() { words(mut v, "text", text, 13.5, app.look.soft(), wide) } else { flow(k.shop, text, 13.5, wide, mut v) }
+        v.spacer("after", .Fill, .Fixed(6.0))
+    }
+    let held = if r.item.is_empty() { 0 } else { w.around.held.get_cloned(r.item) ?? 0 }
+    let (moved, color) = if r.item.is_empty() { ("", app.look.dim()) } else { app.shop.moved(k.shop.quote(r.item).1) }
+    if !moved.is_empty() || held > 0 {
+        v.row("facts", ui.Box { h: .Fixed(23.0), gap: 18.0 }) { mut v =>
+            if !moved.is_empty() { line(mut v, "moved", "$moved in 7 days", 13.0, color, .Hug, 18.0, true) }
+            if held > 0 { line(mut v, "held", "in the stash: ${app.shop.grouped(held)}", 13.0, app.look.text(), .Hug, 18.0, true) }
+        }
+    }
+    let (to, name) = w.home(r)
+    if !r.item.is_empty() || !to.is_empty() {
+        v.row("acts", ui.Box { h: .Fixed(33.0), gap: 7.0 }) { mut v =>
+            let left = wide
+            if !r.item.is_empty() {
+                let key = "name:${r.item}"
+                let done = w.done == key
+                let size = long(mut v, "Copy the name", 13.0) + 20.0
+                chip(mut v, "name", if done { "✓ Copied" } else { "Copy the name" }, 13.0, if done { app.look.good() } else { app.look.bright() }, .None, size, .Some(say(.Copy { key, text: r.item.clone() })))
+                let _ = hint(mut v, mut tip, "Copies the name, for the search in the stash or on the trade site")
+                left -= size + 7.0
+            }
+            if !to.is_empty() {
+                let text = "Open $name ›"
+                let size = std.num.min<f32>(long(mut v, text, 13.0) + 20.0, left)
+                chip(mut v, "open", text, 13.0, app.look.text(), .None, size, .Some(say(.Go { to: to.clone() })))
+            }
+        }
+    }
+}
+
+/// A line of pictures with their prices. more: so many are kept back, `key` opens them.
+priv fn pictures<M>(k: Known, rows: [book.Row], wide: f32, more: u64, key: str, say: fn(Msg) -> M, mut v: ui.View<M>, mut tip: str) {
+    let w = k.w
+    let size = (wide + 5.0) / CELLS.to_f32() - 5.0
+    v.row("pics", ui.Box { h: .Fixed(73.0), gap: 5.0 }) { mut v =>
+        for i in 0..rows.len {
+            let r = rows[i]
+            let own = w.key(r)
+            let on = w.opened.contains(own)
+            let hot = v.is_hovered(v.scope_id().index(i))
+            if hot { tip = "${r.title}\n${book.brief(r.text)}" }
+            v.col_ix(i, ui.Box { w: .Fixed(size) }) { mut v =>
+                v.on_click(say(.Open { key: own.clone() }))
+                cell(k, r.item, size, 50.0, if on || hot { app.look.live() } else { app.look.tile_edge() }, if on { 1.5 } else { 1.0 }, on || hot, level_of(r.title), "", mut v)
+                let price = cost(k.shop, r.item)
+                line(mut v, "price", if price.is_empty() { "–" } else { price }, 12.0, if price.is_empty() { app.look.dim() } else { app.look.bright() }, .Fill, 18.0, false, .Center)
+            }
+        }
+        if more > 0 {
+            let st = v.style(ui.Style { font: app.look.face(15.0, true, .Center), color: .Some(app.look.bright()), bg: .Some(app.look.tile()), hover_bg: .Some(app.look.hot()), pressed_bg: .Some(app.look.pressed()), border: .Some(app.look.tile_edge()), hover_border: .Some(app.look.live()), border_w: 1.0, radius: 6.0, text_trim: .Cap, pad: ui.Insets.all(0.0) })
+            v.button_box("all", "+$more", .Fixed(size), .Fixed(50.0), st, say(.Open { key: key.clone() }))
+            let _ = hint(mut v, mut tip, "Show all")
+        }
+    }
+}
+
+/// "Liquid Ire (Level 20)" -> "20"; else the rank of an orb.
+priv fn level_of(title: str) -> str {
+    let at = title.find("(Level ") ?? return rank(title)
+    let end = title.find_from(")", at) ?? return rank(title)
+    title[at + 7..end].clone()
+}
+
+/// The frame with a picture: a rank in its corner, and how many are in the stash.
+priv fn cell<M>(k: Known, name: str, wide: f32, high: f32, edge: ui.Color, line_w: f32, lit: bool, corner: str, held: str, mut v: ui.View<M>) {
+    let st = v.style(ui.Style { bg: .Some(if lit { app.look.hot() } else { app.look.tile() }), border: .Some(edge), border_w: line_w, radius: 6.0 })
+    let side = high - 8.0
+    v.stack("cell", ui.Box { w: .Fixed(wide), h: .Fixed(high), style: st }) { mut v =>
+        v.col("in", ui.Box { w: .Fixed(wide), h: .Fixed(high), pad: ui.Insets { left: (wide - side) / 2.0, top: 4.0 } }) { mut v => picture(mut v, "pic", name, side, k.w.pics) }
+        if !corner.is_empty() { v.col("corner", ui.Box { pad: ui.Insets { left: 2.0, top: 2.0 } }) { mut v => badge(mut v, "b", corner, app.look.bright()) } }
+        let many = if held.is_empty() { match k.w.around.held.get_cloned(name) { .Some(n) if n > 0 => app.shop.grouped(n), _ => "" } } else { held.clone() }
+        if !many.is_empty() { v.col("held", ui.Box { w: .Fixed(wide - 2.0), h: .Fixed(high - 2.0), align: .End, justify: .End }) { mut v => badge(mut v, "b", many, app.look.good()) } }
+    }
+}
+
+/// What a picture or a chip opens under its line.
+priv fn detail<M>(k: Known, r: book.Row, wide: f32, say: fn(Msg) -> M, mut v: ui.View<M>, mut tip: str) {
+    let st = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x121215u32, 1.0)), border: .Some(app.look.live()), border_w: 1.0, radius: 6.0 })
+    let ink = if r.tag.is_empty() || r.tag == "fine" { app.look.text() } else { mark_color(r.tag, app.look.text()) }
+    v.col("box", ui.Box { w: .Fixed(wide), pad: ui.Insets { left: 12.0, top: 5.0, right: 6.0, bottom: 7.0 }, style: st }) { mut v =>
+        v.row("top", ui.Box { h: .Fixed(26.0), align: .Start, gap: 8.0 }) { mut v =>
+            line(mut v, "name", if r.mark.is_empty() { r.title } else { r.short }, 15.0, ink, .Fill, 24.0, true)
+            let price = cost(k.shop, r.item)
+            if !price.is_empty() { line(mut v, "price", price, 15.0, app.look.bright(), .Hug, 24.0, true, .Right) }
+            letter(mut v, "shut", "▴", 14.0, 24.0, 23.0, app.look.dim(), say(.Open { key: k.w.key(r) }))
+            let _ = hint(mut v, mut tip, "Close it")
+        }
+        about(k, r, wide - 24.0, say, mut v, mut tip)
+    }
+    v.spacer("gap", .Fill, .Fixed(6.0))
+}
+
+/// What to look out for, how to fight, the key, and the drops as pictures.
+priv fn about_boss<M>(k: Known, boss: book.Row, wide: f32, say: fn(Msg) -> M, mut v: ui.View<M>, mut tip: str) {
+    let w = k.w
+    if !boss.warn.is_empty() {
+        v.row("warn", ui.Box { h: .Fixed(34.0), gap: 6.0 }) { mut v =>
+            for i in 0..boss.warn.len() { let size = long(mut v, boss.warn[i], 13.0) + 20.0; chip(mut v, "w$i", boss.warn[i], 13.0, mark_color("deadly", app.look.warn()), .Some(app.look.live()), size, .None) }
+        }
+    }
+    if boss.part("Fight") is .Some(f) { v.col("fight", ui.Box { pad: ui.Insets { left: 2.0, bottom: 9.0 } }) { mut v => words(mut v, "t", f.text, 14.0, app.look.text(), wide - 4.0) } }
+    let n: u64 = 0
+    for name in ["Key", "Harder version"] {
+        n += 1
+        if boss.part(name) is .Some(key) { let g = v.open_col_at("key", n, ui.Box {}); key_line(k, key, wide, say, mut v, mut tip); v.end(move g) }
+    }
+    app.look.rule(mut v, "rule")
+    let drops = match boss.part("Drops") { .Some(d) => d.text.clone(), .None => "" }
+    v.row("head", ui.Box { h: .Fixed(28.0), align: .Center, gap: 9.0, pad: ui.Insets.xy(2.0, 0.0) }) { mut v =>
+        line(mut v, "name", "Drops", 13.5, app.look.bright(), .Hug, 22.0, true)
+        line(mut v, "rest", rest_of(drops), 12.5, app.look.dim(), .Fill, 22.0, false, .Right)
+    }
+    let rows = dearest([w.drop(name) for name in boss.drops()], k.shop)
+    let all = "${w.view()}|drops of ${boss.title}"
+    let cut = rows.len() > CELLS && !w.opened.contains(all)
+    let shown = if cut { CELLS - 1 } else { rows.len() }
+    for i in 0..(shown + CELLS - 1) / CELLS {
+        let until = std.num.min((i + 1) * CELLS, shown)
+        let g = v.open_col_at("drops", i, ui.Box {})
+        pictures(k, rows.view_of()[i * CELLS..until], wide, if cut { rows.len() - shown } else { 0 }, all, say, mut v, mut tip)
+        for x in i * CELLS..until { if w.is_open(rows[x]) { let h = v.open_col_at("detail", x, ui.Box {}); detail(k, rows[x], wide, say, mut v, mut tip); v.end(move h) } }
+        v.end(move g)
+    }
+    if w.searching {
+        let size = long(mut v, "Open Bosses ›", 13.0) + 20.0
+        chip(mut v, "bosses", "Open Bosses ›", 13.0, app.look.text(), .None, size, .Some(say(.Go { to: "bosses" })))
+        v.spacer("low", .Fill, .Fixed(3.0))
+    }
+}
+
+/// The parts of a key, each once: (its item, how many it takes).
+pub fn parts_of(key: book.Row) -> Vec<(str, i64)> {
+    let out: Vec<(str, i64)> = []
+    for way in key.need { for x in way { if !out.any({ o => o.0 == x.1 }) { out.push((x.1.clone(), x.0)) } } }
+    out
+}
+
+/// The key of a boss: its pictures with price and how many are in the stash, and where it comes from.
+priv fn key_line<M>(k: Known, key: book.Row, wide: f32, say: fn(Msg) -> M, mut v: ui.View<M>, mut tip: str) {
+    let w = k.w
+    let need = parts_of(key)
+    v.row("key", ui.Box { min_h: if need.is_empty() { 0.0 } else { 66.0 }, gap: 6.0 }) { mut v =>
+        for i in 0..need.len() {
+            let r = w.drop(need[i].0)
+            let own = w.key(r)
+            let have = w.around.held.get_cloned(r.item) ?? 0
+            let enough = have >= need[i].1
+            let hot = v.is_hovered(v.scope_id().index(i))
+            if hot { tip = "${r.title}\n${book.brief(r.text)}" }
+            v.col_ix(i, ui.Box { w: .Fixed(48.0) }) { mut v =>
+                v.on_click(say(.Open { key: own.clone() }))
+                cell(k, r.item, 48.0, 46.0, if hot || w.opened.contains(own) { app.look.live() } else if enough { app.look.good() } else { app.look.tile_edge() }, if enough { 1.4 } else { 1.0 }, hot, if need[i].1 > 1 { "×${need[i].1}" } else { "" }, "", mut v)
+                let price = cost(k.shop, r.item)
+                line(mut v, "price", if price.is_empty() { "–" } else { price }, 12.0, app.look.bright(), .Fixed(48.0), 17.0, false, .Center)
+            }
+        }
+        let (says, good) = w.key_says(key)
+        let left = need.len().to_f32() * 54.0 + if need.is_empty() { 2.0 } else { 6.0 }
+        v.col("words", ui.Box { w: .Fixed(wide - left), pad: ui.Insets { left: if need.is_empty() { 2.0 } else { 0.0 }, bottom: 4.0 } }) { mut v =>
+            line(mut v, "says", says, 13.0, if good { app.look.good() } else { app.look.bright() }, .Fill, 18.0, true)
+            words(mut v, "text", book.unnamed(key.text), 12.5, app.look.soft(), wide - left - 2.0)
+        }
+    }
+    v.spacer("gap", .Fill, .Fixed(4.0))
+    for i in 0..need.len() {
+        let r = w.drop(need[i].0)
+        if w.is_open(r) { let g = v.open_col_at("detail", i, ui.Box {}); detail(k, r, wide, say, mut v, mut tip); v.end(move g) }
+    }
+}
+
+// ---------- the pictures ----------
+/// An item's picture, wherever there is one: those for crafting and those that were loaded, the uniques, and small ones
+/// for the rest until the sharp one is there. Files are read when the first picture out of them is needed, and with the
+/// window all of it goes.
+pub struct Pictures {
+    /// "name@size in points" -> the picture on the graphics card
+    priv have: Map<str, ui.ImageId> = Map.new()
+    /// nothing at all was found for these
+    priv none: Set<str> = Set.new()
+    /// only a small picture was found
+    priv rough: Set<str> = Set.new()
+    /// pixels for one point
+    priv dots: f32 = 0.0
+    priv uniques: Option<zip.Archive> = .None
+    priv files: Map<str, str> = Map.new()
+    priv small: Vec<u8> = []
+    priv places: Map<str, u64> = Map.new()
+    priv read: bool = false
+}
+
+pub fn Pictures.get(p: Pictures, name: str, size: f32) -> Option<ui.ImageId> { p.have.get_cloned("$name@${size.to_u64()}") }
+
+/// It was not looked for yet.
+pub fn Pictures.waits(p: Pictures, name: str) -> bool { !p.none.contains(name) }
+
+/// Names of items that are seen without a sharp picture, for poe.ninja.
+pub fn Window.wanted(w: Window) -> Vec<str> {
+    let out: Vec<str> = []
+    if !w.open { return out }
+    for n in w.pics.rough.items_view() { out.push(n.clone()) }
+    for n in w.pics.none.items_view() { out.push(n.clone()) }
+    out
+}
+
+priv fn zipped(data: str, file: str) -> Option<zip.Archive> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read("$data/$file") catch { _ => return .None }
+    let z = zip.Archive.from_bytes(bytes) catch { _ => return .None }
+    .Some(move z)
+}
+
+/// An array out of icons.npz: a little head in words, then its numbers.
+priv fn array(z: zip.Archive, file: str) -> (str, Vec<u8>) {
+    let raw = z.bytes(file, zip.Options.default()) catch { _ => return ("", []) }
+    if raw.len() < 10 { return ("", []) }
+    let end = 10 + raw[8].to_u64() + raw[9].to_u64() * 256
+    if end > raw.len() { return ("", []) }
+    (std.text.from_utf8_lossy(raw.view_of()[10..end]), raw.view_of()[end..raw.len()].to_vec())
+}
+
+priv const ROUGH: u64 = 24                  // the side of a small picture
+
+priv fn Pictures.open(mut p: Pictures, data: str) needs { std.sys.Fs } {
+    p.read = true
+    if zipped(data, "uniques.zip") is .Some(z) {
+        let names = z.bytes("names.json", zip.Options.default()) catch { _ => [] }
+        p.files = std.json.decode<Map<str, str>>(std.text.from_utf8_lossy(names)) catch { _ => Map.new() }
+        p.uniques = .Some(move z)
+    }
+    let .Some(z) = zipped(data, "icons.npz") else { return }
+    let (says, letters) = array(z, "names.npy")
+    let (_, icons) = array(z, "icons.npy")
+    // the names are fields of the same length, four bytes for a letter
+    let at = says.find("<U") ?? return
+    let long: u64 = 0
+    for i in at + 2..says.len() { if says.byte(i) < '0' || says.byte(i) > '9' { break }; long = long * 10 + (says.byte(i) - '0').to_u64() }
+    if long == 0 || letters.len() % (long * 4) != 0 || icons.len() != letters.len() / (long * 4) * ROUGH * ROUGH * 3 { return }
+    for n in 0..letters.len() / (long * 4) {
+        let name = ""
+        for i in 0..long {
+            let b = (n * long + i) * 4
+            let c = letters[b].to_u32() | letters[b + 1].to_u32() << 8 | letters[b + 2].to_u32() << 16
+            if c == 0 { break }
+            name.push_char(std.text.Char.check(c) ?? 63)
+        }
+        p.places.insert(move name, n)
+    }
+    p.small = icons
+}
+
+/// A small picture of the stash without its dark blue ground.
+priv fn Pictures.small_one(p: Pictures, name: str) -> Option<image.Image> {
+    let .Some(n) = p.places.get_cloned(name) else { return .None }
+    let navy = [4.0f32, 4.0, 26.0]
+    let out: Vec<u8> = []
+    for i in 0..ROUGH * ROUGH {
+        let at = (n * ROUGH * ROUGH + i) * 3
+        let far: f32 = 0.0
+        for c in 0..3u64 { far = std.num.max<f32>(far, (p.small[at + c].to_f32() - navy[c]).abs()) }
+        let solid = std.num.min<f32>(far / 34.0, 1.0)
+        for c in 0..3u64 { out.push(std.num.clamp<f32>((p.small[at + c].to_f32() - navy[c] * (1.0 - solid)) / std.num.max<f32>(solid, 0.05), 0.0, 255.0).to_u8()) }
+        out.push((solid * 255.0).to_u8())
+    }
+    .Some(image.Image { w: ROUGH.to_u32(), h: ROUGH.to_u32(), pixels: out })
+}
+
+/// The picture of an item, and whether it is only a small one.
+priv fn Pictures.find(mut p: Pictures, name: str, icons: app.icons.Icons, data: str) -> Option<(image.Image, bool)> needs { std.sys.Fs } {
+    if icons.pixels(name) is .Some(img) { return .Some((move img, false)) }
+    if name == "temple" {
+        let bytes = std.sys.Fs.read("$data/core.png") catch { _ => return .None }
+        let img = image.decode(bytes.view_of(), image.Caps.default()) catch { _ => return .None }
+        return .Some((move img, false))
+    }
+    if !p.read { p.open(data) }
+    if p.uniques is .Some(z) && p.files.get_cloned(name) is .Some(file) {
+        let bytes = z.bytes(file, zip.Options.default()) catch { _ => [] }
+        if (try image.decode(bytes.view_of(), image.Caps.default())) is .Ok(img) { return .Some((move img, false)) }
+    }
+    match p.small_one(name) { .Some(img) => .Some((move img, true)), .None => .None }
+}
+
+/// The picture in the middle of a square, as large as it is shown: the graphics card alone would take only some of the
+/// dots of a larger one.
+priv fn squared(img: image.Image, side: u32) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled((side * side * 4).to_u64(), 0)
+    let most = std.num.max(img.w, img.h)
+    if most == 0 { return out }
+    let (w, h) = (std.num.max(1, (img.w * side + most / 2) / most), std.num.max(1, (img.h * side + most / 2) / most))
+    let small = image.resize(img, w, h) catch { _ => return out }
+    let (left, top) = (((side - w) / 2).to_u64(), ((side - h) / 2).to_u64())
+    let wide = (w * 4).to_u64()
+    for y in 0..h.to_u64() {
+        let to = ((top + y) * side.to_u64() + left) * 4
+        for i in 0..wide { out[to + i] = small.pixels[y * wide + i] }
+    }
+    out
+}
+
+/// The pictures near what is seen, and their sizes in points.
+pub fn Window.pictures(w: Window) -> Vec<(str, f32)> {
+    let out: Vec<(str, f32)> = []
+    if !w.searching && !w.page.is_empty() { for id in w.sheet.topics(w.tab) { if w.page_of(id) is .Some(p) { out.push((p.pic.clone(), 20.0)) } } }
+    let (some, _) = near(w)
+    for s in some {
+        match w.lines[s.0] {
+            .Row { block } => w.row_pictures(w.blocks[block].rows[0], mut out)
+            .Pics { block, from_, until } => { for i in from_..until { out.push((w.blocks[block].rows[i].item.clone(), 42.0)) } }
+            .Topics { block, from_, until } => { for i in from_..until { out.push((w.blocks[block].rows[i].pic.clone(), 32.0)) } }
+            .Card { block } => boss_pictures(w.blocks[block].rows[0], mut out)
+            _ => ()
+        }
+    }
+    out.retain { x => !x.0.is_empty() && !is_sign(x.0) }
+    out
+}
+
+priv fn Window.row_pictures(w: Window, r: book.Row, mut out: Vec<(str, f32)>) {
+    if r.title.is_empty() { return }
+    let what = w.face(r)
+    if !what.starts_with("#") { out.push((what, 32.0)) }
+    for n in r.pics { out.push((n.clone(), 25.0)) }
+    if r.is_boss() && w.is_open(r) { boss_pictures(r, mut out) }
+}
+
+priv fn boss_pictures(boss: book.Row, mut out: Vec<(str, f32)>) {
+    for name in ["Key", "Harder version"] { if boss.part(name) is .Some(key) { for x in parts_of(key) { out.push((x.0.clone(), 38.0)) } } }
+    for n in boss.drops() { out.push((n.clone(), 42.0)) }
+}
+
+// ---------- the window in `ui` ----------
+/// The main loop calls this in every turn after `runner.next`, for what a drawing cannot do: it reads how far the contents
+/// are scrolled, moves them, puts the caret into the field and gives the window its pictures, a few milliseconds of
+/// them at a time. data: the folder with the files. It asks for a new drawing itself when one is needed. What it returns
+/// is a wish as that of `Window.on`: a click into the field that has the caret already changes nothing in it, but the
+/// keyboard may be the game's by now.
+pub fn turn<W: std.Copy + std.Eq + std.Storable, M: std.Clone + std.Storable>(mut r: ui.app.Runner<W, M>, id: W, mut w: Window, shop: app.shop.Shop, icons: app.icons.Icons, data: str) -> Wish needs { ui.WindowHost, std.sys.Fs } {
+    let found = r.find_slot(id)
+    let wish = Wish.Nothing
+    let .Some(at) = found else {
+        if w.live { w.pics = Pictures {} }                  // they went with the window
+        w.live = false
+        return wish
+    }
+    if !w.open && !w.live { return wish }
+    let leased = r.take_slot(at)
+    if move leased is .Some(s) {
+        if !w.open {                                        // the main program only hides it: its pictures go all the same
+            for x in w.pics.have.values_view() { s.sh.release_image(x) }
+            w.pics = Pictures {}
+            w.live = false
+            r.restore_slot(at, move s)
+            return wish
+        }
+        let fresh = !w.live
+        w.live = true
+        if w.settle(mut s.session, fresh) { s.session.invalidate() }
+        if w.pressed(s.session.scene.pressed()) {
+            wish = w.on(.Press, shop)
+            s.session.invalidate()
+        }
+        if w.focus {
+            w.focus = false
+            let floor = s.session.cmd_floor()
+            let cmds = s.session.take_cmds()
+            cmds.focus(field_id())
+            s.session.queue_cmds(move cmds)
+            let _ = s.session.next_send(floor)
+            s.session.invalidate()
+            wish = .Type
+        }
+        let size = s.session.scene.vp()
+        let dots = if size.w > 0.0 { s.sh.pixel_size().w.to_f32() / size.w } else { 1.0 }
+        if w.give(mut s.sh, dots, icons, data) { s.session.invalidate() }
+        r.restore_slot(at, move s)
+    }
+    wish
+}
+
+/// Whether the button went down on the field just now. on: what it is held on.
+pub fn Window.pressed(mut w: Window, on: ui.Id) -> bool {
+    let was = w.press
+    w.press = on == field_id()
+    w.press && !was
+}
+
+/// Reads and moves the place in the contents. true: it has to be drawn again.
+pub fn Window.settle<M>(mut w: Window, mut s: ui.Session<M>, fresh: bool) -> bool {
+    let again = false
+    let ms = std.perf.now_ns() / 1_000_000
+    if !w.done.is_empty() {
+        if w.done_at == 0 { w.done_at = ms } else if ms - w.done_at > CALM { w.done = ""; w.done_at = 0; again = true }
+    }
+    let body = body_id(w)
+    let now = s.now_ns()
+    if fresh && w.top() > 0.0 { w.scroll_to = .Some(w.top()) }                   // the window was away, and `ui` forgot
+    let .Some(range) = s.scene.scroll_range_of(body) else { return again }
+    if range.height > 0.0 && (range.height != w.seen || range.most != w.most) {
+        w.seen = range.height
+        w.most = range.most
+        again = true
+    }
+    for i in 0..w.talls.len() {                             // the real heights of what is open
+        if w.talls[i].1 { continue }
+        if s.scene.rect_of(line_id(body, i)) is .Some(r) { if (r.h - w.talls[i].0).abs() > 0.5 { w.talls[i] = (r.h, false); again = true } }
+    }
+    if w.scroll_to is .Some(to) {
+        w.scroll_to = .None
+        let _ = s.scene.eph.cancel_wheel_ease(body, now)
+        let _ = s.scene.eph.scroll_by(body, to - s.scene.eph.scroll_at(body, now).x, range.most, now)
+        s.scene.scroll_moved = true
+        again = true
+    }
+    if !w.reveal.is_empty() {
+        // what was opened is seen, without moving more than needed; it has its size after the next drawing
+        if w.reveal_at == 0 { w.reveal_at = s.scene.frames + 1 } else if s.scene.frames > w.reveal_at {
+            if w.over(s.scene, body) is .Some(by) { if s.scene.eph.scroll_wheel_notch(body, by, range.most, now) { s.scene.scroll_moved = true; again = true } }
+            w.reveal = ""
+            w.reveal_at = 0
+        } else { again = true }
+    }
+    let top = s.scene.eph.scroll_at(body, now).x
+    if top != w.top() {
+        w.tops.insert(w.view(), top)
+        again = true
+    }
+    again
+}
+
+/// How far the contents have to move so that what was just opened is seen.
+priv fn Window.over<M>(w: Window, scene: ui.Scene<M>, body: ui.Id) -> Option<f32> {
+    if !w.opened.contains(w.reveal) { return .None }
+    let .Some(all) = scene.rect_of(body) else { return .None }
+    for i in 0..w.lines.len() {
+        let id: Option<ui.Id> = match w.lines[i] {
+            .Row { block } => if w.key(w.blocks[block].rows[0]) == w.reveal { .Some(line_id(body, i)) } else { .None }
+            .Detail { block, row } => if w.key(w.blocks[block].rows[row]) == w.reveal { .Some(line_id(body, i)) } else { .None }
+            .Chips { block } => match (w.blocks[block].rows.find_index { r => w.key(r) == w.reveal }) { .Some(n) => .Some(line_id(body, i).child("detail").index(n)), .None => .None }
+            _ => .None
+        }
+        let .Some(it) = id else { continue }
+        let .Some(r) = scene.rect_of(it) else { return .None }
+        let by = std.num.min<f32>(r.y + r.h + 6.0 - (all.y + all.h), r.y - all.y - 78.0)
+        return if r.h > 60.0 && by > 0.0 { .Some(by) } else { .None }
+    }
+    .None
+}
+
+priv fn line_id(body: ui.Id, i: u64) -> ui.Id { body.child("line").index(i) }
+
+/// So long the window may be kept from drawing for new pictures, in nanoseconds.
+priv const PATIENCE: u64 = 5_000_000
+
+/// Gives the window the pictures it needs and has not got yet. true: there are new ones.
+priv fn Window.give(mut w: Window, mut sh: ui.Window, dots: f32, icons: app.icons.Icons, data: str) -> bool needs { ui.WindowHost, std.sys.Fs } {
+    if dots != w.pics.dots {                                // another size of window: all of them anew
+        for x in w.pics.have.values_view() { sh.release_image(x) }
+        w.pics.have = Map.new()
+        w.pics.dots = dots
+    }
+    let sharp: Vec<str> = [n.clone() for n in w.pics.rough.items_view() if icons.drawn.contains(n)]
+    for n in w.pics.none.items_view() { if icons.drawn.contains(n) { sharp.push(n.clone()) } }
+    for n in sharp {                                        // the sharp one came
+        let _ = w.pics.rough.remove(n)
+        let _ = w.pics.none.remove(n)
+        for size in [20u64, 25, 32, 38, 42] { if w.pics.have.remove("$n@$size") is .Some(x) { sh.release_image(x) } }
+    }
+    let start = std.perf.now_ns()
+    let new = false
+    for x in w.pictures() {
+        let key = "${x.0}@${x.1.to_u64()}"
+        if w.pics.have.contains(key) || w.pics.none.contains(x.0) { continue }
+        if new && std.perf.now_ns() - start > PATIENCE { return true }              // the rest in the next turn
+        new = true
+        let got = w.pics.find(x.0, icons, data)
+        let .Some((img, rough)) = move got else { let _ = w.pics.none.insert(x.0.clone()); continue }
+        if rough { let _ = w.pics.rough.insert(x.0.clone()) }
+        let side = std.num.clamp<u32>((x.1 * dots).round().to_u32(), 1, 512)
+        let pic = sh.upload_image(squared(img, side).view_of(), side.to_u64(), side.to_u64())
+        if pic.is_none() { let _ = w.pics.none.insert(x.0.clone()) } else { w.pics.have.insert(move key, pic) }
+    }
+    new
+}

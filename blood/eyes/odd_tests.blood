@@ -1,0 +1,126 @@
+/// What the Python tests check beyond the answers in cases/, and windows of odd sizes: there nothing may stop the program.
+namespace eyes
+
+/// The stacks of the pictures in ../tests, read by eye, in the order below; and those in free slots.
+priv const ORDER: [str; 30] = [
+    "Orb of Transmutation", "Greater Orb of Transmutation", "Perfect Orb of Transmutation", "Orb of Alchemy",
+    "Vaal Orb", "Orb of Annulment", "Lesser Jeweller's Orb", "Greater Jeweller's Orb", "Perfect Jeweller's Orb",
+    "Orb of Augmentation", "Greater Orb of Augmentation", "Perfect Orb of Augmentation", "Orb of Chance",
+    "Fracturing Orb", "Divine Orb", "Artificer's Orb", "Regal Orb", "Greater Regal Orb", "Exalted Orb",
+    "Greater Exalted Orb", "Chaos Orb", "Greater Chaos Orb", "Arcanist's Etcher", "Armourer's Scrap",
+    "Blacksmith's Whetstone", "Glassblower's Bauble", "Gemcutter's Prism", "Scroll of Wisdom",
+    "Regal Shard", "Chance Shard",
+]
+
+priv fn check_stacks(name: str, truth: [u64], free: [u64]) needs { std.sys.Fs, std.test.Asserts } fails { std.sys.IoError, BadData, BadScene, std.json.Bad } {
+    let e = Eyes.load("../data")?
+    for h in [1080u64, 1440, 2160] {
+        let (w, tall) = (_round(665.0 * h.to_f64() / 1080.0), _round(803.0 * h.to_f64() / 1080.0))
+        let page = e.scene(w.to_u64(), tall.to_u64(), std.json.Value.parse("[[\"png\",\"$name\",$w,$tall,0,0]]")?, "../tests", .None)?
+        let r = StashReader.new()
+        let got = r.look(mut e, page.picture(), scale_for(h), .None)
+        let .Some(st) = got else { std.r#test.fail_msg("$name at $h: no tab"); return }
+        assert st.tab == "Currency"
+        let others: Vec<u64> = []
+        for i in 0..st.items.len() {
+            let count = if st.items[i] is .Some(item) { item.count ?? 0 } else { 0 }
+            if e.layouts[st.layout].slots[i].name is .Some(slot) {
+                for k in 0..30 { if ORDER[k] == slot { std.r#test.assert_eq("$slot in $name at $h", count, truth[k]) } }
+            } else if count > 0 { others.push(count) }
+        }
+        std.r#test.assert_eq("free slots in $name at $h", others, free.to_vec())
+    }
+    // none of these tabs is drawn elsewhere than its files say
+    assert e.nudge.len() == 0
+}
+
+@timeout(ms: 180000)
+test "every currency stack, as read by eye" {
+    provide { std.sys.Host } {
+        check_stacks("currency_a", [99, 158, 25, 90, 31, 1, 48, 11, 2, 83, 154, 8, 9, 2, 12, 31, 53, 3, 12, 0, 34, 3, 10, 29, 31, 1, 8, 406, 7, 1], [5, 1, 3, 2, 2])?
+        check_stacks("currency_b", [97, 153, 24, 87, 33, 0, 46, 11, 2, 82, 150, 8, 9, 1, 12, 29, 50, 3, 24, 0, 28, 3, 10, 28, 31, 1, 4, 406, 2, 0], [5, 1, 3, 2, 2])?
+        check_stacks("currency_c", [65, 15, 1, 19, 9, 0, 10, 0, 1, 97, 16, 0, 0, 0, 14, 9, 19, 0, 26, 1, 3, 0, 3, 12, 11, 1, 8, 0, 9, 5], [2, 1, 3, 6, 2, 1, 1])?
+    }
+}
+
+test "the points of the campaign" {
+    provide { std.sys.Host } {
+        let t = table("../data")?
+        let (two, one): (u64, u64) = (0, 0)
+        for a in t.acts {
+            for b in a.1 {
+                if b.reward == "2 passive points" { two += 1 }
+                if b.reward == "1 passive point" { one += 1 }
+            }
+        }
+        assert two == 12 && one == 1
+    }
+}
+
+test "a glow delays a reading of the console but cannot stop it" {
+    let c = ConsoleSight.new(1.5)
+    let read: Vec<f64> = []
+    for n in 0..64 {
+        let g = Luma { width: 300, height: 90, data: Vec.filled(27000, 0.0f32) }
+        for y in 30..33 { for x in 40..50 { g.data[y * 300 + x] = (n * 97 % 251).to_f32() } }
+        if n >= 40 { for y in 60..80 { for x in 10..40 { g.data[y * 300 + x] = 120.0 } } }     // the cards change after 10 seconds
+        if c.look(g, 10.0 + n.to_f64() / 4.0, false) { read.push(n.to_f64() / 4.0) }
+    }
+    assert read[0] < 3.0 && read.any({ t => t >= 10.0 && t < 13.0 })
+}
+
+/// Every reader on a window of this size, with and without something to find in it.
+priv fn all_of(mut e: Eyes, w: u64, h: u64) needs { std.sys.Fs } fails { BadScene, BadData, std.sys.IoError, std.json.Bad } {
+    let s = scale_for(h)
+    let tab = if _too_small(s) { "" } else { ",[\"tab\",0,0.0,$s,4]" }         // drawing digits that small takes gigabytes
+    for strokes in ["[]", "[[\"dots\",0,0,9999,9999,0,250,3,0]]", "[[\"fill\",0,0,9999,9999,90,90,90],[\"dots\",0,0,9999,300,0,60,3,1]$tab]"] {
+        let page = e.scene(w, h, std.json.Value.parse(strokes)?, "../tests", .None)?
+        for shot in [page.clone(), scene_screen(page.picture())] {
+            let p = shot.picture()
+            let r = StashReader.new()
+            let _ = r.look(mut e, p, s, .Some((3.0, 3.0)))
+            let _ = e.read(luma(p))
+            let _ = e.read_counter(p)
+            let _ = paid(p)
+            let _ = e.beacons(p.part(0, 0, 200, 170), s)
+            let _ = e.panel_open(luma(p), s)
+            for name in ["Stash", "Guild Stash", "Temple Console"] { let _ = e.title_score(luma(p), name, s) }
+            for at in [(0.0f64, 0.0f64), (w.to_f64() / 2.0, h.to_f64() / 2.0), (w.to_f64() - 1.0, h.to_f64() - 1.0), (w.to_f64() - 90.0 * s, h.to_f64() - 400.0 * s)] {
+                for many in [(1u64, 1u64), (2, 4)] { let _ = eyes.spot.find(p, at, many, []) }
+            }
+            let _ = bag_open({ (x: i64, y: i64, a: i64, b: i64) -> Option<Shot> => .Some(_cut(p, x, y, a, b)) }, w, h)
+            let _ = bag_open({ (_x: i64, _y: i64, _a: i64, _b: i64) -> Option<Shot> => .Some(_cut(p, 0, 0, 9, 9)) }, w, h)
+            let watcher = Watcher.new()
+            watcher.beacons = .Some(Beacons.new())
+            for k in 0..4 {
+                let _ = watcher.look(mut e, .Some(Area { x: 0, y: 0, w: w.to_i64(), h: h.to_i64() }), (5, 5), 10.0 + k.to_f64(),
+                    { (x: i64, y: i64, a: i64, b: i64) -> Option<Shot> => .Some(_cut(p, x, y, a, b)) },
+                    { (_g: Luma, _h: u64) -> Option<str> => .None }, { () -> bool => true }, { _ => {} })
+            }
+        }
+    }
+}
+
+/// Without --release everything takes ten times as long.
+priv fn sizes(many: [(u64, u64)]) needs { std.sys.Fs } fails { BadScene, BadData, std.sys.IoError, std.json.Bad } {
+    let e = Eyes.load("../data")?
+    for (w, h) in many { all_of(mut e, w, h)? }
+}
+
+@timeout(ms: 180000) test "small windows" { provide { std.sys.Host } { sizes([(1, 1), (2, 1), (1, 40), (9, 7), (31, 33), (64, 100), (200, 100), (333, 77)])? } }
+@timeout(ms: 180000) test "narrow windows" { provide { std.sys.Host } { sizes([(77, 333), (120, 480), (640, 480), (799, 601)])? } }
+@timeout(ms: 180000) test "windows of odd shapes" { provide { std.sys.Host } { sizes([(1000, 1700), (1366, 768)])? } }
+@timeout(ms: 180000) test "wide windows of odd shapes" { provide { std.sys.Host } { sizes([(2561, 1079), (3839, 721)])? } }
+
+@timeout(ms: 180000)
+test "beacons in pictures of every size" {
+    provide { std.sys.Host } {
+        let e = Eyes.load("../data")?
+        let page = e.scene(420, 420, std.json.Value.parse("[[\"rough\",8,10,2],[\"stamp\",\"beacon\",\"full\",16,16,\"box\",4,3]]")?, "../tests", .None)?
+        for n in 21i64..216 {
+            let got = e.beacons(page.picture().part(0, 0, n, 236 - n), 0.675)
+            // where it lies whole in the picture it is found, whatever the size
+            std.r#test.assert_msg(got.len() == 1 && got[0].full && !off(got[0].x, 12.0, 0.01) && !off(got[0].y, 11.0, 0.01), "$n: $got")
+        }
+    }
+}

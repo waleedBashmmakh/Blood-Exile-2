@@ -1,0 +1,96 @@
+/// The text reader against the one of the Python overlay: the same picture, the same words, the same boxes.
+namespace win
+
+@derive(std.Json)
+priv struct Stored { pictures: Vec<Read> }
+
+@derive(std.Json)
+priv struct Read { file: str, x: u64, y: u64, w: u64, h: u64, lines: Vec<Line> }
+
+/// The points of a PNG file with 8 bits a colour and no alpha: all that the tests have.
+priv fn unpack(png: [u8]) -> Picture fails { std.compress.deflate.Error } {
+    let p = Picture {}
+    let packed: Vec<u8> = []
+    let at: u64 = 8
+    while at + 8 <= png.len() {
+        let n = std.bytes.load_u32_be(png, at).to_u64()
+        let kind = png[at + 4..at + 8]
+        let body = png[at + 8..at + 8 + n]
+        if kind == std.bytes.of_str("IHDR") {
+            p.size(std.bytes.load_u32_be(body, 0).to_u64(), std.bytes.load_u32_be(body, 4).to_u64())
+            assert body[8] == 8 && body[9] == 2 && body[12] == 0
+        }
+        if kind == std.bytes.of_str("IDAT") { packed.push_bytes(body) }
+        at += n + 12
+    }
+    let raw = std.compress.deflate.inflate_zlib(packed, std.compress.deflate.Options {})?
+    let line = p.w * 3
+    for y in 0..p.h {
+        let how = raw[y * (line + 1)]
+        for i in 0..line {
+            let left = if i >= 3 { p.rgb[y * line + i - 3].to_i32() } else { 0 }
+            let up = if y > 0 { p.rgb[(y - 1) * line + i].to_i32() } else { 0 }
+            let corner = if y > 0 && i >= 3 { p.rgb[(y - 1) * line + i - 3].to_i32() } else { 0 }
+            let guess = match how {
+                0 => 0
+                1 => left
+                2 => up
+                3 => (left + up) / 2
+                _ => nearest(left, up, corner)
+            }
+            p.rgb[y * line + i] = ((raw[y * (line + 1) + 1 + i].to_i32() + guess) & 0xFF).to_u8()
+        }
+    }
+    p
+}
+
+priv fn nearest(a: i32, b: i32, c: i32) -> i32 {
+    let da = (b - c).abs()
+    let db = (a - c).abs()
+    let dc = (a + b - c - c).abs()
+    if da <= db && da <= dc { a } else if db <= dc { b } else { c }
+}
+
+/// The brightest colour of every point, as `itemtext.read_picture` makes its grey.
+priv fn brightest(p: Picture) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..p.w * p.h { out.push(std.num.max(p.rgb[i * 3], std.num.max(p.rgb[i * 3 + 1], p.rgb[i * 3 + 2]))) }
+    out
+}
+
+test "the same lines, words and boxes as in Python" {
+    provide { Windows, std.sys.Host } {
+        let stored = std.json.decode<Stored>(std.sys.Fs.read_text("win/cases/text.json")?)?
+        assert stored.pictures.len() == 10
+        for c in stored.pictures {
+            let place = if c.file.starts_with("blood/") { c.file[6..].clone() } else { "../${c.file}" }
+            let whole = unpack(std.sys.Fs.read(place)?)?
+            let part = Picture {}
+            whole.cut(c.x, c.y, c.w, c.h, mut part)
+            let eye = Eye.open()
+            let got = try eye.read(brightest(part), c.w, c.h)
+            eye.close()
+            std.test.assert_eq("${c.file} at ${c.x}", got?, c.lines.clone())
+        }
+    }
+}
+
+test "a reader on a thread of its own, and wrong sizes" {
+    provide { Windows } {
+        let eye = Eye.open()
+        let none: Vec<u8> = Vec.filled<u8>(200 * 100, 30)
+        assert (if (try eye.read(none, 200, 100)) is .Ok(lines) { lines.is_empty() } else { false })
+        assert (try eye.read(none, 200, 99)).is_err() && (try eye.read([], 0, 0)).is_err()
+        eye.close()
+        let t = std.sys.Thread.spawn((), std.sys.Thread.Options { stack_bytes: .Some(1048576) }, { move _u => look_once() })
+        assert (if move t is .Ok(running) { std.sys.Thread.join(move running) } else { false })
+    }
+}
+
+priv fn look_once() -> bool needs { Os } {
+    let eye = Eye.open()
+    let grey: Vec<u8> = Vec.filled<u8>(64 * 64, 0)
+    let ok = eye.ready() && (try eye.read(grey, 64, 64)).is_ok()
+    eye.close()
+    ok
+}

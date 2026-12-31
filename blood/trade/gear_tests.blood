@@ -1,0 +1,97 @@
+namespace trade
+
+/// The item of a case as Python read it, so that this does not lean on `items.parse`. A modifier only says its tier here.
+priv fn item_of(v: std.json.Value) -> items.Item fails { NotFound } {
+    let it = items.Item { cls: word(v, "cls").to_owned(), rarity: word(v, "rarity").to_owned(), name: word(v, "name").to_owned(), base: word(v, "base").to_owned(),
+        level: (number(v, "level") ?? 0.0).to_i64(), locked: word(v, "locked").to_owned(), unidentified: truth(v, "unidentified") }
+    for o in list(v, "others") { it.others.push((o.as_str_view() ?? "").to_owned()) }
+    for a in list(v, "affixes") {
+        let tier = n_at(a, 1)?.to_i64()
+        let mod: Option<items.Mod> = if tier < 0 { .None } else { .Some(items.Mod { id: 0, name: "", side: "", level: 1, family: [], parts: [], tier }) }
+        it.affixes.push(items.Affix { text: s_at(a, 0)?.to_owned(), side: "", mod })
+    }
+    it
+}
+
+priv fn exchange_names(name: str) -> bool { name == "Chaos Orb" }
+
+priv fn compare(asker: Asker, r: std.json.Value, move item: items.Item) needs { std.test.Asserts } fails { NotFound } {
+    let what = "${item.cls} ${item.base}"
+    let got = asker.check(item, word(r, "text"), exchange_names)
+    if word(r, "kind").is_empty() { std.r#test.assert_msg(got.is_none(), "$what: nothing to ask"); return }
+    let .Some(c) = got else { std.r#test.fail_msg("$what: no check"); return }
+    std.r#test.assert_msg(c.kind == word(r, "kind") && c.name == word(r, "name") && c.base == word(r, "base"), "$what: ${c.kind} ${c.name} ${c.base}")
+    std.r#test.assert_eq_str("$what: key", c.key(), word(r, "key"))
+    let filters: Vec<std.json.Value> = []
+    for f in c.filters {
+        let ids: Vec<std.json.Value> = []
+        for i in f.ids { ids.push(text(i)) }
+        filters.push(rows([text(f.label), rows(move ids), match f.value { .Some(x) => std.json.Value.from_f64(x), .None => std.json.Value.Null }, .Bool { value: f.on }, .Bool { value: f.own }]))
+    }
+    same_json("$what: filters", rows(move filters), under(r, "filters")?)
+    c.close = number(r, "close") ?? 0.9
+    for i in list(r, "flip") {
+        let n = (i.as_f64() ?? 0.0).to_u64()
+        c.filters[n].on = !c.filters[n].on
+    }
+    same_json("$what: question", ask(c), under(r, "ask")?)
+    std.r#test.assert_eq_str("$what: key afterwards", c.key(), word(r, "key2"))
+    let url = page(word(r, "league"), c, asker.exchange)
+    let want = word(r, "page")
+    std.r#test.assert_eq_str("$what: page", if want.starts_with("http") { url } else { sha(url) }, want)
+}
+
+test "what to ask for an item, and the way to the site, as in Python" {
+    provide { std.sys.Host } {
+        let facts = items.load_facts("../data")?
+        let asker = Asker.new(facts)
+        let c = case_file("gear.json")?
+        for i in 0..c.len() { compare(asker, nth(c, i)?, item_of(under(nth(c, i)?, "item")?)?)? }
+    }
+}
+
+test "the same when the package items reads the text" {
+    provide { std.sys.Host } {
+        let facts = items.load_facts("../data")?
+        let asker = Asker.new(facts)
+        let c = case_file("gear.json")?
+        for i in 0..c.len() {
+            let r = nth(c, i)?
+            let it = items.parse(word(r, "text"), facts) ?? fail NotFound {}
+            compare(asker, r, move it)?
+        }
+    }
+}
+
+test "the sentences of the site are found under the same names" {
+    provide { std.sys.Host } {
+        let asker = Asker.new(items.load_facts("../data")?)
+        let c = case_file("asker.json")?
+        let every = under(c, "every")?
+        for (name, ids) in [("pseudo", asker.pseudo), ("explicit", asker.explicit)] {
+            let lines: Vec<str> = []
+            for k in ids.keys_view() { lines.push("$k=${std.text.join(ids.get_cloned(k) ?? [], ",")}") }
+            let want = under(every, name)?
+            std.r#test.assert_eq("how many $name", ids.len().to_f64(), n_at(want, 0)?)
+            std.r#test.assert_eq_str("all $name", sha(std.text.join(lines, "\n")), s_at(want, 1)?)
+        }
+        std.r#test.assert_eq("bases", asker.bases.len().to_f64(), number(c, "bases") ?? 0.0)
+        std.r#test.assert_eq("exchange", asker.exchange.len().to_f64(), number(c, "exchange") ?? 0.0)
+        for r in list(c, "same") { std.r#test.assert_eq_str("same", same(s_at(r, 0)?), s_at(r, 1)?) }
+        for r in list(c, "pages") {
+            let check = Check { kind: s_at(r, 1)?.to_owned(), name: s_at(r, 2)?.to_owned() }
+            std.r#test.assert_eq_str("page", page(s_at(r, 0)?, check, asker.exchange), s_at(r, 3)?)
+        }
+        assert page("A League", Check { kind: "gear", name: "x", question: "abc" }, Map.new()) == "https://www.pathofexile.com/trade2/search/poe2/A%20League/abc"
+    }
+}
+
+test "every kind of item has a name at the site" {
+    provide { std.sys.Host } {
+        let facts = items.load_facts("../data")?
+        for b in facts.affixes.bases.keys_view() {
+            let cls = facts.class_of(b) ?? ""
+            std.r#test.assert_msg(!category(cls).is_empty(), "no name for $cls")
+        }
+    }
+}

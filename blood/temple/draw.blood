@@ -1,0 +1,144 @@
+/// Paints what `view.blood` describes, in the look of the other windows (`app.look`): black, white letters, blood red
+/// lines. The windows are see-through where nothing is drawn. Sizes are given in the screen's pixels, as in `view`;
+/// `Scale` turns them into the points that `ui` counts in.
+namespace temple.draw
+
+// the colours of `app.look`; `app` stands on this package, so they can't come from there
+pub fn color(t: temple.view.Tone) -> ui.Color {
+    let rgb: u32 = match t {
+        .Bright => 0xffffff
+        .Text => 0xf1f1f3
+        .Soft => 0xd0d0d5
+        .Dim => 0x9d9da6
+        .Live => 0xe5283a
+        .Warn => 0xff858d
+        .Teal => 0x86e6ce
+        .Blue => 0x7fc4ff
+    }
+    ui.Color.from_rgb(rgb, 1.0)
+}
+priv fn blood() -> ui.Color { ui.Color.from_rgb(0xa51320u32, 1.0) }
+priv fn back(alpha: f32) -> ui.Color { ui.Color.from_rgb(0x0b0b0du32, alpha) }
+/// around the numbers, so they can be read on any tile
+priv fn shade() -> ui.Color { ui.Color.from_rgb(0x060608u32, 1.0) }
+
+/// A room's picture from `temple/assets`, to give to the window's `upload_image`. folder: where `temple/` is.
+pub fn picture(folder: str, icon: str) -> Option<image.Image> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read("$folder/temple/assets/$icon") catch { _ => return .None }
+    let img = image.decode(bytes, image.Caps.default()) catch { _ => return .None }
+    .Some(move img)
+}
+
+/// s: `eyes.scale_for` of the console's height; dots: how many pixels a point has on this screen (1.5 at 150 %).
+@derive(Copy) pub struct Scale { pub s: f64, pub dots: f64 = 1.0 }
+
+/// Pixels as points.
+pub fn Scale.pt(z: Scale, pixels: f64) -> f32 { (pixels / z.dots).to_f32() }
+
+/// A box that puts what is in it at a spot of the window.
+pub fn Scale.at(z: Scale, x: f64, y: f64) -> ui.Box { ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: z.pt(x), top: z.pt(y) } } }
+
+/// Letters of whole pixels, never too small to read.
+priv fn Scale.font(z: Scale, pixels: f64, bold: bool, align: ui.TextAlign = .Left) -> ui.Font {
+    ui.Font.aligned(z.pt(temple.view.letters(pixels)), if bold { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }, align)
+}
+
+/// The path on the board and the list beside it: everything `TempleView` shows. wide, high: the window, which lies over
+/// the whole console. pictures: what `view.icons` names, uploaded for this window; one that is missing is left out.
+pub fn proposal<Msg>(mut v: ui.View<Msg>, key: str, a: temple.Answer, wide: f64, high: f64, z: Scale, pictures: Map<str, ui.ImageId>) {
+    v.stack(key, ui.Box { w: .Fixed(z.pt(wide)), h: .Fixed(z.pt(high)) }) { mut v =>
+        let all = temple.view.circles(a, wide, z.s)
+        for k in 0..all.len() { circle(mut v, k, all[k], z, pictures) }
+        list(mut v, a, wide, z)
+    }
+}
+
+priv fn circle<Msg>(mut v: ui.View<Msg>, k: u64, c: temple.view.Circle, z: Scale, pictures: Map<str, ui.ImageId>) {
+    let ink = color(c.tone)
+    let half = c.r + c.ring / 2.0
+    let side = z.pt(half * 2.0)
+    let disc = v.style(ui.Style { bg: .Some(back(0.902)), border: .Some(ink), border_w: z.pt(c.ring), radius: side / 2.0 })
+    v.stack_at("disc", k, z.at(c.x - half, c.y - half)) { mut v => v.rect("ring", ui.Box { w: .Fixed(side), h: .Fixed(side), style: disc }) }
+    match c.inside {
+        .Nothing => ()
+        .Up => {
+            let st = v.style(ui.Style { font: z.font(16.0 * z.s, true, .Center), color: .Some(ink), text_trim: .Cap })
+            v.stack_at("up", k, z.at(c.x - half, c.y - half)) { mut v => v.text_box("sign", "↑", .Fixed(side), .Fixed(side), st) }
+        }
+        .Room { icon, .. } => {
+            let size = c.inner()
+            if pictures.get_cloned(icon) is .Some(id) {
+                v.stack_at("room", k, z.at(c.x - size / 2.0, c.y - size / 2.0)) { mut v => v.image("pic", ui.Size.new(z.pt(size), z.pt(size)), id) }
+            }
+        }
+        .Path { arms, .. } => cross(mut v, k, c, arms, z)
+    }
+    if c.number() is .Some((n, spot)) { number(mut v, k, "$n", spot, ink, z) }
+}
+
+/// A path is drawn with the exits it needs.
+priv fn cross<Msg>(mut v: ui.View<Msg>, k: u64, c: temple.view.Circle, arms: [str], z: Scale) {
+    let size = c.inner()
+    let side = z.pt(size)
+    v.stack_at("path", k, z.at(c.x - size / 2.0, c.y - size / 2.0)) { mut v =>
+        v.canvas_static("cross", ui.Size.new(side, side)) { mut p =>
+            let m = ui.canvas.Pt.new(side / 2.0, side / 2.0)
+            for (width, ink) in [(size * 0.34, color(.Bright)), (size * 0.18, blood())] {
+                let st = ui.canvas.StrokeStyle { width: z.pt(width), ink, caps: ui.CAP_ROUND }
+                for name in arms {
+                    if temple.view.arm(name, size) is .Some((x, y)) { p.line(m, ui.canvas.Pt.new(m.x + z.pt(x), m.y + z.pt(y)), st) }
+                }
+            }
+        }
+    }
+}
+
+/// The number with a dark edge around it: the same number eight times below, a little to each side.
+priv fn number<Msg>(mut v: ui.View<Msg>, k: u64, words: str, spot: temple.view.Number, ink: ui.Color, z: Scale) {
+    let font = z.font(spot.px, true)
+    let dark = v.style(ui.Style { font, color: .Some(shade()), text_trim: .Cap })
+    let light = v.style(ui.Style { font, color: .Some(ink), text_trim: .Cap })
+    let high = z.pt(spot.px * 1.6)
+    // a capital is seven tenths as tall as its letters' size and stands on the line
+    let top = spot.y - spot.px * 0.35 - spot.px * 0.8
+    let d = 1.5 * z.s
+    let ways = [(1.0f64, 0.0f64), (0.7, 0.7), (0.0, 1.0), (-0.7, 0.7), (-1.0, 0.0), (-0.7, -0.7), (0.0, -1.0), (0.7, -0.7)]
+    for w in 0..ways.len() {
+        let (x, y) = ways[w]
+        v.stack_at("edge", k * 8 + w, z.at(spot.x + x * d, top + y * d)) { mut v => v.text_box("n", words, .Hug, .Fixed(high), dark) }
+    }
+    v.stack_at("number", k, z.at(spot.x, top)) { mut v => v.text_box("n", words, .Hug, .Fixed(high), light) }
+}
+
+/// The list with its title.
+priv fn list<Msg>(mut v: ui.View<Msg>, a: temple.Answer, wide: f64, z: Scale) {
+    let p = temple.view.panel(wide, z.s)
+    let u = z.pt(z.s)                       // a unit of the layout, in points
+    let frame = v.style(ui.Style { bg: .Some(back(0.933)), border: .Some(blood()), border_w: z.pt(1.0), radius: 7.0 * u })
+    let head = v.style(ui.Style { font: z.font(19.0 * z.s, true), color: .Some(color(.Bright)) })
+    v.stack_at("list", 0, z.at(p.x, p.y)) { mut v =>
+        v.col("panel", ui.Box { w: .Fixed(z.pt(p.w)), style: frame, gap: 9.0 * u, pad: ui.Insets { left: 18.0 * u, right: 18.0 * u, top: 10.0 * u, bottom: 23.0 * u } }) { mut v =>
+            v.row("head", ui.Box { h: .Fixed(29.0 * u), align: .Center }) { mut v => v.text_box("title", temple.view.title(a), .Fill, .Hug, head) }
+            let all = temple.view.lines(a)
+            for k in 0..all.len() {
+                let st = v.style(ui.Style { font: z.font(20.0 * z.s, false), color: .Some(color(all[k].tone)) })
+                v.col_at("line", k, ui.Box {}) { mut v => v.text_box("words", all[k].words, .Fill, .Hug, st) }
+            }
+        }
+    }
+}
+
+/// The three buttons, for a window of the size `view.bar` gives. shown: the proposal is drawn.
+pub fn buttons<Msg>(mut v: ui.View<Msg>, key: str, wide: f64, high: f64, z: Scale, shown: bool, send: |temple.view.Press| -> Msg) {
+    let st = v.style(ui.Style {
+        font: z.font(18.0 * z.s, false, .Center), color: .Some(color(.Text)), text_trim: .Cap       // else the words stick to the upper edge
+        bg: .Some(back(0.933)), hover_bg: .Some(ui.Color.from_rgb(0x3c0d14u32, 1.0)), pressed_bg: .Some(ui.Color.from_rgb(0x6c121du32, 1.0))
+        border: .Some(blood()), hover_border: .Some(color(.Live)), border_w: z.pt(1.0), radius: z.pt(5.0 * z.s), pad: ui.Insets.all(0.0)
+    })
+    v.stack(key, ui.Box { w: .Fixed(z.pt(wide)), h: .Fixed(z.pt(high)) }) { mut v =>
+        for b in temple.view.buttons(temple.view.Place { x: 0.0, y: 0.0, w: wide, h: high }, shown) {
+            let n: u64 = match b.press { .Refresh => 0, .Planner => 1, .Toggle => 2 }
+            v.stack_at("button", n, z.at(b.at.x, b.at.y)) { mut v => v.button_box("press", b.words, .Fixed(z.pt(b.at.w)), .Fixed(z.pt(b.at.h)), st, send(b.press)) }
+        }
+    }
+}

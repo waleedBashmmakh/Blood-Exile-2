@@ -1,0 +1,105 @@
+/// Ctrl+Alt shortcuts, claimed only while the game is in front.
+namespace win
+
+/// A key and the word for what it does.
+pub struct Shortcut { pub id: i32, pub key: u8, pub what: str }
+
+pub struct HotKeys {
+    priv hwnd: u64
+    /// Whether the Ctrl+Alt keys are ours at the moment.
+    pub on: bool = false
+    /// The single key for the sheet, "F1" to "F11", if the player picked one.
+    pub single: Option<str> = .None
+    pub asking: bool = false
+    pub crafting: bool = false
+    /// Whether there is a cheat sheet.
+    pub sheet: bool = false
+}
+
+pub const HotKeys.KEYS: [Shortcut; 10] = [
+    Shortcut { id: 1, key: 'U', what: "unit" }, Shortcut { id: 2, key: 'H', what: "labels" },
+    Shortcut { id: 3, key: 'T', what: "planner" }, Shortcut { id: 4, key: 'S', what: "tracker" },
+    Shortcut { id: 5, key: 'M', what: "missing" }, Shortcut { id: 6, key: 'R', what: "refresh" },
+    Shortcut { id: 7, key: 'G', what: "sheet" }, Shortcut { id: 8, key: 'F', what: "find" },
+    Shortcut { id: 10, key: 'A', what: "adviser" }, Shortcut { id: 11, key: 'P', what: "prices" },
+]
+/// These two open the cheat sheet.
+pub const HotKeys.SHEET: [i32; 2] = [7, 8]
+/// The number of the single key for the sheet, if the player picked one.
+pub const HotKeys.ONE: i32 = 9
+/// The number of Alt+E, which asks what the item under the mouse costs.
+pub const HotKeys.ASK: i32 = 12
+/// The number of Alt+C, which opens the crafting adviser for it.
+pub const HotKeys.CRAFT: i32 = 13
+
+const ALT: u32 = 0x0001
+const CTRL: u32 = 0x0002
+const ONCE: u32 = 0x4000        // holding the keys does not repeat them
+
+/// Without the cheat sheet its shortcuts are left to others.
+pub fn HotKeys.with_sheet(mut k: HotKeys, on: bool) needs { Desktop } {
+    let was = k.on
+    k.claim(false)
+    k.sheet = on
+    k.claim(was)
+}
+
+/// One key, F1 to F11, that opens the sheet as well (Windows keeps F12). None: only Ctrl+Alt+G.
+pub fn HotKeys.pick(mut k: HotKeys, move key: Option<str>) needs { Desktop } {
+    let was = k.on
+    k.claim(false)
+    k.single = move key
+    k.claim(was)
+}
+
+/// Alt+E is taken from the game only while it can mean an item: E is a skill as well.
+pub fn HotKeys.ask(mut k: HotKeys, on: bool) needs { Desktop } {
+    let now = on && k.on
+    if now == k.asking { return }
+    k.asking = now
+    if now { Desktop.claim_key(k.hwnd, HotKeys.ASK, ALT | ONCE, 'E') } else { Desktop.free_key(k.hwnd, HotKeys.ASK) }
+}
+
+/// Alt+C: only where the adviser works, in friendly places.
+pub fn HotKeys.craft(mut k: HotKeys, on: bool) needs { Desktop } {
+    let now = on && k.on
+    if now == k.crafting { return }
+    k.crafting = now
+    if now { Desktop.claim_key(k.hwnd, HotKeys.CRAFT, ALT | ONCE, 'C') } else { Desktop.free_key(k.hwnd, HotKeys.CRAFT) }
+}
+
+/// Takes the shortcuts from Windows, or gives them back.
+pub fn HotKeys.claim(mut k: HotKeys, on: bool) needs { Desktop } {
+    if on == k.on { return }
+    if !on {
+        k.ask(false)
+        k.craft(false)
+        Desktop.free_key(k.hwnd, HotKeys.ONE)
+    } else if k.sheet && function_key(k.single) is .Some(key) {
+        Desktop.claim_key(k.hwnd, HotKeys.ONE, ONCE, key)
+    }
+    k.on = on
+    for s in HotKeys.KEYS {
+        if !k.sheet && (s.id == HotKeys.SHEET[0] || s.id == HotKeys.SHEET[1]) { continue }
+        if on { Desktop.claim_key(k.hwnd, s.id, ALT | CTRL | ONCE, s.key.to_u32()) } else { Desktop.free_key(k.hwnd, s.id) }
+    }
+}
+
+/// The word for the shortcut with this number, as `App.hotkey` knows it.
+pub fn HotKeys.what(id: u64) -> Option<str> {
+    if id == HotKeys.ONE.to_u64() { return .Some("sheet") }
+    if id == HotKeys.ASK.to_u64() { return .Some("ask") }
+    if id == HotKeys.CRAFT.to_u64() { return .Some("craft") }
+    for s in HotKeys.KEYS {
+        if s.id.to_u64() == id { return .Some(s.what.clone()) }
+    }
+    .None
+}
+
+/// "F5" as the number Windows has for it.
+priv fn function_key(name: Option<str>) -> Option<u32> {
+    let .Some(s) = name else { return .None }
+    if s.len() < 2 || !s.starts_with("F") { return .None }
+    let n = std.num.parse_u64(s[1..]) ?? 0
+    if n >= 1 && n <= 11 { .Some(0x6F + n.to_u32()) } else { .None }
+}

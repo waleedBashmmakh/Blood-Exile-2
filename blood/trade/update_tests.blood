@@ -1,0 +1,95 @@
+namespace trade
+
+test "only a newer version from the same place" {
+    provide { std.sys.Host } {
+        for r in list(case_file("update.json")?, "newer") {
+            let got = newer(nth(r, 0)?, s_at(r, 1)?, s_at(r, 2)?)
+            let want = nth(r, 3)?
+            if want.is_null() { assert got.is_none(); continue }
+            let n = got ?? fail NotFound {}
+            assert n.version == word(want, "version") && n.url == word(want, "url") && n.sha256 == word(want, "sha256")
+        }
+    }
+}
+
+test "a copy run from source never asks" {
+    provide { std.sys.MemFs, FakeNet } {
+        assert repository("C:/overlay").is_none() && check("C:/overlay")?.is_none()
+        std.sys.Fs.make_dir_all("C:/overlay/app")?
+        std.sys.Fs.write_atomic("C:/overlay/app/UPDATE_FROM", "a/b\n")?
+        assert repository("C:/overlay/app").is_none()                   // no starter beside it
+        assert Script.asked().is_empty()
+        std.sys.Fs.write_atomic("C:/overlay/start.py", "")?
+        assert repository("C:/overlay/app") == .Some("a/b")
+        for bad in ["a", "a/b/c", "a/.b", "/b", "a/", "a.c/b", "a/b c", "../b"] {
+            std.sys.Fs.write_atomic("C:/overlay/app/UPDATE_FROM", bad)?
+            assert repository("C:/overlay/app").is_none()
+        }
+    }
+}
+
+test "GitHub is asked for its latest release" {
+    provide { std.sys.MemFs, FakeNet } {
+        std.sys.Fs.make_dir_all("o/app")?
+        std.sys.Fs.write_atomic("o/app/UPDATE_FROM", "a/b")?
+        std.sys.Fs.write_atomic("o/app/VERSION", "1.1.0\n")?
+        std.sys.Fs.write_atomic("o/start.py", "")?
+        Script.says(reply(404, [], ""))
+        assert check("o/app")?.is_none()
+        Script.says(reply(500, [], ""))
+        let none: Option<Option<Newer>> = try check("o/app")
+        assert none.is_none()
+        let zeros = "0000000000000000000000000000000000000000000000000000000000000000"
+        Script.says(reply(200, [], "{\"tag_name\":\"v1.2.0\",\"assets\":[{\"browser_download_url\":\"https://github.com/a/b/releases/download/v1.2.0/app.zip\",\"digest\":\"sha256:$zeros\"}]}"))
+        assert (check("o/app")? ?? fail NotFound {}).version == "1.2.0"
+        assert Script.asked()[0].url == "https://api.github.com/repos/a/b/releases/latest"
+    }
+}
+
+test "an update is unpacked as in Python, or not at all" {
+    provide { std.sys.Host } {
+        for z in list(case_file("update.json")?, "zips") {
+            let data = std.enc.hex_decode_vec(s_at(z, 0)?)?
+            let sum = std.enc.hex_str(std.crypto.sha256(data))
+            provide { std.sys.MemFs } {
+                std.sys.Fs.make_dir_all("r/runtime")?
+                std.sys.Fs.write_atomic("r/runtime/requirements.txt", s_at(z, 1)?)?
+                let got: Option<bool> = try unpack(data, sum, "r")
+                let want = nth(z, 2)?
+                assert got == want.as_bool()                         // none: refused
+                let left = nth(z, 3)?
+                assert std.sys.Fs.exists("r/app.new")? == (left.len() > 0)
+                if left is .Object { keys, .. } {
+                    for k in keys.view_of() { assert std.sys.Fs.read_text("r/app.new/$k")? == word(left, k) }
+                }
+                let damaged: Option<bool> = try unpack(data, "00", "r")
+                assert damaged.is_none()
+            }
+        }
+    }
+}
+
+priv fn comes(found: Newer) -> str needs { Net, std.sys.Fs } {
+    let done = download(found, "o/app") catch {
+        Wrong { why } => return why,
+        Offline { why } => return why,
+        _ => return "other",
+    }
+    "$done"
+}
+
+test "a download comes from GitHub's own file host, or not at all" {
+    provide { std.sys.MemFs, FakeNet } {
+        let found = Newer { version: "1.2.0", url: "https://github.com/a/b/releases/download/v1.2.0/app.zip", sha256: "00" }
+        for bad in ["https://example.com/x", "http://objects.githubusercontent.com/x", "https://githubusercontent.com.evil.net/x"] {
+            Script.says(reply(302, [("location", "$bad")], ""))
+            assert comes(found) == "the download points away from GitHub"
+        }
+        std.r#test.assert_eq("never followed", Script.asked().len(), 3)
+        Script.says(reply(302, [("Location", "https://objects.githubusercontent.com/x")], ""))
+        Script.says(reply(200, [], "not the file"))
+        std.r#test.assert_eq("another sum", comes(found), "the download is damaged")
+        assert Script.asked()[4].url == "https://objects.githubusercontent.com/x"
+        assert !std.sys.Fs.exists("o/app.new")?
+    }
+}

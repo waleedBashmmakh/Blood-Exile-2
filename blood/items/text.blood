@@ -1,0 +1,212 @@
+namespace items
+
+// ---------- lines and their numbers ----------
+/// A line without its numbers, so it can be looked up: `+45 to maximum Life` -> `# to maximum life`.
+pub fn key(line: str) -> str {
+    let bare = line.replace("−", "-")
+    let marked = std.text.with_capacity(bare.len())
+    let i: u64 = 0
+    while i < bare.len() {
+        if number_at(bare, i) is .Some(n) {
+            marked.push("#")
+            i = n.end
+        } else {
+            let next = items.re.at(bare, i).1
+            marked.push(bare[i..next])
+            i = next
+        }
+    }
+    let out = std.text.with_capacity(marked.len())
+    let gap = false
+    let joined = marked.replace("+#", "#")
+    let j: u64 = 0
+    while j < joined.len() {
+        let c = items.re.at(joined, j)
+        if items.re.is_space(c.0) { gap = true }
+        else {
+            // spaces become one, and none stands at either end
+            if gap && !out.is_empty() { out.push(" ") }
+            gap = false
+            out.push(joined[j..c.1])
+        }
+        j = c.1
+    }
+    items.re.lower(out)
+}
+
+/// The numbers of a line, without the ranges beside them.
+pub fn numbers(line: str) -> Vec<f64> {
+    let bare = line.replace("−", "-")
+    let out: Vec<f64> = []
+    let i: u64 = 0
+    while i < bare.len() {
+        if number_at(bare, i) is .Some(n) {
+            out.push(to_float(bare[i..n.plain]))
+            i = n.end
+        } else { i = items.re.at(bare, i).1 }
+    }
+    out
+}
+
+/// The line as a player reads it, without the ranges the game adds.
+pub fn shown(line: str) -> str {
+    let out = std.text.with_capacity(line.len())
+    let i: u64 = 0
+    while i < line.len() {
+        let c = items.re.at(line, i)
+        out.push(line[i..c.1])
+        i = c.1
+        if items.re.digit(c.0) is .Some(_) && range_at(line, i) is .Some(end) { i = end }
+    }
+    out
+}
+
+/// Modifier parts as one text with their ranges.
+pub fn ranged(parts: [Part]) -> str {
+    let out = ""
+    for n in 0..parts.len() {
+        if n > 0 { out.push(" and ") }
+        let used: u64 = 0
+        for c in parts[n].text.chars() {
+            let x: u32 = c
+            if x != '#' || used >= parts[n].ranges.len() {
+                out.push_char(c)
+                continue
+            }
+            let r = parts[n].ranges[used]
+            used += 1
+            if r.low == r.high { out.push(fmt_g(r.low)) }
+            else if r.high >= 0.0 { out.push("${fmt_g(r.low)}–${fmt_g(r.high)}") }
+            else { out.push("-${fmt_g(-r.high)}–${fmt_g(-r.low)}") }
+        }
+    }
+    out
+}
+
+/// Where a number ends without its range, and with it.
+@derive(Copy)
+priv struct Number { plain: u64, end: u64 }
+
+/// `[+-]?\d+(?:\.\d+)?(?:\((-?[\d.]+)[-–](-?[\d.]+)\))?` at this byte. By hand, because everything is looked up by `key`.
+priv fn number_at(s: str, from: u64) -> Option<Number> {
+    let i = from
+    if s.byte(i) == '+' || s.byte(i) == '-' { i += 1 }
+    let whole = digits(s, i, false)
+    if whole == i { return .None }
+    i = whole
+    if i < s.len() && s.byte(i) == '.' {
+        let more = digits(s, i + 1, false)
+        if more > i + 1 { i = more }
+    }
+    .Some(Number { plain: i, end: range_at(s, i) ?? i })
+}
+
+/// Where the digits from this byte on end. dots: these count too.
+priv fn digits(s: str, from: u64, dots: bool) -> u64 {
+    let i = from
+    while i < s.len() {
+        let c = items.re.at(s, i)
+        if !(items.re.digit(c.0) is .Some(_) || dots && c.0 == '.') { break }
+        i = c.1
+    }
+    i
+}
+
+/// Where a range in brackets ends that begins at this byte: `(20-30)`.
+priv fn range_at(s: str, from: u64) -> Option<u64> {
+    if from >= s.len() || s.byte(from) != '(' { return .None }
+    let i = from + 1
+    if i < s.len() && s.byte(i) == '-' { i += 1 }
+    let low = digits(s, i, true)
+    if low == i || low >= s.len() { return .None }
+    let dash = items.re.at(s, low)
+    if dash.0 != '-' && dash.0 != '–' { return .None }
+    i = dash.1
+    if i < s.len() && s.byte(i) == '-' { i += 1 }
+    let high = digits(s, i, true)
+    if high == i || high >= s.len() || s.byte(high) != ')' { return .None }
+    .Some(high + 1)
+}
+
+/// Python's `float()` of a text made of digits, one point and a sign, in any script.
+pub fn to_float(s: str) -> f64 {
+    let plain = ""
+    for c in s.chars() {
+        let x: u32 = c
+        if items.re.digit(x) is .Some(d) { plain.push_u64(d.to_u64()) }
+        else if x != '+' { plain.push_char(c) }
+    }
+    std.num.parse_f64(plain) ?? 0.0
+}
+
+/// Python's `int()` of a text of digits, in any script; what is too large stays at the largest.
+pub fn to_int(s: str) -> i64 {
+    let n: i64 = 0
+    for c in s.chars() {
+        let x: u32 = c
+        if items.re.digit(x) is .Some(d) {
+            if n > 900_000_000_000_000_000 { return std.i64.MAX }
+            n = n * 10 + d.to_i64()
+        }
+    }
+    n
+}
+
+/// Python's `f"{x:g}"`: six digits at most, and no zeros at the end.
+pub fn fmt_g(x: f64) -> str {
+    let size = std.f64.abs(x)
+    if size == 0.0 { return "0" }
+    if size >= 999999.5 || size < 0.0001 {
+        let sci = std.text.fmt_f64_sci(x, 5)
+        let e = sci.find("e") ?? sci.len()
+        let front = sci[..e].clone()
+        let out = no_zeros(front)
+        out.push(sci[e..])
+        return out
+    }
+    let decimals: u64 = 5
+    let next: f64 = 10.0
+    while size >= next && decimals > 0 {
+        next *= 10.0
+        decimals -= 1
+    }
+    next = 1.0
+    while size < next {
+        next /= 10.0
+        decimals += 1
+    }
+    no_zeros(std.text.fmt_f64_fixed_ties_even(x, decimals))
+}
+
+priv fn no_zeros(s: str) -> str {
+    if !s.contains(".") { return s.clone() }
+    let to = s.len()
+    while s.byte(to - 1) == '0' { to -= 1 }
+    if s.byte(to - 1) == '.' { to -= 1 }
+    s[..to].clone()
+}
+
+/// Python's `round(x, 1)`.
+pub fn round1(x: f64) -> f64 { std.num.parse_f64(std.text.fmt_f64_fixed_ties_even(x, 1)) ?? x }
+
+/// Python's `sum()`: since 3.12 it keeps what gets lost between large and small numbers, and that can decide a tie.
+/// Whole numbers count as Python's `int`, which it adds as they are.
+pub fn py_sum(xs: [f64]) -> f64 {
+    let total: f64 = 0.0
+    let lost: f64 = 0.0
+    let begun = false               // whether a number that is not whole came already
+    for x in xs {
+        if !begun || x == std.f64.floor(x) {
+            total += x
+            begun = begun || x != std.f64.floor(x)
+            continue
+        }
+        let t = total + x
+        lost += if std.f64.abs(total) >= std.f64.abs(x) { (total - t) + x } else { (x - t) + total }
+        total = t
+    }
+    total + lost
+}
+
+/// For sorting numbers downwards; equal ones stay in their order.
+priv fn largest_first(a: f64, b: f64) -> Ordering { if a > b { .Less } else if a < b { .Greater } else { .Equal } }

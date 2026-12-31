@@ -1,0 +1,45 @@
+/// data/bonuses.json: what the campaign gives for good, and where.
+namespace book
+
+/// One bonus. `zone`: the area's name in the log, if it is known.
+pub struct Bonus { pub act: i64, pub name: str, pub area: str, pub reward: str, pub zone: Option<str> }
+
+/// Every bonus in the order of data/bonuses.json (`mapreader.table()["acts"]`).
+pub fn bonuses(data: str) -> Vec<Bonus> needs { std.sys.Fs } fails { std.sys.IoError, Unreadable } {
+    let path = std.path.join(data, "bonuses.json")
+    let raw = std.sys.Fs.read(path)?
+    read_bonuses(raw) catch { e => { fail Unreadable { file: path, why: "$e" } } }
+}
+
+priv fn read_bonuses(raw: [u8]) -> Vec<Bonus> fails { std.json.Bad } {
+    let out: Vec<Bonus> = []
+    let p = std.json.Pull.new(raw)
+    p.enter_object()?
+    while p.next_field_key()? is .Some(k) {
+        if std.text.from_utf8_lossy(k) != "acts" {
+            p.skip_value()?
+            continue
+        }
+        p.enter_object()?
+        while p.next_field_key()? is .Some(n) {
+            let act = std.num.parse_i64(std.text.from_utf8_lossy(n)) ?? 0
+            p.enter_array()?
+            while p.next_elem_kind()? is .Some(_) {
+                let b = Bonus { act, name: "", area: "", reward: "", zone: .None }
+                p.enter_object()?
+                while p.next_field_key()? is .Some(f) {
+                    let field = std.text.from_utf8_lossy(f)
+                    match field {
+                        "name" => { b.name = p.read_str()? }
+                        "area" => { b.area = p.read_str()? }
+                        "reward" => { b.reward = p.read_str()? }
+                        "zone" => { if p.peek_kind()? is .Null { p.read_null()? } else { b.zone = .Some(p.read_str()?) } }
+                        _ => p.skip_value()?
+                    }
+                }
+                out.push(move b)
+            }
+        }
+    }
+    out
+}

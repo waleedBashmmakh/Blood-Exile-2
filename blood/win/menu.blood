@@ -1,0 +1,142 @@
+/// The menu of the tray icon: built from a plain list, shown by a thread of its own.
+///
+/// While a menu of Windows is open, the thread that opened it does nothing else. On the main thread the overlay would
+/// stand still over the game that long, so each time a small thread opens it, posts the answer and ends.
+namespace win
+
+/// The lines of a menu, from top to bottom.
+pub struct Menu { priv rows: Vec<Row> = [] }
+
+priv enum Row {
+    Entry { id: u32, text: str, tick: Tick }
+    Line
+    Open { text: str }
+    Close
+}
+
+@derive(Copy, Eq)
+priv enum Tick { None, Off, On, Dot }
+
+pub fn Menu.new() -> Menu { Menu {} }
+
+/// An entry. What stands behind a tab ("Cheat sheet\tCtrl+Alt+G") goes to the right side. `id`: comes back in `Event.Picked`.
+pub fn Menu.add(mut m: Menu, id: u32, text: str) requires id != 0 {
+    m.rows.push(.Entry { id, text: text.clone(), tick: .None })
+}
+
+/// An entry that is on or off.
+pub fn Menu.tick(mut m: Menu, id: u32, text: str, on: bool) requires id != 0 {
+    m.rows.push(.Entry { id, text: text.clone(), tick: if on { .On } else { .Off } })
+}
+
+/// One of several entries of which one is chosen.
+pub fn Menu.choice(mut m: Menu, id: u32, text: str, on: bool) requires id != 0 {
+    m.rows.push(.Entry { id, text: text.clone(), tick: if on { .Dot } else { .Off } })
+}
+
+pub fn Menu.line(mut m: Menu) { m.rows.push(.Line) }
+
+/// Starts a menu inside this one; what is added until `close` belongs to it.
+pub fn Menu.open(mut m: Menu, text: str) { m.rows.push(.Open { text: text.clone() }) }
+
+pub fn Menu.close(mut m: Menu) { m.rows.push(.Close) }
+
+pub fn Menu.is_empty(m: Menu) -> bool { m.rows.is_empty() }
+
+/// What the menu's thread has to know.
+priv struct MenuJob { desk: u64, rows: Vec<Row>, x: i32, y: i32, front: bool }
+
+const MENU_CLASS: str = "PoE2OverlayMenu"
+
+/// The menu as Windows has it. The one who asked has to destroy it.
+priv fn make_menu(rows: [Row]) -> u64 needs { Os } {
+    let menus: Vec<u64> = [Os.create_menu()]
+    let titles: Vec<str> = []
+    for row in rows {
+        let top = menus[menus.len() - 1]
+        match row {
+            .Entry { id, text, tick } => put_row(top, id, 0, text, tick)
+            .Line => put_row(top, 0, 0, "", .None)
+            .Open { text } => {
+                menus.push(Os.create_menu())
+                titles.push(text.clone())
+            }
+            .Close => end_sub(mut menus, mut titles)
+        }
+    }
+    while menus.len() > 1 { end_sub(mut menus, mut titles) }        // one that nobody closed
+    menus[0]
+}
+
+/// The innermost menu is complete: it becomes an entry of the one around it.
+priv fn end_sub(mut menus: Vec<u64>, mut titles: Vec<str>) needs { Os } {
+    if menus.len() < 2 { return }
+    let sub = menus[menus.len() - 1]
+    menus.truncate(menus.len() - 1)
+    let last = titles.len() - 1
+    put_row(menus[menus.len() - 1], 0, sub, titles[last], .None)
+    titles.truncate(last)
+}
+
+priv fn put_row(menu: u64, id: u32, sub: u64, text: str, tick: Tick) needs { Os } {
+    let words = wide(text)
+    let line = id == 0 && sub == 0
+    let _ = Os.insert_item(menu, 0xFFFFFFFF, 1, MenuItem {
+        mask: if line { 0x100 } else { 0x100 | 0x40 | 0x02 | 0x01 | if sub != 0 { 0x04 } else { 0 } }       // kind, text, id, state, menu
+        kind: if line { 0x800 } else if tick == .Dot { 0x200 } else { 0 }       // a line; a dot instead of a tick
+        state: if tick == .On || tick == .Dot { 0x08 } else { 0 }
+        id
+        sub
+        text: Os.units_address(words)
+    })
+    keep(words)
+}
+
+/// The whole life of the menu's thread.
+priv fn run_menu(move job: MenuJob) needs { Os } {
+    let class = wide(MENU_CLASS)
+    let here = Os.module(0)
+    // registered once; the second time Windows says that it is there already
+    let _ = Os.register_class(WindowClass { size: 80, proc: Os.menu_proc(), instance: here, name: Os.units_address(class) })
+    let hwnd = Os.create_window(0x80, class, 0, 0x80000000, 0, 0, 0, 0, 0, 0, here, 0)
+    keep(class)
+    let menu = make_menu(job.rows)
+    // From the tray the menu needs the keyboard, or a click elsewhere would not close it. From our bar the game has to
+    // keep it, so there a look at the mouse every now and then closes the menu.
+    if job.front { let _ = Os.set_foreground(hwnd) } else { let _ = Os.set_timer(hwnd, 1, 30, 0) }
+    let id = Os.track_menu(menu, 0x0100 | 0x0080 | 0x0002, job.x, job.y, hwnd, 0)      // return the id, no messages, either button
+    let _ = Os.destroy_menu(menu)
+    let _ = Os.destroy_window(hwnd)
+    let _ = Os.post(job.desk, MSG_MENU, id.to_u64(), 0)
+}
+
+@c_fn("win_menu_proc")
+pub fn on_menu_message(hwnd: u64, msg: u32, w: u64, l: i64) -> i64 needs { Os } {
+    if msg == 0x0113 {
+        if (Os.key_state(1) < 0 || Os.key_state(2) < 0) && !over_menu() { let _ = Os.end_menu() }
+        return 0
+    }
+    Os.usual_answer(hwnd, msg, w, l)
+}
+
+/// Whether the mouse is over an open menu.
+priv fn over_menu() -> bool needs { Os } {
+    let p = Point {}
+    let _ = Os.cursor_pos(mut p)
+    let name: [u16; 16] = [0; 16]
+    let _ = Os.class_name(Os.window_at(move p), mut name, 16)
+    narrow(name) == "#32768"
+}
+
+/// Closes the open menu from outside.
+priv fn cancel_menu() needs { Os } {
+    let class = wide(MENU_CLASS)
+    let hwnd: u64 = 0
+    while true {
+        hwnd = Os.next_window(0, hwnd, class, 0)
+        if hwnd == 0 { return }
+        let pid: u32 = 0
+        let _ = Os.window_process(hwnd, mut pid)
+        if pid == Os.process_id() { let _ = Os.post(hwnd, 0x001F, 0, 0) }       // WM_CANCELMODE
+    }
+}

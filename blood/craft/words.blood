@@ -1,0 +1,317 @@
+namespace craft
+
+// Names and sentences.
+
+/// The kinds of base that get armour quality.
+const ARMOUR: [str; 9] = ["Body Armours", "Helmets", "Gloves", "Boots", "Tower Shields", "Targes", "Crest Shields", "Bucklers", "Foci"]
+/// Tag of a modifier -> the Catalyst that makes it stronger.
+const CATALYST: [(str, str); 13] = [("life", "Flesh Catalyst"), ("mana", "Neural Catalyst"), ("defences", "Carapace Catalyst"), ("attribute", "Adaptive Catalyst"), ("fire", "Xoph's Catalyst"), ("cold", "Tul's Catalyst"),
+    ("lightning", "Esh's Catalyst"), ("chaos", "Chayula's Catalyst"), ("physical", "Uul-Netol's Catalyst"), ("attack", "Reaver Catalyst"), ("caster", "Sibilant Catalyst"),
+    ("speed", "Skittering Catalyst"), ("minion", "Necrotic Catalyst")]
+
+pub fn percent(p: f64) -> str {
+    if p >= 0.0995 { return "${std.text.fmt_f64_fixed_ties_even(p * 100.0, 0)}%" }
+    if p >= 0.001 { return "${std.text.fmt_f64_fixed_ties_even(p * 100.0, 1)}%" }
+    "under 0.1%"
+}
+
+/// A whole number with commas: 12,345.
+fn commas(n: i64) -> str {
+    let digits = "$n"
+    let out: str = ""
+    for i in 0..digits.len() {
+        if i > 0 && (digits.len() - i) % 3 == 0 { out.push(",") }
+        out.push(digits[i..i + 1])
+    }
+    out
+}
+
+fn is_space(b: u8) -> bool { b == 32 || b >= 9 && b <= 13 }
+
+fn is_word(b: u8) -> bool { b >= 48 && b <= 57 || b >= 65 && b <= 90 || b >= 97 && b <= 122 || b == 95 || b >= 128 }
+
+/// The text with single spaces, and none around it.
+fn tidy(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let b: [u8] = s
+    for i in 0..b.len {
+        if !is_space(b[i]) { out.push_byte(b[i]) } else if i + 1 < b.len && !is_space(b[i + 1]) && !out.is_empty() { out.push_byte(32) }
+    }
+    out.to_str() ?? ""
+}
+
+fn capital(s: str) -> str {
+    if s.is_empty() { return "" }
+    let b = s.byte(0)
+    if b < 97 || b > 122 { return s.clone() }
+    let out: str = ""
+    out.push_byte(b - 32)
+    out.push(s[1..])
+    out
+}
+
+/// A sentence without the number it begins with: `+# to maximum Life` -> `maximum Life`.
+fn bare(s: str) -> str {
+    let b: [u8] = s
+    let i: u64 = 0
+    if s.starts_with("Adds # to #") { i = 11 } else {
+        if i < b.len && b[i] == 43 { i += 1 }
+        if i >= b.len || b[i] != 35 { return tidy(s) }
+        i += 1
+        if i < b.len && b[i] == 37 { i += 1 }
+    }
+    if i >= b.len || !is_space(b[i]) { return tidy(s) }
+    while i < b.len && is_space(b[i]) { i += 1 }
+    if !s.starts_with("Adds # to #") && i + 2 < b.len && b[i] == 116 && b[i + 1] == 111 && is_space(b[i + 2]) { i += 3 }
+    tidy(s[i..])
+}
+
+/// A wish in few words: 'Maximum Life T3+'.
+pub fn short(goal: items.Goal, pool: items.Pool) -> str {
+    let lads = goal.ladders(pool)
+    if lads.len() == 0 { return "" }
+    let name: str = "any elemental Resistance"
+    if lads.len() == 1 {
+        let parts: Vec<str> = [bare(t) for t in lads[0].texts]
+        name = capital(std.text.join(parts, " and "))
+        let whole = std.text.join(lads[0].texts, " / ")
+        if whole.contains("#%") && !(name.contains("Resistance") || name.contains("Speed") || name.contains("Chance") || name.contains("Bonus")) { name = "% $name" }
+    }
+    if lads[0].mods.len() == 0 { return name }
+    if goal.tier > 1 { "$name T${goal.tier}+" } else { "$name T${goal.tier}" }
+}
+
+/// Where the tier at the end begins (`Life T3+` -> 4), or the length when there is none.
+fn tier_at(s: str) -> u64 {
+    let b: [u8] = s
+    let i = b.len
+    if i > 0 && b[i - 1] == 43 { i -= 1 }
+    let end = i
+    while i > 0 && b[i - 1] >= 48 && b[i - 1] <= 57 { i -= 1 }
+    if i == end || i < 2 || b[i - 1] != 84 || b[i - 2] != 32 { return b.len }
+    i - 2
+}
+
+/// Takes a word out wherever it stands on its own. before: only what comes before it matters.
+fn without_word(s: str, word: str, before: bool) -> str {
+    let b: [u8] = s
+    let out: str = ""
+    let from: u64 = 0
+    let at: u64 = 0
+    while (try s.find_from(word, at)) is .Ok(i) {
+        let end = i + word.len()
+        let alone = (i == 0 || !is_word(b[i - 1])) && (before || end >= b.len || !is_word(b[end]))
+        if alone { out.push(s[from..i]); from = end }
+        at = end
+    }
+    out.push(s[from..])
+    out
+}
+
+/// A wish in very few words, for a small sign: 'Life T3+'.
+pub fn tiny(goal: items.Goal, pool: items.Pool) -> str {
+    let whole = short(goal, pool)
+    let cut = tier_at(whole)
+    let t = whole[0..cut].clone()
+    let tier = whole[cut..].clone()
+    if t.starts_with("% ") {
+        let rest = t[2..]
+        let skip: u64 = if rest.starts_with("Increased ") { 10 } else if rest.starts_with("More ") { 5 } else { 0 }
+        t = "${rest[skip..]} %".trim()
+    }
+    if t.starts_with("Increased ") { t = t[10..].clone() } else if t.starts_with("More ") { t = t[5..].clone() }
+    t = without_word(t.trim(), "Maximum ", true).trim()
+    let level = "Level of all "
+    let at: u64 = 0
+    while (try t.find_from(level, at)) is .Ok(i) {
+        at = i + level.len()
+        if i > 0 && is_word(t.byte(i - 1)) { continue }
+        let .Ok(j) = (try t.find_from(" Skills", at)) else { break }
+        let end = if j > at && t.byte(j - 1) == 115 { j - 1 } else { j }
+        let done = "${t[0..i]}${t[at..end]} levels"
+        at = done.len()
+        done.push(t[j + 7..])
+        t = move done
+    }
+    t = t.replace("Critical Hit Chance", "Crit chance").replace("Critical Damage Bonus", "Crit damage").replace("Resistances", "Res").replace("Resistance", "Res").trim()
+    if t.starts_with("all Elemental Res") || t.starts_with("any elemental Res") {
+        let all = t.starts_with("all")
+        t = "${if all { "All" } else { "Any" }} Res${t[17..]}"
+    }
+    t = t.replace("Rarity of Items found", "Rarity").replace(" Damage as Extra ", " as ")
+    t = without_word(t.trim(), "Rating", false).trim()
+    if t.ends_with(" to Attacks") { t = t[0..t.len() - 11].clone() }
+    t = capital(tidy(t))
+    let n: u64 = 0
+    let at25: u64 = 0
+    for i in 0..t.len() { if t.is_char_boundary(i) { if n == 25 { at25 = i }; n += 1 } }
+    if n >= 27 { t = "${t[0..at25].trim()}…" }
+    t.push(tier)
+    t
+}
+
+/// A use in a few words, for the end of a sentence.
+pub fn brief(use: Use) -> str {
+    if use.items.len() == 0 { return "take a new base" }
+    let out: str = ""
+    if use.kind == "mark" && use.count > 1 { out.push("${use.count} × ") }
+    out.push(use.items[0])
+    if use.items.len() > 1 { out.push(" with "); out.push(std.text.join(use.items.slice(1, use.items.len()), " and ")) }
+    if use.kind == "mark" { out.push(", then reforge") }
+    out
+}
+
+/// What the words of a step need to know besides the odds.
+struct Told {
+    pool: view items.Pool
+    item: view items.Item
+    /// places in `item.affixes` of what fills a wish, and of what a Flux will turn
+    there: Vec<u64>
+    flux: Vec<u64>
+}
+
+/// A step with where it leads: with luck to `go`, without to one of `bad` (chance, state), the likeliest first.
+struct Taken { step: Step, go: u64, bad: Vec<(f64, u64)> }
+
+/// The wishes that are new in state b, none when one is lost.
+fn Maker.gained(m: Maker, had: u64, b: u64) -> Vec<u64> {
+    let now = if b == m.done { m.full } else if b == m.again { 0 } else { m.mask[b].to_u64() }
+    if had & ~now != 0 { return [] }
+    [i for i in 0..m.goals.len() if ((now & ~had) >> i) & 1 == 1]
+}
+
+/// Whether one outcome comes before another: the likelier first, then the one with the higher number.
+fn likelier(a: (f64, u64), b: (f64, u64)) -> bool { a.0 > b.0 || a.0 == b.0 && a.1 > b.1 }
+
+/// One use in a state as a step in pictures and words. first: it is what to do now with the item at hand.
+fn Maker.one(m: Maker, at: u64, pair: u64, told: Told, first: bool) -> Taken {
+    let use = m.pu[pair].to_u64()
+    let outs = m.outcomes(at, .Some(pair))
+    let had = m.mask[at].to_u64()
+    let worth = m.V[at]
+    let hits: Vec<(f64, u64)> = [o for o in outs if m.gained(had, o.1).len() > 0]
+    let fine: Vec<(f64, u64)> = [o for o in outs if o.1 != m.again && (o.1 == m.done || m.V[o.1] <= worth + 0.000001)]
+    let go = m.done
+    if hits.len() > 0 {
+        let top: f64 = -1.0
+        for o in hits {
+            let k = o.0 * std.f64.max(worth - (if o.1 == m.done { 0.0 } else { m.V[o.1] }), 0.000001)
+            if k > top { top = k; go = o.1 }
+        }
+    } else {
+        let best: (f64, u64) = (-1.0, 0)
+        for o in fine { if likelier(o, best) { best = o } }
+        if fine.len() == 0 { for o in outs { if likelier(o, best) { best = o } } }
+        go = best.1
+    }
+    let by: Vec<(u64, f64)> = []            // wish -> how likely it comes
+    for o in hits {
+        for i in m.gained(had, o.1) {
+            if by.find_index({ x => x.0 == i }) is .Some(k) { by[k].1 += o.0 } else { by.push((i, o.0)) }
+        }
+    }
+    let some: Vec<f64> = if hits.len() > 0 { [o.0 for o in hits] } else { [o.0 for o in fine] }
+    let bad: Vec<(f64, u64)> = [o for o in outs if o.1 != go && m.gained(had, o.1).len() == 0]
+    bad.sort_by { (a: (f64, u64), b: (f64, u64)) -> Ordering => if likelier(a, b) { .Less } else if likelier(b, a) { .Greater } else { .Equal } }
+    by.sort_by { (a: (u64, f64), b: (u64, f64)) -> Ordering => before(b.1, a.1) }
+    let step = m.say(use, by, std.f64.min(sum(some), 1.0), bad, at, told, first)
+    Taken { step: move step, go, bad: move bad }
+}
+
+/// by: (wish, how likely it comes), the likeliest first.
+fn Maker.say(m: Maker, number: u64, by: [(u64, f64)], chance: f64, bad: [(f64, u64)], at: u64, told: Told, first: bool) -> Step {
+    let use = m.uses[number]
+    let pool = told.pool
+    let kind = use.kind
+    let orb: str = if use.items.len() > 0 { use.items[0].clone() } else { "" }
+    let omens: Vec<str> = if use.items.len() > 1 { use.items.slice(1, use.items.len()) } else { [] }
+    let goal: str = if use.goal >= 0 { short(m.goals[use.goal.to_u64()], pool) } else { "" }
+    let any = by.len > 0
+    let hope: str = ""
+    for k in 0..std.num.min(by.len, 4) {
+        if k > 0 { hope.push(", ") }
+        hope.push(short(m.goals[by[k].0], pool))
+        if by.len > 1 { hope.push(" (${percent(by[k].1)})") }
+    }
+    let title = orb.clone()
+    let text: str = ""
+    if kind == "transmute" {
+        title = "$orb on a white ${told.item.base}"
+        text = if any { "You want $hope." } else { "It becomes magic." }
+    } else if kind == "augment" {
+        text = if any { "Fills the free side. You want $hope." } else { "Fills the free side." }
+    } else if kind == "regal" {
+        text = if any { "Makes it rare and adds one. You want $hope." } else { "Makes it rare; any modifier will do." }
+    } else if kind == "alchemy" {
+        text = "Makes it rare with four new modifiers. You want $hope."
+    } else if kind == "essence" {
+        text = "Makes it rare and adds $goal${if chance > 0.99 { " for certain." } else { "." }}"
+    } else if kind == "exalt" {
+        let side = if use.side != "" { "a ${use.side}" } else { "one modifier" }
+        text = "Adds $side. ${if any { "You want $hope." } else { "Any will do." }}"
+    } else if kind == "chaos" {
+        let what = if use.items.contains("Omen of Whittling") { "the modifier of the lowest level" } else if use.side != "" { "a random ${use.side}" } else { "a random modifier" }
+        text = "Swaps $what for a new one. ${if any { "You want $hope." } else { "" }}"
+    } else if kind == "annul" {
+        text = if use.items.contains("Omen of Light") { "Takes the Desecrated modifier off." } else { "Takes a random ${if use.side != "" { use.side.clone() } else { "modifier" }} off, to make room." }
+    } else if kind == "swap" {
+        text = "Takes a random ${if use.side != "" { use.side.clone() } else { "modifier" }} off and adds $goal${if chance > 0.5 || !any { " for certain." } else { "." }}"
+    } else if kind == "bone" {
+        text = "Adds a hidden ${if use.side != "" { use.side.clone() } else { "modifier" }}"
+        if m.open[at] != 3 { text.push("; on a full item a random ${if use.side != "" { use.side.clone() } else { "one" }} goes first") }
+        text.push(". Reveal it at the Well of Souls and take $hope if it is offered.")
+    } else if kind == "fracture" {
+        text = "Locks one modifier at random for good. You want one of your own: ${percent(chance)}."
+    } else if kind == "flux" {
+        let wrong: str = "the wrong resistance"
+        if first && told.flux.len() > 0 { if told.item.affixes[told.flux[0]].text != "" { wrong = told.item.affixes[told.flux[0]].text.clone() } }
+        text = "Turns $wrong into $goal, just as strong."
+        if use.count > 1 { text.push(" It picks at random between the resistances it can turn; use the other Flux to correct a wrong one.") }
+    } else if kind == "mark" {
+        if use.count > 1 { title = "${use.count} × $orb" }
+        let bad_now: Vec<str> = []
+        if first { for k in 0..told.item.affixes.len() { if !told.there.contains(k) && !told.flux.contains(k) { bad_now.push(told.item.affixes[k].text.replace("\n", " / ")) } } }
+        text = "Put one on ${if use.count > 1 { "each modifier" } else { "a modifier" }} you don't want"
+        if use.items.find_index({ x => x.contains("Blood") }).is_some() { text.push(" (the Bloodvial on a suffix)") }
+        text.push(", then reforge once at the Reforging Bench. They become new, locked modifiers. You want $hope.")
+        if bad_now.len() > 0 && bad_now.len().to_i64() == use.count { text.push(" Put them on: ${std.text.join(bad_now, "; ")}.") }
+    }
+    let said: Vec<str> = []
+    if omens.len() > 0 && kind != "mark" {
+        said.push("First right-click ${std.text.join(omens, " and ")} in your inventory so that ${if omens.len() > 1 { "they are" } else { "it is" }} active.")
+    } else if omens.len() > 0 {
+        title.push(" + ")
+        title.push(std.text.join(omens, " + "))
+    }
+    text = text.trim()
+    if text != "" { said.push(move text) }
+    let step = Step { kind: kind.clone(), title: move title, items: use.items.clone(), count: use.count, chance }
+    // what to do when it did not work: (again, base or then; the items for that; the same in words)
+    if bad.len > 0 && chance <= 0.995 {
+        let b = bad[0].1
+        let now = m.use_at(b)
+        if b == m.again {
+            step.miss = "base"
+            said.push(if kind == "fracture" { "If it misses, take a new base." } else { "If it misses, this item is finished: take a new base." })
+        } else if b == at || now == .Some(number) {
+            step.miss = "again"
+            let tries = std.f64.round_ties_even(1.0 / std.f64.max(chance, 0.000001)).to_i64()
+            said.push("Not it? The same again, about ${commas(std.num.max(tries, 2))} tries.")
+        } else if now is .Some(k) {
+            if m.uses[k].kind == "restart" {
+                step.miss = "base"
+                said.push("Not it? Take a new base.")
+            } else {
+                step.miss = "then"
+                step.miss_items = m.uses[k].items.clone()
+                said.push("Not it? Then ${brief(m.uses[k])}. Copy the item again to see how it goes on.")
+            }
+        }
+    }
+    step.text = std.text.join(said, " ")
+    if kind == "flux" { step.want = [tiny(m.goals[use.goal.to_u64()], pool)] } else if kind == "fracture" { step.want = ["Lock a good one"] } else {
+        step.want = [tiny(m.goals[by[k].0], pool) for k in 0..std.num.min(by.len, 4)]
+    }
+    if !any && (kind == "regal" || kind == "exalt" || kind == "augment" || kind == "transmute") { step.chance = 1.0 }        // whatever comes is fine
+    step
+}

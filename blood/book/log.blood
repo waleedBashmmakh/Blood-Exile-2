@@ -1,0 +1,116 @@
+/// Reading the lines of the game's log.
+namespace book
+
+/// `Generating level 22 area "G2_4_1"`: the level, where the name stands, and where the match ends.
+@derive(Copy)
+priv struct Went { level: i64, from: u64, to: u64, end: u64 }
+
+/// The next area in the log.
+priv fn next_area(log: [u8], start: u64) -> Option<Went> {
+    let at = std.bytes.find(log, start, log.len(), WENT)
+    while at < log.len() {
+        let from = at + WENT.len()
+        let n = digits(log, from)
+        let middle = " area \""
+        if n > from && log[n..log.len()].starts_with(middle) {
+            let name = n + middle.len()
+            let to = std.bytes.find_byte(log, name, log.len(), '"')
+            if to > name && to < log.len() { return .Some(Went { level: whole(log[from..n]), from: name, to, end: to + 1 }) }
+        }
+        at = std.bytes.find(log, at + 1, log.len(), WENT)
+    }
+    .None
+}
+
+/// `Name (Class) is now level 12`: where the name ends, and the level.
+priv fn levelled(line: [u8], from: u64) -> Option<(u64, i64)> {
+    let name = from
+    while name < line.len() && !is_space(line[name]) { name += 1 }
+    if name == from || !line[name..line.len()].starts_with(" (") { return .None }
+    let close = std.bytes.find_byte(line, name + 2, line.len(), ')')
+    let middle = ") is now level "
+    if close == name + 2 || !line[close..line.len()].starts_with(middle) { return .None }
+    let n = digits(line, close + middle.len())
+    if n == close + middle.len() || !only_space(line[n..line.len()]) { return .None }
+    .Some((name, whole(line[close + middle.len()..n])))
+}
+
+/// `You have received 2 Passive Skill Points.`: how many.
+priv fn received(line: [u8], from: u64) -> Option<i64> {
+    let start = "You have received "
+    if !line[from..line.len()].starts_with(start) { return .None }
+    let at = from + start.len()
+    let what = " Passive Skill Point"
+    if at == line.len() || (line[at] != '2' && line[at] != 'a') || !line[at + 1..line.len()].starts_with(what) { return .None }
+    let end = at + 1 + what.len()
+    if end < line.len() && line[end] == 's' { end += 1 }
+    if end == line.len() || line[end] != '.' || !only_space(line[end + 1..line.len()]) { return .None }
+    .Some(if line[at] == '2' { 2 } else { 1 })
+}
+
+/// Where the digits that start here end.
+priv fn digits(log: [u8], from: u64) -> u64 {
+    let n = from
+    while n < log.len() && log[n] >= '0' && log[n] <= '9' { n += 1 }
+    n
+}
+
+/// The number these digits make; one too large for a game stays the largest there is.
+priv fn whole(digits: [u8]) -> i64 {
+    let n: i64 = 0
+    for d in digits {
+        if n > 900_000_000_000_000_000 { return std.i64.MAX }
+        n = n * 10 + (d - '0').to_i64()
+    }
+    n
+}
+
+/// `\s` of a pattern for bytes.
+priv fn is_space(b: u8) -> bool { b == ' ' || (b >= 9 && b <= 13) }
+
+priv fn only_space(rest: [u8]) -> bool {
+    for b in rest { if !is_space(b) { return false } }
+    true
+}
+
+/// Text from bytes that should be plain letters; anything else becomes a �.
+priv fn ascii(name: [u8]) -> str {
+    let out = ""
+    for b in name {
+        if b < 128 { out.push_byte(b) } else { out.push("\u{fffd}") }
+    }
+    out
+}
+
+/// How many bytes the finished lines take.
+priv fn after_last_line(log: [u8]) -> u64 { if std.bytes.rfind_byte(log, '\n') is .Some(at) { at + 1 } else { 0 } }
+
+/// The path of another file in the same folder. (`std.path.parent` knows only `/`, also on Windows.)
+priv fn beside(path: str, name: str) -> str {
+    let how = std.path.host_flavor()
+    std.path.join_in(how, std.path.parent_in(how, path) ?? "", name)
+}
+
+priv fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { _ => { return false } }
+    st.kind is .File
+}
+
+priv fn file_size(path: str) -> Option<u64> needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { _ => { return .None } }
+    .Some(st.len)
+}
+
+/// Adds the file from this place to its end to `into`; returns the size of the file.
+priv fn read_from(path: str, at: u64, mut into: std.bytes.Bytes) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let size = std.sys.Fs.size(fd)?
+    let next = at
+    while next < size {
+        let n = std.sys.Fs.read_at(fd, next, size - next, mut into)?
+        if n == 0 { break }
+        next += n
+    }
+    size
+}

@@ -1,0 +1,278 @@
+/// The frame on the item itself, with the next step on its corner. For a few seconds after each look it says it in words
+/// too. Clicks go through it to the game. A frame stays while its item is there to be seen, and only then.
+namespace app.frame
+
+/// Where an item lay when it was copied, and what it looked like there.
+pub struct Spot {
+    /// the game's picture then
+    pub game: win.Rect
+    /// the item, in pixels of the screen
+    pub at: eyes.Rect
+    pub look: Vec<f32>
+}
+
+@derive(Copy, Eq, Show) pub enum State { Wait, Go, Done, Stuck }
+
+/// The frame of one item on the bench.
+pub struct Frame {
+    pub spot: Option<Spot> = .None
+    pub shown: bool = false
+    pub state: State = .Wait
+    /// the next step: what kind it is, what is used for it, and how likely it brings something
+    pub kind: str = ""
+    pub item: str = ""
+    pub chance: f64 = 1.0
+    pub words: str = ""
+    /// when the words go, in seconds; it is counted from when they could first be read
+    priv until: Option<f64> = .None
+    /// the mouse is on the item: only the frame stays, for the game's own item box opens there
+    pub quiet: bool = false
+    /// another item is open in the window
+    pub faint: bool = false
+}
+
+pub fn Frame.new() -> Frame { Frame {} }
+
+priv const READ: f64 = 7.0          // seconds the words stay
+priv const PAD: f64 = 46.0          // room around the item for the corner, and for the words at its sides
+priv const SIDE: f64 = 190.0
+priv const SMALL: u64 = 24
+
+/// An item was copied. rgb: a picture of the game; where_: the mouse, in pixels of the screen; layouts and state: the open
+/// tab of the stash, which can have a place for crafting. `.None`: it is not certain where the item lies.
+pub fn place_of(rgb: eyes.Picture, game: win.Rect, base: str, where_: (i64, i64), facts: items.Facts, state: Option<eyes.StashState>, layouts: [eyes.Layout]) -> Option<Spot> {
+    let .Some(size) = facts.craft.sizes.get_cloned(base) else { return .None }
+    let slots: Vec<eyes.Rect> = []
+    if state is .Some(st) {
+        for sl in layouts[st.layout].slots {
+            if (sl.name ?? "").is_empty() && sl.w > 90.0 { slots.push(eyes.slot_rect(sl, st.origin, st.scale)) }
+        }
+    }
+    let .Some(r) = eyes.spot.find(rgb, ((where_.0 - game.x).to_f64(), (where_.1 - game.y).to_f64()), (size.w.to_u64(), size.h.to_u64()), slots) else { return .None }
+    let part = rgb.part(whole(r.x), whole(r.y), whole(r.x + r.w), whole(r.y + r.h))
+    .Some(Spot { game, at: eyes.Rect { x: game.x.to_f64() + r.x, y: game.y.to_f64() + r.y, w: r.w, h: r.h }, look: glance(part) })
+}
+
+priv fn whole(x: f64) -> i64 { x.round_ties_even().to_i64() }
+
+/// What an item looks like, small and without its edge and the corner that the frame uses.
+pub fn glance(rgb: eyes.Picture) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled(SMALL * SMALL, 0.0)
+    if rgb.width == 0 || rgb.height == 0 { return out }
+    let (xs, ys) = (points(rgb.width), points(rgb.height))
+    let sum: f64 = 0.0
+    for j in 0..SMALL {
+        for i in 0..SMALL {
+            if j >= 15 && i >= 13 { continue }
+            let (r, g, b) = rgb.at(xs[i], ys[j])
+            let most = std.num.max(r, std.num.max(g, b)).to_f64()
+            out[j * SMALL + i] = most.to_f32()
+            sum += most
+        }
+    }
+    let mean = (sum / (SMALL * SMALL).to_f64()).to_f32()
+    let size: f64 = 0.0
+    for x in mut out {
+        x -= mean
+        size += (x * x).to_f64()
+    }
+    let long = std.f64.sqrt(size).to_f32()
+    if long > 0.0 { for x in mut out { x = x / long } }
+    out
+}
+
+/// 24 places from 12 % to 88 % of a side.
+priv fn points(n: u64) -> Vec<u64> {
+    let (first, last) = (n.to_f64() * 0.12, n.to_f64() * 0.88)
+    let step = (last - first) / (SMALL - 1).to_f64()
+    [if i + 1 == SMALL { last.to_u64() } else { (i.to_f64() * step + first).to_u64() } for i in 0..SMALL]
+}
+
+/// Whether two looks show the same thing.
+pub fn same(a: [f32], b: [f32]) -> bool {
+    let sum: f64 = 0.0
+    for i in 0..std.num.min(a.len, b.len) { sum += (a[i] * b[i]).to_f64() }
+    sum > 0.7
+}
+
+/// Whether the item can still be seen where it was. peek: that part of the screen, just as the player sees it.
+pub fn Frame.in_place(f: Frame, game: Option<win.Rect>, peek: (win.Rect) -> Option<eyes.Shot>) -> bool {
+    let .Some(s) = f.spot else { return false }
+    if game != Option.Some(s.game) { return false }
+    let .Some(now) = peek(win.Rect { x: whole(s.at.x), y: whole(s.at.y), w: whole(s.at.w), h: whole(s.at.h) }) else { return false }
+    same(glance(now.picture()), s.look)
+}
+
+/// Whether an item was copied at this very place before (`known_job`).
+pub fn Frame.is_at(f: Frame, at: eyes.Rect) -> bool {
+    let .Some(s) = f.spot else { return false }
+    (s.at.x - at.x).abs() + (s.at.y - at.y).abs() < std.f64.min(at.w, at.h) / 2.0
+}
+
+/// The item was copied here. on: whether frames are wanted (the setting `craft_frame`).
+pub fn Frame.put(mut f: Frame, move spot: Option<Spot>, on: bool, plan: Option<view craft.Plan>, goals: bool) {
+    f.shown = spot.is_some() && on
+    f.spot = move spot
+    if !f.shown { return }
+    f.tell(plan, goals)
+    f.quiet = true
+    f.faint = false
+}
+
+/// What the corner shows: the next step, a tick when it is finished, nothing while it is worked out. goals: whether
+/// anything is wished for.
+pub fn Frame.tell(mut f: Frame, plan: Option<view craft.Plan>, goals: bool) {
+    f.state = .Wait
+    f.kind = ""
+    f.item = ""
+    f.chance = 1.0
+    let title: str = ""
+    if plan is .Some(p) {
+        f.state = if p.done { .Done } else if !p.trouble.is_empty() { .Stuck } else { .Go }
+        if p.steps.len() > 0 {
+            let st = p.steps[0]
+            f.kind = st.kind.clone()
+            if st.items.len() > 0 { f.item = st.items[0].clone() }
+            f.chance = st.chance
+            title = st.title.clone()
+        }
+    }
+    f.until = .None
+    f.words = if !goals { "What do you want on it?" } else {
+        match f.state {
+            .Wait => ""
+            .Done => "Finished"
+            .Stuck => "Change what you want"
+            .Go => if f.kind == "restart" { "Take a new base" } else if !f.item.is_empty() { "Use ${f.item}" } else { title }
+        }
+    }
+}
+
+/// Some three times a second while there are frames. mouse: in pixels of the screen; bright: this item is open in the
+/// window, or all are; now: seconds. Returns whether something changed.
+pub fn Frame.watch(mut f: Frame, mouse: (i64, i64), bright: bool, game: Option<win.Rect>, now: f64, peek: (win.Rect) -> Option<eyes.Shot>) -> bool {
+    let .Some(s) = f.spot else { return false }
+    let before = (f.quiet, f.faint, f.shown, f.words.is_empty())
+    let (x, y) = (mouse.0.to_f64(), mouse.1.to_f64())
+    f.quiet = s.at.x <= x && x < s.at.x + s.at.w && s.at.y <= y && y < s.at.y + s.at.h
+    f.faint = !bright
+    // an orb in the hand covers the item under the mouse
+    if !f.quiet || !f.shown || game.is_none() { f.shown = f.in_place(game, peek) }
+    if f.shown && !f.quiet && !f.faint && !f.words.is_empty() {
+        if f.until is .Some(end) { if now >= end { f.words = "" } } else { f.until = .Some(now + READ) }
+    }
+    before != (f.quiet, f.faint, f.shown, f.words.is_empty())
+}
+
+// ---------- the window ----------
+/// One frame as it is drawn.
+pub struct Drawn {
+    /// the item: on the screen at first, and in the window once `window` had it
+    pub at: eyes.Rect
+    pub game: win.Rect
+    pub state: State
+    pub faint: bool
+    pub words: str
+    /// the sign or picture on the corner, or nothing
+    pub corner: bool
+    pub kind: str
+    pub item: str
+    pub chance: f64
+}
+
+/// All frames together: they share one window, as large as it has to be.
+pub struct Frames { pub at: win.Rect, pub s: f64, pub list: Vec<Drawn> }
+
+/// Adds the frame to those that can be seen, if it can.
+pub fn Frame.add(f: Frame, mut to: Vec<Drawn>) {
+    if !f.shown { return }
+    let .Some(p) = f.spot else { return }
+    to.push(Drawn {
+        at: p.at, game: p.game, state: f.state, faint: f.faint, words: if f.quiet || f.faint { "" } else { f.words.clone() }
+        corner: !f.quiet && (f.state is .Go || f.state is .Done), kind: f.kind.clone(), item: f.item.clone(), chance: f.chance
+    })
+}
+
+/// The window for these frames, or none.
+pub fn window(move list: Vec<Drawn>) -> Option<Frames> {
+    if list.is_empty() { return .None }
+    let g = list[0].game
+    let s = std.f64.min(std.f64.max(g.h.to_f64() / 1600.0, 0.82), g.h.to_f64() / 900.0)
+    let (x0, y0, x1, y1) = (1.0e9f64, 1.0e9f64, -1.0e9f64, -1.0e9f64)
+    for d in list {
+        x0 = std.f64.min(x0, d.at.x - SIDE * s)
+        y0 = std.f64.min(y0, d.at.y - PAD * s)
+        x1 = std.f64.max(x1, d.at.x + d.at.w + SIDE * s)
+        y1 = std.f64.max(y1, d.at.y + d.at.h + PAD * s)
+    }
+    // the words have to stay inside the game, and so has the window
+    x0 = std.f64.max(x0.floor(), g.x.to_f64())
+    y0 = std.f64.max(y0.floor(), g.y.to_f64())
+    x1 = std.f64.min(x1.ceil(), (g.x + g.w).to_f64())
+    y1 = std.f64.min(y1.ceil(), (g.y + g.h).to_f64())
+    for d in mut list {
+        d.at.x -= x0
+        d.at.y -= y0
+    }
+    .Some(Frames { at: win.Rect { x: x0.to_i64(), y: y0.to_i64(), w: (x1 - x0).to_i64(), h: (y1 - y0).to_i64() }, s, list })
+}
+
+/// The pictures it needs.
+pub fn Frames.pictures(all: Frames) -> Vec<str> {
+    let out: Vec<str> = []
+    for d in all.list { if d.corner && !d.item.is_empty() { out.push(d.item.clone()) } }
+    out
+}
+
+pub fn Frames.draw<M>(all: Frames, k: f64, pics: app.icons.Shown, mut v: ui.View<M>) {
+    v.stack("frames", ui.Box.fill()) { mut v =>
+        for i in 0..all.list.len() { one(all.list[i], i, all.s * k, k, all.at.w.to_f64() * k, pics, mut v) }
+    }
+}
+
+priv fn one<M>(d: Drawn, ix: u64, s: f64, k: f64, room: f64, pics: app.icons.Shown, mut v: ui.View<M>) {
+    let color = match d.state { .Done => app.look.good(), .Stuck => app.look.warn(), _ => app.look.live() }
+    let (x, y, w, h) = (d.at.x * k, d.at.y * k, d.at.w * k, d.at.h * k)
+    // a soft light around a clear line; faint: only a thin one
+    let lines: Vec<(f64, f64)> = if d.faint { [(1.8, 0.745)] } else { [(9.0, 0.149), (5.0, 0.314), (2.4, 1.0)] }
+    for i in 0..lines.len() {
+        let (wide, strong) = lines[i]
+        let out = k + wide * s / 2.0
+        let st = v.style(ui.Style { border: .Some(color.with_alpha(strong.to_f32())), border_w: (wide * s).to_f32(), radius: (4.0 * s + wide * s / 2.0).to_f32() })
+        let g = app.hud.at(mut v, "line", ix * 4 + i, std.f64.max(0.0, x - out), std.f64.max(0.0, y - out), w + 2.0 * out, h + 2.0 * out)
+        v.rect("l", ui.Box { h: .Fill, style: st })
+        v.end(move g)
+    }
+    let dark = ui.Color.from_rgb(0x0c0c0eu32, 0.965)
+    if !d.words.is_empty() {
+        let font = app.look.face((app.hud.letter(14.0 * s / k) * k).to_f32(), true, .Center)
+        let wide = v.measure_text(d.words, font).to_f64() + 22.0 * s
+        let left = std.f64.max(0.0, std.f64.min(std.f64.max(x + w / 2.0 - wide / 2.0, 4.0 * s), room - wide - 4.0 * s))
+        let ground = v.style(ui.Style { bg: .Some(dark), border: .Some(color), border_w: (1.3 * k).to_f32(), radius: (6.0 * s).to_f32() })
+        let st = v.style(ui.Style { font, color: .Some(app.look.text()), text_trim: .Cap })
+        app.hud.tag(mut v, "words", ix, eyes.Rect { x: left, y: std.f64.max(0.0, y - 36.0 * s), w: wide, h: 27.0 * s }, d.words, ground, st)
+    }
+    if !d.corner { return }
+    let r = 21.0 * s
+    let round = v.style(ui.Style { bg: .Some(dark), border: .Some(color), border_w: (2.0 * s).to_f32(), corners: .Circle })
+    let g = app.hud.at(mut v, "corner", ix, x + w - r - s, y + h - r - s, 2.0 * r + 2.0 * s, 2.0 * r + 2.0 * s)
+    let picture = if d.state is .Done || d.item.is_empty() { Option<ui.ImageId>.None } else { pics.get(d.item) }
+    v.col("c", ui.Box { h: .Fill, align: .Center, justify: .Center, style: round }) { mut v =>
+        match picture {
+            .Some(id) => v.image("i", ui.Size.new((32.0 * s).to_f32(), (32.0 * s).to_f32()), id)
+            .None => {
+                let kind = if d.state is .Done { app.look.Sign.Done } else { match d.kind { "reveal" => app.look.Sign.Well, "reforge" => app.look.Sign.Bench, _ => app.look.Sign.Base } }
+                if d.state is .Done || d.item.is_empty() { app.look.sign(mut v, "s", (2.0 * r).to_f32(), kind, color) }
+            }
+        }
+    }
+    v.end(move g)
+    if d.state is .Done || d.item.is_empty() || d.chance >= 0.995 { return }
+    let font = app.look.face((app.hud.letter(13.0 * s / k) * k).to_f32(), true, .Center)
+    let says = craft.percent(d.chance)
+    let wide = v.measure_text(says, font).to_f64() + 10.0 * s
+    let ink = if d.chance > 0.5 { app.look.good() } else if d.chance > 0.12 { app.look.bright() } else { app.look.warn() }
+    let ground = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x08080au32, 0.933)), radius: (5.0 * s).to_f32() })
+    let st = v.style(ui.Style { font, color: .Some(ink), text_trim: .Cap })
+    app.hud.tag(mut v, "chance", ix, eyes.Rect { x: std.f64.max(0.0, x + w - r - wide + 6.0 * s), y: y + h - s, w: wide, h: 18.0 * s }, says, ground, st)
+}

@@ -1,0 +1,110 @@
+/// The forms that text and pictures have in the clipboard, in memory of our own. The real clipboard stays untouched.
+namespace win
+
+test "text for the clipboard and back" {
+    provide { Windows } {
+        for s in ["", "Rarity: Rare\nSapphire Ring\n--------\n+38% to Fire Resistance\n", "\u{2264} \u{1F600} \u{062A}"] {
+            let h = global_of_text(s)
+            assert h != 0 && text_of_global(h) == s
+            let _ = Os.global_free(h)
+        }
+        let h = global_of_text("a\nb\r\nc")
+        let units: [u16; 9] = [0; 9]
+        Os.copy_units_out(mut units, Os.global_lock(h), 18)
+        let want: [u16; 9] = [97, 13, 10, 98, 13, 10, 99, 0, 0]
+        assert units[..8] == want[..8]              // as Qt writes it
+        let _ = Os.global_unlock(h)
+        let _ = Os.global_free(h)
+        assert text_of_global(0) == ""
+    }
+}
+
+/// A piece of memory with these bytes in it.
+priv fn piece(bytes: [u8]) -> u64 needs { Os } {
+    let h = Os.global_alloc(2, bytes.len())
+    Os.copy_in(Os.global_lock(h), bytes, bytes.len())
+    let _ = Os.global_unlock(h)
+    h
+}
+
+priv fn head(size: u32, w: i32, h: i32, bits: u16, comp: u32, used: u32) -> Vec<u8> {
+    let b: Vec<u8> = []
+    b.push_u32_le(size)
+    b.push_u32_le(w.to_u32())
+    b.push_u32_le(h.to_u32())
+    b.push_u16_le(1)
+    b.push_u16_le(bits)
+    b.push_u32_le(comp)
+    for n in [0u32, 0, 0, used, 0] { b.push_u32_le(n) }
+    b.resize_u8(size.to_u64(), 0)
+    b
+}
+
+/// What `picture_of_global` makes of it, as text: "2x2 ff0000 ..", or "none".
+priv fn seen(bytes: [u8]) -> str needs { Os } {
+    let h = piece(bytes)
+    let p = Picture {}
+    let ok = picture_of_global(h, mut p)
+    let _ = Os.global_free(h)
+    if !ok { return "none" }
+    let out = "${p.w}x${p.h}"
+    for i in 0..p.w * p.h { out = "$out ${std.enc.hex_str(p.rgb[i * 3..i * 3 + 3])}" }
+    out
+}
+
+test "every kind of picture in the clipboard" {
+    provide { Windows } {
+        let four = "2x2 ff0000 00ff00 0000ff ffffff"
+        let b = head(40, 2, 2, 32, 0, 0)            // from below, as most programs write
+        b.push_bytes([255, 0, 0, 0, 255, 255, 255, 0, 0, 0, 255, 0, 0, 255, 0, 0])
+        std.test.assert_eq_str("32 bits", seen(b), four)
+        b = head(40, 2, -2, 32, 0, 0)               // from above
+        b.push_bytes([0, 0, 255, 0, 0, 255, 0, 0, 255, 0, 0, 0, 255, 255, 255, 0])
+        std.test.assert_eq_str("32 bits from above", seen(b), four)
+        b = head(40, 2, 2, 32, 3, 0)                // Windows' cutting tool: with masks
+        b.push_bytes([0, 0, 255, 0, 0, 255, 0, 0, 255, 0, 0, 0])
+        b.push_bytes([255, 0, 0, 255, 255, 255, 255, 255, 0, 0, 255, 255, 0, 255, 0, 255])
+        std.test.assert_eq_str("masks", seen(b), four)
+        b = head(124, 2, 2, 32, 0, 0)               // the long form
+        b.push_bytes([255, 0, 0, 255, 255, 255, 255, 255, 0, 0, 255, 255, 0, 255, 0, 255])
+        std.test.assert_eq_str("long head", seen(b), four)
+        b = head(40, 2, 2, 24, 0, 0)                // rows are filled up to four bytes
+        b.push_bytes([255, 0, 0, 255, 255, 255, 9, 9, 0, 0, 255, 0, 255, 0, 9, 9])
+        std.test.assert_eq_str("24 bits", seen(b), four)
+        b = head(40, 2, 2, 16, 0, 0)
+        b.push_bytes([0x1F, 0, 0xFF, 0x7F, 0, 0x7C, 0xE0, 3])
+        std.test.assert_eq_str("16 bits", seen(b), four)
+        for (bits, low, high) in [(8u16, [2u8, 3, 0, 0], [0u8, 1, 0, 0]), (4u16, [0x23u8, 0, 0, 0], [0x01u8, 0, 0, 0])] {
+            b = head(40, 2, 2, bits, 0, 4)          // with a table of colours
+            b.push_bytes([0, 0, 255, 0, 0, 255, 0, 0, 255, 0, 0, 0, 255, 255, 255, 0])
+            b.push_bytes(low)
+            b.push_bytes(high)
+            std.test.assert_eq_str("$bits bits", seen(b), four)
+        }
+        b = head(40, 2, 1, 1, 0, 0)
+        b.push_bytes([0, 0, 0, 0, 255, 255, 255, 0, 0x40, 0, 0, 0])
+        std.test.assert_eq_str("1 bit", seen(b), "2x1 000000 ffffff")
+    }
+}
+
+test "a broken picture in the clipboard is none" {
+    provide { Windows } {
+        let points: [u8; 16] = [1; 16]
+        for (what, w, h, bits, comp, used) in [
+            ("no width", 0i32, 2i32, 32u16, 0u32, 0u32), ("less than no width", -2, 2, 32, 0, 0), ("no height", 2, 0, 32, 0, 0),
+            ("more points than there are", 2, 3, 32, 0, 0), ("huge", 32767, 32767, 32, 0, 0), ("too huge", 2_000_000_000, 2_000_000_000, 32, 0, 0),
+            ("the lowest height", 2, -2_147_483_648, 32, 0, 0), ("too many colours", 2, 2, 8, 0, 0xFFFFFFFF), ("colours behind the end", 2, 2, 8, 0, 0),
+            ("a PNG inside", 2, 2, 32, 5, 0), ("no bits", 2, 2, 0, 0, 0), ("packed, without a size", 2, 2, 8, 1, 1),
+        ] {
+            let b = head(40, w, h, bits, comp, used)
+            b.push_bytes(points)
+            std.test.assert_eq_str(what, seen(b), "none")
+        }
+        assert seen([1, 2, 3]) == "none"
+        let long = head(40, 2, 2, 32, 0, 0)
+        long[0] = 200                               // a head longer than everything
+        long.push_bytes(points)
+        assert seen(long) == "none"
+        assert !picture_of_global(0, mut Picture {})
+    }
+}

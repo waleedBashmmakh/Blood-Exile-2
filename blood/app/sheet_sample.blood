@@ -1,0 +1,101 @@
+/// The cheat sheet in a place that is made up, to look at. PRICES: a prices.json, or "" for made-up ones.
+/// PLACE: see `go`. PER MILLE: how large, 1000 as usual.
+/// blood build app.sheet_sample.main -o s.exe && ./s.exe DATA PRICES map --headless-render s.png --frames 12
+namespace app.sheet_sample
+
+pub struct State {
+    sheet: app.sheet.Window
+    shop: app.shop.Shop
+    icons: app.icons.Icons
+    data: str
+    zoom: u64 = 0
+}
+
+fn quiet(_m: app.sheet.Msg) -> app.Msg { .Tick }
+
+/// The stash the Python drawings show.
+pub fn stash() -> Map<str, i64> {
+    let out: Map<str, i64> = Map.new()
+    for x in [("Ancient Crisis Fragment", 2i64), ("Faded Crisis Fragment", 1), ("Weathered Crisis Fragment", 3), ("Breachlord Sac", 1), ("Call of the Shadows", 3), ("Raven's Reflection", 2), ("Omen of Whittling", 2), ("Divine Orb", 7), ("Flesh Catalyst", 31), ("Greater Essence of the Body", 4), ("Omen of Sinistral Erasure", 6)] { out.insert(x.0.clone(), x.1) }
+    out
+}
+
+pub fn missing() -> Vec<book.Row> {
+    [book.Row { title: x.0.clone(), text: x.1.clone(), value: x.2.clone(), sign: "plus" } for x in [("The Titan Grotto", "Act 2, The Titan Grotto", "2 passive points"), ("Venom Draught", "Act 3, The Venom Crypts", "a lasting buff"), ("Mektul", "Act 3, The Molten Vault", "2 passive points"), ("Olroth's Boon", "Act 4, Halls of the Dead", "+5% maximum mana"), ("The fish", "Act 5, The Cisterns", "1 passive point")]]
+}
+
+/// Prices as the Python drawings have them: uniques get one from their name, for they are not in the file.
+pub fn shop(book_: Option<trade.Book>, uniques: [str]) -> app.shop.Shop {
+    let s = app.shop.Shop { shelf: trade.Shelf { path: "", rows: [] }, now: 1000000.0, book: book_.clone() }
+    for n in uniques {
+        let c = std.hash.crc32(std.bytes.of_str(n))
+        let x = (c % 997).to_f64()
+        s.uniques.insert(n.clone(), (x * x / 60000.0, x * x / 60000.0, 10))
+        s.unique_facts.insert(n.clone(), ("Heavy Belt", ["+(40–60) to Strength", "(20–30)% increased Stun Buildup", "When you kill a Rare monster, you gain its Modifiers for 60 seconds"], .Some((c % 61).to_f64() - 30.0)))
+    }
+    s
+}
+
+/// Goes to a place in the sheet: the area with this short name, "find:words", or "PAGE", "PAGE/PART" with the first of
+/// each kind of thing opened if a + stands behind it.
+pub fn go(mut w: app.sheet.Window, what: str, layouts: [eyes.Layout], shop: app.shop.Shop, icons: app.icons.Icons) {
+    let code = match what { "map" => "MapRazedFields", "boss" => "MapUberBoss_Monolith", "chaos" => "G3_10", "sekhemas" => "Sanctum_2", "temple" => "IncursionHubEndgame", _ => "HideoutDivine" }
+    let panel: Option<str> = match what { "ritual" => .Some("Ritual"), "essences" => .Some("Essences"), "cores" => .Some("Soul Cores"), "temple" => .Some("temple"), "fragments" => .Some("Fragments"), _ => .None }
+    let level: i64 = match code { "G3_10" | "Sanctum_2" => 75, "HideoutDivine" => 65, _ => 79 }
+    let a = app.sheet.moment(.Some(code.clone()), level, panel, layouts, [], .None, Map.new(), stash(), shop, icons)
+    if what == "hideout" { a.missing = missing() }
+    w.extra = app.sheet.unique_rows(shop)
+    w.here(.Some(code.clone()), move a, true, shop)
+    w.show(false, shop)
+    if code != "HideoutDivine" || panel.is_some() || what == "hideout" { return }
+    if what.starts_with("find:") {
+        w.field.set(what[5..what.len()])
+        for _ in 0..2u64 { let _ = w.on(.First, shop) }         // searches, and opens the best
+        return
+    }
+    let page = what.replace("+", "")
+    w.show_page(page, shop)
+    if page == what { return }
+    let seen: Vec<book.BlockKind> = []
+    for i in 0..w.blocks.len() {
+        let r = w.blocks[i].rows[0].clone()
+        let kind = w.blocks[i].kind
+        if r.head || r.title.is_empty() || !r.copy.is_empty() || app.sheet.leads(r) || seen.contains(kind) { continue }
+        seen.push(kind)
+        let _ = w.on(.Open { key: w.key(r) }, shop)
+    }
+    w.here(.Some("MapRazedFields"), book.Around { level: 79 }, true, shop)      // and the player walks away
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost } {
+        let args = std.os.args()
+        if args.len() < 3 { std.sys.Stdio.eprintln("DATA PRICES PLACE [PER MILLE]"); return 2 }
+        let data = args[0].clone()
+        let sheet = book.Sheet.new(data, Map.new()) catch { _ => { std.sys.Stdio.eprintln("the data could not be read"); return 1 } }
+        let layouts = eyes.layouts_from(std.sys.Fs.read_text("$data/layouts.json") catch { _ => "[]" }) catch { _ => [] }
+        let zoom = if args.len() > 3 { std.num.parse_u64(args[3]) ?? 1000 } else { 1000 }
+        let s = State { sheet: app.sheet.Window.new(move sheet), shop: shop(trade.load(args[1], "Conquerors of Wraeclast"), names(data)), icons: app.icons.Icons.open(data), data: data.clone(), zoom }
+        s.sheet.foot = "Facts from 1.0.1 · prices from 18:32 · Conquerors of Wraeclast"
+        go(mut s.sheet, args[2], layouts, s.shop, s.icons)
+        let r = ui.app.Runner.open<app.Win, app.Msg>()
+        defer r.close()
+        let turns: u64 = 0
+        while r.next(mut s, { s, mut sh => sh.window_with(.Hud, "Cheat sheet", ui.app.WindowSpec { kind: .FloatingPanel { size: ui.Size.new(app.sheet.WIDE, app.sheet.TALL) }, capacity: app.sheet.NODES }) }, { _w, s, mut v => s.sheet.draw(s.shop, quiet, mut v) }, { mut _s, move _m, mut _c => () }) {
+            if turns == 0 && s.zoom != 1000 { let _ = r.with_window(.Hud) { mut w => let _ = w.set_ui_scale(s.zoom) } }
+            let _ = app.sheet.turn(mut r, .Hud, mut s.sheet, s.shop, s.icons, s.data)
+            turns += 1
+            if turns > 30 { r.request_quit() }
+        }
+        0
+    }
+}
+
+/// The names of all uniques there are pictures of.
+fn names(data: str) -> Vec<str> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read("$data/uniques.zip") catch { _ => return [] }
+    let z = zip.Archive.from_bytes(bytes) catch { _ => return [] }
+    let list = z.bytes("names.json", zip.Options.default()) catch { _ => return [] }
+    let all = std.json.decode<Map<str, str>>(std.text.from_utf8_lossy(list)) catch { _ => Map.new() }
+    all.keys()
+}

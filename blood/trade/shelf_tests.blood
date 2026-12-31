@@ -1,0 +1,64 @@
+namespace trade
+
+test "the player's list: the same looks and stars leave the same file" {
+    provide { std.sys.Host } {
+        let c = case_file("shelf.json")?
+        let path = "items.json"
+        provide { std.sys.Clock.Test, std.sys.MemFs } {
+            let s = Shelf.new(path)
+            let time: i64 = 0
+            for step in list(c, "steps") {
+                let when = n_at(step, 0)?.to_i64()                     // in milliseconds
+                std.sys.Clock.Test.advance(std.time.Duration { ns: (when - time) * 1_000_000 })
+                time = when
+                let (what, name) = (s_at(step, 1)?, s_at(step, 2)?)
+                if what == "star" { s.star(name)?; continue }
+                let check = Check { kind: "exchange", name: name.to_owned() }
+                if what == "ring" { check = ring_check(c) }
+                s.note(check, nth(step, 3)?.as_f64())?
+            }
+            let left = std.json.Value.parse_bytes(std.sys.Fs.read(path)?)?
+            same_json("the file", left, under(c, "kept")?)
+            let shown = s.shown()
+            std.r#test.assert_eq("shown", shown.len(), under(c, "shown")?.len())
+            for i in 0..shown.len() { std.r#test.assert_eq("row $i", shown[i].key, s_at(under(c, "shown")?, i)?) }
+            let again = Shelf.new(path)
+            assert again.rows == s.rows
+            for r in list(c, "change") {
+                let log: Vec<(f64, f64)> = []
+                for i in 0..nth(r, 0)?.len() { log.push((n_at(nth(nth(r, 0)?, i)?, 0)?, n_at(nth(nth(r, 0)?, i)?, 1)?)) }
+                assert change(log) == nth(r, 1)?.as_f64()
+            }
+        }
+    }
+}
+
+/// The ring of the Python tests, with what the list keeps of it.
+priv fn ring_check(c: std.json.Value) -> Check {
+    let key = word(c, "ring").to_owned()
+    let parts = key.split("|")
+    let check = Check { kind: "gear", name: parts[0].clone(), base: parts[1].clone(),
+        item: .Some(items.Item { cls: "Rings", rarity: "Rare", name: parts[0].clone(), base: parts[1].clone(), level: std.num.parse_i64(parts[2]) ?? 0 }) }
+    for i in 3..parts.len() { check.filters.push(Filter { label: parts[i].clone(), ids: [] }) }
+    for r in list(c, "kept") { if word(r, "key") == key { check.text = word(r, "text").to_owned() } }
+    check
+}
+
+test "only thirty things without a star are kept, and a broken file is an empty list" {
+    provide { std.sys.Clock.Test, std.sys.MemFs } {
+        let s = Shelf.new("items.json")
+        s.note(Check { kind: "exchange", name: "First" }, .Some(1.0))?
+        s.star("First")?
+        for i in 0..40u64 {
+            wait(1.0)
+            s.note(Check { kind: "exchange", name: "Item $i" }, .None)?
+        }
+        std.r#test.assert_eq("rows", s.rows.len(), RECENT + 1)
+        assert s.find("First").is_some() && s.find("Item 39").is_some() && s.find("Item 9").is_none()
+        std.r#test.assert_eq("first shown", s.shown()[0].key, "First")
+        std.sys.Fs.write_atomic("items.json", "[{\"key\":")?
+        assert Shelf.new("items.json").rows.is_empty()
+        std.sys.Fs.write_atomic("items.json", "{\"key\": 1}")?
+        assert Shelf.new("items.json").rows.is_empty()
+    }
+}

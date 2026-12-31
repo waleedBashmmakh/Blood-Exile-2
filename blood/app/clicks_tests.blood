@@ -1,0 +1,141 @@
+/// The windows for prices and for crafting with the mouse and the keyboard, through `ui`; nothing is shown.
+namespace app.clicks_tests
+
+/// Both windows, and what they asked of the main program.
+struct Bed { cost: app.cost.Cost, bench: app.bench.Bench, shop: app.shop.Shop, id: app.Win, costs: Vec<app.cost.Wish> = [], benches: Vec<app.bench.Wish> = [], moved: u64 = 0 }
+
+fn draw(b: Bed, mut v: ui.View<app.Msg>) {
+    if b.id == .Cost { app.cost.draw(b.cost, b.shop, app.icons.Shown {}, mut v) } else { app.bench.draw(b.bench, b.shop, app.icons.Shown {}, mut v) }
+}
+fn on(mut b: Bed, move m: app.Msg, move c: ui.Cmds<app.Msg>) -> ui.Cmds<app.Msg> {
+    match move m {
+        .Cost { m } => b.costs.push(b.cost.on(move m))
+        .Bench { m } => b.benches.push(b.bench.on(move m))
+        .Drag { .. } => b.moved += 1
+        _ => ()
+    }
+    move c
+}
+
+struct Live { s: ui.Session<app.Msg>, sh: ui.FakeShell = ui.FakeShell {}, ns: u64 = 1_000_000_000 }
+
+fn rest(mut l: Live, mut b: Bed) {
+    for _ in 0..60u64 {
+        l.ns += 16_000_000
+        l.s.scene.input_with(mut b, .Tick { now_ns: l.ns }, draw, on)
+        l.s.scene.invalidate()
+        let _ = l.s.scene.step_with(b, mut l.sh, ui.OutlineText {}, draw)
+    }
+}
+fn live(mut b: Bed) -> Live {
+    let l = Live { s: ui.Session.open<app.Msg>(60_000, if b.id == .Cost { app.cost.WIDE } else { app.bench.WIDE }, if b.id == .Cost { app.cost.TALL } else { app.bench.TALL }) }
+    rest(mut l, mut b)
+    l
+}
+fn send(mut l: Live, mut b: Bed, ev: ui.Input) { l.s.scene.input_with(mut b, ev, draw, on) }
+fn click(mut l: Live, mut b: Bed, x: f32, y: f32) {
+    send(mut l, mut b, .Move { x, y })
+    send(mut l, mut b, .Down { x, y })
+    rest(mut l, mut b)
+    send(mut l, mut b, .Up { x, y })
+    rest(mut l, mut b)
+}
+/// A click on a place inside a node: 0 is its left edge, 1 its right one.
+fn click_on(mut l: Live, mut b: Bed, id: ui.Id, across: f32 = 0.5) -> bool {
+    let .Some(r) = l.s.scene.rect_of(id) else { return false }
+    click(mut l, mut b, r.x + r.w * across, r.y + r.h / 2.0)
+    true
+}
+
+fn shop() -> app.shop.Shop {
+    let b = trade.Book { league: "Test", when: 0.0 }
+    for x in [("exalted", 342.0f64), ("divine", 1.0), ("chaos", 13.0)] { b.rates.insert(x.0.clone(), x.1) }
+    for x in [("Chaos Orb", 0.07f64), ("Divine Orb", 1.0), ("Orb of Annulment", 0.4), ("Omen of Light", 9.0)] { b.divine.insert(x.0.clone(), x.1) }
+    app.shop.Shop { shelf: trade.Shelf { path: "", rows: [] }, now: 0.0, book: .Some(move b) }
+}
+fn bed(id: app.Win) -> Bed { Bed { cost: app.cost.Cost { open: true }, bench: app.bench.Bench { open: true }, shop: shop(), id } }
+
+fn inside(name: str) -> ui.Id { ui.key("root").child("body").child(name) }
+
+test "a row of the list opens on every part of it, and its buttons do their own" {
+    let b = bed(.Cost)
+    b.cost.list = true
+    b.cost.find = "orb"
+    let l = live(mut b)
+    let row = inside("rows").index(0)
+    let name = app.cost.entries(b.cost, b.shop)[0].key.clone()
+    for part in [0.2f32, 0.5, 0.75] {
+        b.costs = []
+        assert click_on(mut l, mut b, row, part)
+        assert b.costs == [app.cost.Wish.Look { key: name.clone() }]
+    }
+    b.costs = []
+    assert click_on(mut l, mut b, row.child("star")) && b.costs == [app.cost.Wish.Star { key: name.clone() }]
+    b.costs = []
+    assert click_on(mut l, mut b, row.child("site")) && b.costs == [app.cost.Wish.OpenSite { key: name.clone() }]
+    assert b.moved == 0 && b.cost.open
+}
+
+test "an offer opens with a click on every part of its line" {
+    let b = bed(.Cost)
+    let offers = [trade.Offer { amount: n.to_f64(), money: "Exalted Orb", when: 0.0, level: 80, lines: ["+112 to maximum Life"], exalted: .Some(n.to_f64()), message: "@seller hi" } for n in 1..3u64]
+    let _ = b.cost.show(trade.Check { kind: "gear", name: "Ring", base: "Ring", offers })
+    let l = live(mut b)
+    let second = inside("offers").index(1)
+    for part in [0.05f32, 0.4, 0.95] {
+        assert click_on(mut l, mut b, second.child("line"), part) && b.cost.offer == .Some(1)
+        assert click_on(mut l, mut b, second.child("line"), part) && b.cost.offer.is_none()
+    }
+    let _ = click_on(mut l, mut b, second.child("line"))
+    b.costs = []
+    assert click_on(mut l, mut b, second.child("has").child("write"))               // the button inside copies, and the offer stays open
+    assert b.costs == [app.cost.Wish.Copy { text: "@seller hi" }] && b.cost.offer == .Some(1)
+}
+
+test "the search asks for the keyboard, and Escape empties it" {
+    let b = bed(.Cost)
+    b.cost.list = true
+    let l = live(mut b)
+    assert click_on(mut l, mut b, app.cost.field_id())
+    assert b.costs == [app.cost.Wish.Type] && l.s.scene.focused() == app.cost.field_id()
+    for c in ["o", "m", "e", "n"] { send(mut l, mut b, .Commit { text: c.clone() }); rest(mut l, mut b) }
+    assert b.cost.find == "omen" && app.cost.entries(b.cost, b.shop).len() == 1
+    send(mut l, mut b, .Key { key: .Escape })
+    rest(mut l, mut b)
+    assert b.cost.find == "" && b.cost.open
+}
+
+test "wishes are written, a suggestion is taken with a click, Ctrl+V reads a picture" {
+    provide { std.sys.Host } {
+        let facts = items.load_facts("../data")?
+        let b = bed(.Bench)
+        let _ = b.bench.take(items.Item { cls: "Rings", rarity: "Rare", name: "Test", base: "Sapphire Ring", level: 82 }, facts, [], Map.new())
+        let l = live(mut b)
+        assert click_on(mut l, mut b, app.bench.field_id())
+        assert b.benches == [app.bench.Wish.Type] && l.s.scene.focused() == app.bench.field_id()
+        for c in ["l", "i", "f", "e"] { send(mut l, mut b, .Commit { text: c.clone() }); rest(mut l, mut b) }
+        assert b.bench.find == "life"
+        let row = ui.key("root").child("body").index(0)
+        for part in [0.1f32, 0.95] {
+            b.bench.jobs[0].goals = []
+            b.bench.find = "life"
+            rest(mut l, mut b)
+            assert click_on(mut l, mut b, row, part) && b.bench.jobs[0].goals.len() == 1
+        }
+        b.bench.jobs[0].goals = []
+        b.bench.find = "life t2, fire res t3"
+        rest(mut l, mut b)
+        assert click_on(mut l, mut b, app.bench.field_id())
+        send(mut l, mut b, .Key { key: .Enter })
+        rest(mut l, mut b)
+        assert b.bench.jobs[0].goals.len() == 2 && b.bench.find == ""
+        b.benches = []
+        send(mut l, mut b, .Key { key: .Char { ch: 118 }, mods: ui.Mods { cmd: true } })
+        rest(mut l, mut b)
+        assert b.benches.is_empty()                                 // no picture there: the words in the clipboard are pasted as ever
+        b.bench.clip = true
+        rest(mut l, mut b)
+        send(mut l, mut b, .Key { key: .Char { ch: 118 }, mods: ui.Mods { cmd: true } })
+        assert b.benches == [app.bench.Wish.Paste] && b.bench.open
+    }
+}

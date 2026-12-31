@@ -1,0 +1,427 @@
+/// What to look at when, and what is told about it (watcher.py): a few looks a second at the game.
+///
+/// No thread and no screen in here: whoever runs it calls Watcher.look() again and again, and hands it what it asks for.
+namespace eyes
+
+/// The open stash tab, as the overlay draws it.
+@derive(Eq, Show)
+pub struct StashState {
+    pub tab: str,
+    pub layout: u64,                    // which of Eyes.layouts it is: there are the slots
+    pub origin: (f64, f64),
+    pub scale: f64,
+    pub items: Vec<Option<Item>>,       // one for each slot (a dictionary in Python, without the empty ones)
+    pub clear: Vec<bool>,               // slots that no tooltip covers
+    pub hover: Option<u64>,             // the slot under the mouse
+    pub unseen: u64,                    // slots that never could be read yet
+    pub guild: bool,
+}
+
+/// A reading that differs from the last one and still has to repeat itself.
+priv enum Doubt { No, Nothing, Other(Item) }
+
+/// Keeps what was read from the open tab between looks.
+pub struct StashReader {
+    priv tab: Option<Tab> = .None,
+    priv items: Vec<Option<Item>> = [],
+    priv misses: u64 = 0,               // looks in a row that did not match any tab
+    priv known: Vec<bool> = [],         // slots seen at least once without a tooltip on them
+    priv doubt: Vec<Doubt> = [],
+    priv was_clear: Option<Vec<bool>> = .None,
+    priv seen: Vec<Option<Seen>> = [],
+}
+
+/// What was read in a slot, and a number made of all pixels that this depends on. Python reads every slot again at every
+/// look; the same pixels give the same answer, so only those that changed have to be read.
+priv struct Seen { mark: u64, got: Option<Item> }
+
+pub fn StashReader.new() -> StashReader { StashReader {} }
+
+priv fn _begin(mut r: StashReader, tab: Option<Tab>, slots: u64) {
+    r.tab = tab
+    r.items = [.None for _ in 0..slots]
+    r.known = Vec.filled(slots, false)
+    r.doubt = [.No for _ in 0..slots]
+    r.was_clear = .None
+    r.seen = [.None for _ in 0..slots]
+}
+
+/// The number for the pixels of a slot and around it, as far to the right as five digits reach.
+@overflow(wrap)
+priv fn _mark_of(rgb: Picture, q: Rect, s: f64) -> u64 {
+    let edge = _round(8.0 * s) + 8
+    let (x, y) = (q.x.to_i64(), q.y.to_i64())
+    let p = rgb.part(std.num.max(0, x - edge), std.num.max(0, y - edge), x + std.num.max(q.w.to_i64(), _round(170.0 * s) + 24) + edge, y + q.h.to_i64() + edge)
+    let bytes = p.width * p.order.size()
+    let mark = 0x9e37_79b9_7f4a_7c15u64 ^ bytes
+    for r in 0..p.height {
+        let row = p.bytes[r * p.stride..r * p.stride + bytes]
+        let i: u64 = 0
+        while i + 8 <= bytes {
+            mark = (mark ^ std.bytes.load_u64_le(row, i)) * 0xbf58_476d_1ce4_e5b9
+            mark = mark ^ (mark >> 32)
+            i += 8
+        }
+        while i < bytes {
+            mark = (mark ^ row[i].to_u64()) * 0xbf58_476d_1ce4_e5b9
+            mark = mark ^ (mark >> 32)
+            i += 1
+        }
+    }
+    mark
+}
+
+/// rgb: the stash panel. cursor: where the mouse is in it. What to show, or .None when no known tab is open.
+pub fn StashReader.look(mut r: StashReader, mut e: Eyes, rgb: Picture, s: f64, cursor: Option<(f64, f64)>) -> Option<StashState> {
+    let g = grey(rgb)
+    let clear: Vec<bool> = []
+    let share: f64 = 0.0
+    if r.tab is .Some(t) {
+        clear = slots_in_view(g, e.layouts[t.layout].slots, t.origin, s)
+        share = _share(clear, e.layouts[t.layout].slots)
+    }
+    // a tooltip hides part of a tab; a different tab matches far better than the old one
+    if r.tab.is_none() || share < 0.93 {
+        let found = e.find_tab(g, s)
+        if found is .Some(f) {
+            if r.tab != found { _begin(mut r, found, e.layouts[f.layout].slots.len()) }
+            r.misses = 0
+        } else {
+            r.misses += 1
+            // one covered by a tooltip matches again soon; one that was closed or switched does not
+            if r.tab.is_none() || share < 0.35 || r.misses > 12 {
+                _begin(mut r, .None, 0)
+                return .None
+            }
+        }
+        if r.tab is .Some(t) { clear = slots_in_view(g, e.layouts[t.layout].slots, t.origin, s) }
+    } else { r.misses = 0 }
+    let .Some(tab) = r.tab else { return .None }
+    let hover: Option<u64> = .None
+    let slots = e.layouts[tab.layout].slots.clone()
+    for i in 0..slots.len() {
+        let sl = slots[i]
+        let q = slot_rect(sl, tab.origin, s)
+        let here = if cursor is .Some((x, y)) { q.x <= x && x < q.x + q.w && q.y <= y && y < q.y + q.h } else { false }
+        if here {
+            hover = .Some(i)
+            if r.items[i].is_some() { continue }        // the pointer covers the digits; read it once the mouse has moved on
+        } else if !clear[i] && (r.items[i].is_some() || !sl.opt) { continue }       // covered: keep what we knew
+        r.known[i] = true
+        let mark = _mark_of(rgb, q, s)
+        let same = if r.seen[i] is .Some(z) { z.mark == mark } else { false }
+        if !same { r.seen[i] = .Some(Seen { mark, got: e.read_slot(rgb, g, sl, tab.origin, s) }) }
+        let got: Option<Item> = if r.seen[i] is .Some(z) { z.got.clone() } else { .None }
+        if r.items[i].is_none() {
+            r.items[i] = got
+            continue
+        }
+        let unreadable = if got is .Some(item) { item.count.is_none() } else { false }
+        if got == r.items[i] || unreadable {
+            r.doubt[i] = .No
+            continue
+        }
+        let again = match r.doubt[i] {
+            .No => false,
+            .Nothing => got.is_none(),
+            .Other(item) => if got is .Some(now) { now == item } else { false },
+        }
+        if again {
+            r.doubt[i] = .No
+            r.items[i] = got
+        } else {
+            r.doubt[i] = if got is .Some(item) { .Other(item.clone()) } else { .Nothing }
+        }
+    }
+    // hide at once under a tooltip, come back only when it is really gone
+    let shown = clear.clone()
+    if r.was_clear is .Some(before) { for i in 0..shown.len() { shown[i] = clear[i] && before[i] } }
+    r.was_clear = .Some(clear)
+    let unseen: u64 = 0
+    for i in 0..slots.len() { if !r.known[i] && !slots[i].opt { unseen += 1 } }
+    .Some(StashState { tab: e.layouts[tab.layout].tab.clone(), layout: tab.layout, origin: tab.origin, scale: s, items: r.items.clone(), clear: shown, hover, unseen, guild: false })
+}
+
+/// How many of the slots can be seen. Those that are drawn only at times do not count, unless there are no others.
+priv fn _share(clear: [bool], slots: [Slot]) -> f64 {
+    let all = _loose(slots)
+    let (n, seen): (u64, u64) = (0, 0)
+    for i in 0..slots.len() {
+        if all || !slots[i].opt {
+            n += 1
+            if clear[i] { seen += 1 }
+        }
+    }
+    seen.to_f64() / n.to_f64()
+}
+
+/// How many dots of two pictures differ by more than `least`; .None if they are not of the same size.
+priv fn _changes(a: Luma, other: Option<Luma>, least: f32) -> Option<u64> {
+    let .Some(b) = other else { return .None }
+    if a.width != b.width || a.height != b.height { return .None }
+    let n: u64 = 0
+    for i in 0..a.data.len() { if (a.data[i] - b.data[i]).abs() > least { n += 1 } }
+    .Some(n)
+}
+
+@derive(Copy, Eq, Show)
+pub enum Todo { Gone, Read }
+
+/// Decides when the screen is worth searching for the campaign map: only when it stands still, and only once for the
+/// same sight. The game itself hardly ever stands still.
+pub struct MapSight {
+    priv last: Option<Luma> = .None,
+    priv read: Option<Luma> = .None,
+    pub shown: bool = false,
+    priv when: f64 = 0.0,
+}
+
+pub fn MapSight.new() -> MapSight { MapSight {} }
+
+/// small: the whole game in a few grey dots. .Gone: the map was closed, moved, or shows another act. .Read: search now.
+pub fn MapSight.look(mut m: MapSight, move small: Luma, now: f64) -> Option<Todo> {
+    let all = small.data.len().to_f64()
+    let moved = if _changes(small, m.last, 18.0) is .Some(n) { n.to_f64() / all } else { 1.0 }
+    let other = if _changes(small, m.read, 18.0) is .Some(n) { n.to_f64() / all } else { 1.0 }
+    if m.shown && other > 0.12 {
+        m.shown = false
+        m.read = .None
+        m.last = .Some(small)
+        return .Some(.Gone)
+    }
+    if moved > 0.02 || other <= 0.12 || now - m.when < 1.0 {
+        m.last = .Some(small)
+        return .None
+    }
+    m.read = .Some(small.clone())
+    m.last = .Some(small)
+    m.when = now
+    .Some(.Read)
+}
+
+/// Decides when the console is worth another reading: when something changed and it stands still again. A glow or a card
+/// that never stops moving only delays that, it cannot stop it.
+pub struct ConsoleSight {
+    priv last: Option<Luma> = .None,
+    priv read: Option<Luma> = .None,
+    priv when: f64 = 0.0,
+    priv since: f64 = 0.0,
+    priv rest: f64 = 1.5,           // seconds between two readings
+}
+
+priv const PATIENCE: f64 = 2.5
+
+/// rest: seconds between two readings, 1.5 in Python if nothing is said.
+pub fn ConsoleSight.new(rest: f64) -> ConsoleSight { ConsoleSight { rest } }
+
+/// small: the console in a few grey dots. True when it should be read now.
+pub fn ConsoleSight.look(mut c: ConsoleSight, small: Luma, now: f64, again: bool) -> bool {
+    let moving = _changes(small, c.last, 26.0)
+    c.last = .Some(small.clone())
+    let .Some(moves) = moving else {
+        c.since = now
+        return false
+    }
+    let changed = if _changes(small, c.read, 26.0) is .Some(n) { n > 3 } else { true }
+    if !(changed || again) {
+        c.since = now
+        return false
+    }
+    if now - c.when < c.rest || !(moves == 0 || now - c.since > PATIENCE) { return false }
+    c.read = .Some(small.clone())
+    c.when = now
+    c.since = now
+    true
+}
+
+/// What the watcher tells: the signals of the Python version.
+pub enum News {
+    Game { rect: Option<Area> },                // where the game is, or .None when it is not in front
+    Stash { state: Option<StashState> },
+    StashOpen { on: bool },                     // any stash tab, also those that are not read
+    Console { picture: Shot, rect: Area },      // a Temple Console that changed and settled
+    ConsoleOpen { on: bool },
+    Crystals { stock: Stock },
+    CrystalWon,                                 // a Vaal Beacon gave one
+    Panel { on: bool },                         // one that fills the screen, such as the world map
+    Vault { name: str },                        // the unique named in the open box of a Reliquary Vault, "" if unreadable
+    Campaign { found: Option<Found> },          // the open campaign map, or .None
+}
+
+/// Keeps in mind what was seen, from one look to the next.
+pub struct Watcher {
+    pub want_console: bool = true,
+    pub want_map: bool = true,
+    pub beacons: Option<Beacons> = .None,       // set from outside in maps: looks for new ones
+    pub fresh: bool = false,                    // set from outside: forget what was seen and read the console anew
+    pub again: bool = false,                    // set from outside: look at the console once more
+    priv rect: Option<Area> = .None,
+    priv stash: StashReader = StashReader {},
+    priv last_stash: Option<StashState> = .None,
+    priv was_open: bool = false,
+    priv any_stash: bool = false,
+    priv missed: u64 = 0,
+    priv covered: bool = false,
+    priv guild: bool = false,
+    priv glance: ConsoleSight = ConsoleSight {},
+    priv peek: ConsoleSight = ConsoleSight { rest: 0.4 },
+    priv counter: Console = Console {},
+    priv counted: f64 = 0.0,
+    priv sight: MapSight = MapSight {},
+}
+
+pub fn Watcher.new() -> Watcher { Watcher {} }
+
+/// One round. Returns how many seconds to wait after its beginning; at least 0.05 should pass after its end.
+///
+/// rect: the game on the screen, or .None when it is not in front. cursor: the mouse on the screen. began: the time in
+/// seconds, of a clock that only goes on. grab(x, y, w, h): that part of the screen, or .None. vault(part, h): the unique
+/// named on this part of a game h pixels high (Luma.bytes() is what Windows' text reader wants), "" if its name is unreadable, .None if there is no box (reading text is up
+/// to the packages win and trade). stop(): true when the game is not where it was any more, asked during the long search
+/// on the campaign map. emit gets all news, in the order of the Python version.
+pub fn Watcher.look(
+    mut w: Watcher, mut e: Eyes, rect: Option<Area>, cursor: (i64, i64), began: f64,
+    grab: (i64, i64, i64, i64) -> Option<Shot>, vault: (Luma, u64) -> Option<str>, stop: () -> bool, emit: (News) -> (),
+) -> f64 {
+    if rect != w.rect {
+        w.rect = rect
+        w.stash = StashReader {}
+        emit(.Game { rect })
+        if _map_gone(mut w) { emit(.Campaign { found: .None }) }
+    }
+    let .Some(r) = rect else {
+        if w.last_stash.is_some() {
+            w.last_stash = .None
+            emit(.Stash { state: .None })
+        }
+        if w.was_open {
+            w.was_open = false
+            emit(.ConsoleOpen { on: false })
+        }
+        if w.any_stash {
+            w.any_stash = false
+            emit(.StashOpen { on: false })
+        }
+        _anew(mut w)
+        return 0.5
+    }
+    if r.w <= 0 || r.h <= 0 { return 0.5 }
+    let (gw, gh) = (r.w.to_u64(), r.h.to_u64())
+    let s = scale_for(gh)
+
+    let state: Option<StashState> = .None
+    // once a tab is open, its slots tell when it closes; the title alone can flicker
+    let own = false
+    if w.last_stash.is_none() {
+        let b = title_box("stash", gw, s)
+        if grab(r.x + b.x, r.y + b.y, b.w, b.h) is .Some(a) {
+            let g = luma(a.picture())
+            own = e.title_score(g, "Stash", s) >= 0.5
+            w.guild = !own && e.title_score(g, "Guild Stash", s) >= 0.5
+        } else { w.guild = false }
+    }
+    if w.last_stash.is_some() || own || w.guild {
+        let (pw, ph) = panel_size(gh)
+        if grab(r.x, r.y, std.num.min(pw, r.w), std.num.min(ph, r.h)) is .Some(a) {
+            state = w.stash.look(mut e, a.picture(), s, .Some(((cursor.0 - r.x).to_f64(), (cursor.1 - r.y).to_f64())))
+        }
+    }
+    if state.is_none() { w.stash = StashReader {} }
+    let there = state.is_some()
+    if there { state = _of_guild(state, w.guild) }
+    if state != w.last_stash {
+        w.last_stash = state.clone()
+        emit(.Stash { state })
+    }
+    let seen = there || own || w.guild
+    w.missed = if seen { 0 } else { w.missed + 1 }          // the title can flicker: gone is what is missed twice
+    if seen != w.any_stash && (seen || w.missed > 1) {
+        w.any_stash = seen
+        emit(.StashOpen { on: seen })
+    }
+
+    let is_open = false
+    if !there {
+        let b = title_box("temple", gw, s)
+        if grab(r.x + b.x, r.y + b.y, b.w, b.h) is .Some(a) {
+            is_open = e.title_score(luma(a.picture()), "Temple Console", s) >= (if w.was_open { 0.2 } else { 0.35 })
+        }
+    }
+    if is_open != w.was_open {
+        w.was_open = is_open
+        w.counter = Console {}
+        w.counted = 0.0
+        emit(.ConsoleOpen { on: is_open })
+        _anew(mut w)
+    }
+    if is_open && w.want_console {
+        // only the board and the cards matter; skip the globes and the skill bar
+        if grab(r.x, r.y, r.w, r.h) is .Some(shot) {
+            let rgb = shot.picture()
+            if began - w.counted > 0.7 {
+                w.counted = began
+                if w.counter.look(e.read_counter(rgb), paid(rgb)) is .Some(stock) { emit(.Crystals { stock }) }
+            }
+            let high = r.h.to_f64()
+            let small = luma_dots(rgb.part(0, (high * 0.06).to_i64(), rgb.width.to_i64(), (high * 0.80).to_i64()), 8)
+            if w.peek.look(small, began, false) {
+                let name = vault(luma(rgb.part(0, (high * 0.04).to_i64(), rgb.width.to_i64(), (high * 0.86).to_i64())), rgb.height)
+                if name is .Some(n) { emit(.Vault { name: n.clone() }) }
+            }
+            if w.fresh {
+                w.fresh = false
+                w.glance = ConsoleSight {}
+            }
+            if w.glance.look(small, began, w.again) {
+                w.again = false
+                emit(.Console { picture: shot, rect: r })
+            }
+        }
+    }
+    if there || is_open || !w.want_map {
+        if _map_gone(mut w) { emit(.Campaign { found: .None }) }
+    } else if grab(r.x, r.y, r.w, r.h) is .Some(shot) {
+        match w.sight.look(luma_dots(shot.picture(), 12), began) {
+            .Some(.Gone) => emit(.Campaign { found: .None }),
+            .Some(.Read) => {
+                let found = eyes.mapreader.find(e, shot.picture(), stop, { f => emit(.Campaign { found: .Some(f.clone()) }) })
+                w.sight.shown = found.is_some()
+                emit(.Campaign { found })
+            }
+            .None => {}
+        }
+    }
+    let hides = is_open
+    if !is_open && !there {
+        let b = panel_box(gw, s)
+        if grab(r.x + b.x, r.y + b.y, b.w, b.h) is .Some(a) { hides = e.panel_open(luma(a.picture()), s) }
+    }
+    if hides != w.covered {
+        w.covered = hides
+        emit(.Panel { on: hides })
+    }
+    if !there && !hides {
+        if std.mem.replace(mut w.beacons, .None) is .Some(b) {
+            for _ in 0..b.look(mut e, { (x: i64, y: i64, wide: i64, tall: i64) -> Option<Shot> => grab(r.x + x, r.y + y, wide, tall) }, gw, gh, began) { emit(.CrystalWon) }
+            w.beacons = .Some(move b)
+        }
+    }
+    // a calm pace: about 4 looks a second with a panel open, 2 otherwise
+    if there || is_open { 0.22 } else { 0.45 }
+}
+
+priv fn _anew(mut w: Watcher) {
+    w.glance = ConsoleSight {}
+    w.peek = ConsoleSight { rest: 0.4 }
+}
+
+priv fn _of_guild(state: Option<StashState>, guild: bool) -> Option<StashState> {
+    if state is .Some(s) { .Some(StashState { guild, ..s.clone() }) } else { .None }
+}
+
+/// Forgets the campaign map. True if it was on show until now.
+priv fn _map_gone(mut w: Watcher) -> bool {
+    if !w.sight.shown { return false }
+    w.sight = MapSight {}
+    true
+}

@@ -1,0 +1,162 @@
+/// The frame on the item, against the Python version (cases/frame.json).
+namespace app.frame_tests
+
+@derive(std.Json) struct PlaceCase { high: u64, base: str, where: Vec<i64>, at: Vec<f64>, look: Vec<f64> }
+@derive(std.Json) struct Cases { frames: Vec<Vec<str>>, places: Vec<PlaceCase> }
+
+fn cases() -> Cases needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad } { std.json.decode_bytes<Cases>(std.sys.Fs.read("app/cases/frame.json")?)? }
+
+/// The bag with lines between its squares, and something round and rough on some of them: (column, row, across, down).
+fn bag(w: u64, h: u64, lying: [(u64, u64, u64, u64)]) -> eyes.Shot {
+    let out = eyes.Shot.new(w, h, .Rgb)
+    paint(mut out, 0, 0, w, h, (12, 11, 10))
+    let s = h.to_f64() / 1600.0
+    let (left, top, c) = (w.to_f64() - 962.2 * s, 873.3 * s, 78.0 * s)
+    for (col, line, many, high) in lying {
+        let (x, y) = (left + col.to_f64() * c, top + line.to_f64() * c)
+        let (across, down) = (many.to_f64() * c, high.to_f64() * c)
+        let (x0, y0, x1, y1) = ((x + 0.5).to_u64(), (y + 0.5).to_u64(), (x + across + 0.5).to_u64(), (y + down + 0.5).to_u64())
+        paint(mut out, x0, y0, x1, y1, (6, 6, 42))
+        for yy in y0..y1 {
+            for xx in x0..x1 {
+                let a = (xx.to_f64() - x - across / 2.0) / (across * 0.3)
+                let b = (yy.to_f64() - y - down / 2.0) / (down * 0.42)
+                if a * a + b * b < 1.0 {
+                    let v = 60 + (xx * 7919 + yy * 104729 + xx * yy * 31) % 140
+                    for k in 0..3u64 { out.bytes[(yy * w + xx) * 3 + k] = (v + k * 5).to_u8() }
+                }
+            }
+        }
+    }
+    for k in 0..13u64 {
+        let x = (left + k.to_f64() * c + 0.5).to_u64()
+        paint(mut out, x, (top + 0.5).to_u64(), x + 1, (top + 5.0 * c + 0.5).to_u64(), (52, 48, 44))
+    }
+    for k in 0..6u64 {
+        let y = (top + k.to_f64() * c + 0.5).to_u64()
+        paint(mut out, (left + 0.5).to_u64(), y, (left + 12.0 * c + 0.5).to_u64(), y + 1, (52, 48, 44))
+    }
+    out
+}
+
+fn paint(mut s: eyes.Shot, x0: u64, y0: u64, x1: u64, y1: u64, ink: (u8, u8, u8)) {
+    for y in y0..std.num.min(y1, s.height) {
+        for x in x0..std.num.min(x1, s.width) {
+            let i = (y * s.width + x) * 3
+            s.bytes[i] = ink.0
+            s.bytes[i + 1] = ink.1
+            s.bytes[i + 2] = ink.2
+        }
+    }
+}
+
+/// What `win.Screen` gives for a part of the game.
+fn part(s: eyes.Shot, game: win.Rect, r: win.Rect) -> Option<eyes.Shot> {
+    let out = eyes.Shot.new(r.w.to_u64(), r.h.to_u64(), .Rgb)
+    for y in 0..out.height {
+        for x in 0..out.width {
+            let from_ = (((r.y - game.y).to_u64() + y) * s.width + (r.x - game.x).to_u64() + x) * 3
+            for k in 0..3u64 { out.bytes[(y * out.width + x) * 3 + k] = s.bytes[from_ + k] }
+        }
+    }
+    .Some(out)
+}
+
+const LYING: [(u64, u64, u64, u64); 7] = [(0, 0, 2, 1), (2, 0, 1, 2), (3, 0, 2, 4), (5, 0, 2, 3), (9, 0, 2, 2), (0, 1, 1, 1), (4, 4, 1, 1)]
+
+test "an item is found where Python finds it, and looks the same" {
+    provide { std.sys.Host } {
+        let want = cases()?
+        let facts = items.load_facts("../data")?
+        assert want.places.len() == 14
+        let high: u64 = 0
+        let picture = eyes.Shot.new(1, 1, .Rgb)
+        for i in 0..want.places.len() {
+            let w = want.places[i]
+            if w.high != high {
+                high = w.high
+                picture = bag(high * 16 / 9, high, LYING)
+            }
+            let game = win.Rect { x: 30, y: 40, w: (high * 16 / 9).to_i64(), h: high.to_i64() }
+            let got = app.frame.place_of(picture.picture(), game, w.base, (w.where[0], w.where[1]), facts, .None, [])
+            std.test.assert_eq("case $i ${w.base}", got.is_some(), !w.at.is_empty())
+            if got is .Some(spot) {
+                let at = [spot.at.x, spot.at.y, spot.at.w, spot.at.h]
+                for k in 0..4u64 { std.test.assert_eq("case $i side $k: ${at[k]}", (at[k] - w.at[k]).abs() < 1.0e-5, true) }
+                for k in 0..w.look.len() { std.test.assert_eq("case $i dot $k: ${spot.look[40 + k * 71]}", (spot.look[40 + k * 71].to_f64() - w.look[k]).abs() < 2.0e-5, true) }
+            }
+        }
+    }
+}
+
+fn step(kind: str, title: str, used: [str], chance: f64) -> craft.Step { craft.Step { kind: kind.clone(), title: title.clone(), items: used.to_vec(), chance } }
+fn plan(done: bool, trouble: str, move steps: Vec<craft.Step>) -> craft.Plan { craft.Plan { item: items.Item { cls: "Rings", rarity: "Rare", name: "x", base: "y" }, steps, done, trouble: trouble.clone() } }
+
+test "what the corner shows and the words say" {
+    provide { std.sys.Host } {
+        let want = cases()?.frames
+        let plans: Vec<Option<craft.Plan>> = [
+            .None, .Some(plan(true, "", [])), .Some(plan(false, "no", [])), .Some(plan(false, "", [step("chaos", "Use a Chaos Orb", ["Chaos Orb"], 0.087)]))
+            .Some(plan(false, "", [step("restart", "Take a white one", ["Orb of Transmutation"], 1.0)])), .Some(plan(false, "", [step("reveal", "Reveal it at the Well", [], 0.4)]))
+        ]
+        assert want.len() == 2 * plans.len()
+        for i in 0..want.len() {
+            let f = app.frame.Frame.new()
+            match plans[i % plans.len()] { .Some(p) => f.tell(.Some(p), i >= plans.len()), .None => f.tell(.None, i >= plans.len()) }
+            let state = match f.state { .Wait => "", .Go => "go", .Done => "done", .Stuck => "stuck" }
+            std.test.assert_eq("case $i", [state.clone(), f.words.clone(), f.kind.clone()], [want[i][0].clone(), want[i][1].clone(), want[i][2].clone()])
+        }
+    }
+}
+
+/// tests/test_craft.py, test_the_frame_sits_on_the_item_and_leaves_with_it.
+test "the frame sits on the item and leaves with it" {
+    provide { std.sys.Host } {
+        let facts = items.load_facts("../data")?
+        let game = win.Rect { x: 0, y: 0, w: 1920, h: 1080 }
+        let picture = bag(1920, 1080, [(4, 1, 1, 1)])
+        let empty = eyes.Shot.new(1920, 1080, .Rgb)
+        let (x, y): (f64, f64) = (1920.0 - 962.2 * 0.675 + 4.0 * 52.65, (873.3 + 78.0) * 0.675)
+        let mouse = (x.to_i64() + 20, y.to_i64() + 20)
+        let spot = app.frame.place_of(picture.picture(), game, "Sapphire Ring", mouse, facts, .None, [])
+        assert spot.is_some()
+        let f = app.frame.Frame.new()
+        f.put(move spot, true, .Some(plan(false, "", [step("chaos", "Use a Chaos Orb", ["Chaos Orb"], 0.087)])), true)
+        assert f.shown && f.quiet
+        let .Some(s) = f.spot else { assert false; return }
+        assert (s.at.x - x).abs() + (s.at.y - y).abs() < 5.0
+        assert f.is_at(eyes.Rect { x: s.at.x + 20.0, ..s.at }) && !f.is_at(eyes.Rect { x: s.at.x + 40.0, ..s.at })
+        let away = (30i64, 30i64)
+        assert f.watch(away, true, .Some(game), 10.0, { r => part(picture, game, r) })
+        assert f.shown && !f.quiet && f.words == "Use Chaos Orb"
+        assert f.watch(away, true, .Some(game), 11.0, { r => part(empty, game, r) }) && !f.shown       // the bag is closed, or the item was moved
+        assert f.watch(away, true, .Some(game), 12.0, { r => part(picture, game, r) }) && f.shown
+        assert f.watch(away, true, .None, 13.0, { r => part(picture, game, r) }) && !f.shown           // another program is in front
+        assert f.watch(away, true, .Some(game), 14.0, { r => part(picture, game, r) }) && f.shown
+        assert f.watch(mouse, true, .Some(game), 15.0, { r => part(empty, game, r) }) && f.shown && f.quiet      // an orb in the hand covers it
+        // the words stay seven seconds after they could first be read
+        assert f.watch(away, true, .Some(game), 16.9, { r => part(picture, game, r) }) && !f.words.is_empty()
+        assert f.watch(away, true, .Some(game), 17.0, { r => part(picture, game, r) }) && f.words.is_empty() && f.shown
+        assert !f.watch(away, true, .Some(game), 18.0, { r => part(picture, game, r) })
+        assert f.watch(away, false, .Some(game), 19.0, { r => part(picture, game, r) }) && f.faint      // another item is open
+        f.put(.None, true, .None, true)                                                               // not certain where it lies: no frame
+        assert !f.shown
+    }
+}
+
+test "all frames share one window inside the game" {
+    let game = win.Rect { x: 100, y: 50, w: 1920, h: 1080 }
+    let list: Vec<app.frame.Drawn> = []
+    for at in [(1300.0f64, 620.0f64), (1990.0, 1100.0)] {
+        let f = app.frame.Frame.new()
+        f.put(.Some(app.frame.Spot { game, at: eyes.Rect { x: at.0, y: at.1, w: 52.0, h: 52.0 }, look: [] }), true, .None, true)
+        f.add(mut list)
+    }
+    let hidden = app.frame.Frame.new()
+    hidden.put(.Some(app.frame.Spot { game, at: eyes.Rect { x: 0.0, y: 0.0, w: 52.0, h: 52.0 }, look: [] }), false, .None, true)      // the setting is off
+    hidden.add(mut list)
+    let .Some(w) = app.frame.window(move list) else { assert false; return }
+    assert w.list.len() == 2 && w.at.x + w.at.w == 2020 && w.at.y + w.at.h == 1130
+    assert w.at.x.to_f64() + w.list[0].at.x == 1300.0 && w.at.y.to_f64() + w.list[0].at.y == 620.0
+    assert app.frame.window([]).is_none()
+}

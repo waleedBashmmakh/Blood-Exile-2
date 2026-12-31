@@ -1,0 +1,807 @@
+/// Reads a picture of the stash: which tab is open, and the stack size in every slot (reader.py).
+///
+/// Works only on pixels. The slot positions come from data/layouts.json and the digits are compared with the game's own
+/// number font. No game memory, no input.
+namespace eyes
+
+pub const UNITS: f64 = 1600.0                       // the game's interface is laid out on a 1600-unit-high screen
+pub const ORIGIN: (f64, f64) = (24.3, 185.2)        // top-left of the tab's slot area, in those units
+pub const FOLDER_SHIFT: f64 = 52.0                  // a tab inside a folder sits one tab row lower
+pub const PANEL_W: f64 = 985.0
+pub const PANEL_H: f64 = 1190.0
+
+/// One place for items in a special tab, in units from the origin.
+@derive(std.Json, Eq, Show)
+pub struct Slot {
+    pub name: Option<str>,      // .None: a free slot, which takes any item
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+    pub opt: bool = false,      // drawn only while it is of use
+}
+
+/// A special tab.
+@derive(std.Json, Eq, Show)
+pub struct Layout {
+    pub tab: str,
+    pub slots: Vec<Slot>,
+    pub lower: f64 = 0.0,       // the game draws it this much lower than its files say
+}
+
+/// The special tabs, LAYOUTS in Python.
+pub fn layouts_from(text: str) -> Vec<Layout> fails { BadData } {
+    try { std.json.decode<Vec<Layout>>(text)? } catch { _ => { fail BadData { what: "layouts.json" } } }
+}
+
+pub fn scale_for(height: u64) -> f64 { height.to_f64() / UNITS }
+
+/// In a window less than 192 pixels high, digits are smaller than three pixels: nothing can be read there, and making
+/// them so small would take a lot of memory.
+priv fn _too_small(s: f64) -> bool { s < 0.12 }
+
+/// The part of the screen worth looking at: the stash panel, top left. (width, height)
+pub fn panel_size(height: u64) -> (i64, i64) {
+    let s = scale_for(height)
+    (_round(PANEL_W * s), _round(PANEL_H * s))
+}
+
+@inline
+pub fn slot_rect(slot: Slot, origin: (f64, f64), s: f64) -> Rect {
+    Rect { x: origin.0 + slot.x * s, y: origin.1 + slot.y * s, w: slot.w * s, h: slot.h * s }
+}
+
+// ---------- which tab is open ----------
+priv const EDGE: u8 = 24        // a border counts once, however bright it is
+
+@inline(always)
+priv fn _edge(a: u8, b: u8) -> u8 { std.num.min(if a > b { a - b } else { b - a }, EDGE) }
+
+@inline(always)
+priv fn _edges16(a: simd<u8, 16>, b: simd<u8, 16>) -> simd<u8, 16> {
+    let d = std.simd.u8x16.sat_sub(a, b) | std.simd.u8x16.sat_sub(b, a)
+    std.simd.u8x16.min(d, std.simd.u8x16.splat(EDGE))
+}
+
+/// How much the picture changes from left to right at each of 16 columns, added up over some rows.
+@inline
+@overflow(wrap)
+priv fn _across_16(g: Grey, x: u64, y0: u64, y1: u64) -> [i16; 16] {
+    let sum = std.simd.i16x16.splat(0)
+    for y in y0..y1 {
+        let i = y * g.width + x
+        sum = sum + std.simd.i16x16.widen_u8(_edges16(std.simd.u8x16.load(g.data, i), std.simd.u8x16.load(g.data, i - 1)))
+    }
+    sum.to_array()
+}
+
+/// How much row y differs from the one above, added up from x0 to x1.
+@inline
+@overflow(wrap)
+priv fn _down_sum(g: Grey, y: u64, x0: u64, x1: u64) -> u32 {
+    let at = y * g.width
+    let sum = std.simd.i16x16.splat(0)
+    let x = x0
+    while x + 16 <= x1 {
+        sum = sum + std.simd.i16x16.widen_u8(_edges16(std.simd.u8x16.load(g.data, at + x), std.simd.u8x16.load(g.data, at + x - g.width)))
+        x += 16
+    }
+    let a = sum.to_array()
+    let total: u32 = 0
+    for v in a { total += v.to_u32() }
+    while x < x1 {
+        total += _edge(g.data[at + x], g.data[at + x - g.width]).to_u32()
+        x += 1
+    }
+    total
+}
+
+/// How much brighter the borders of a slot are than the area just inside them.
+@overflow(wrap)
+priv fn _frame(g: Grey, r: Rect, s: f64) -> f64 {
+    let (w, h) = (g.width.to_i64(), g.height.to_i64())
+    let (left, top, right, bottom) = (_round(r.x), _round(r.y), _round(r.x + r.w), _round(r.y + r.h))
+    let m = std.num.max(3, _round(6.0 * s))
+    if left < 6 || top < 6 || right + 6 >= w || bottom + 6 >= h { return 0.0 }
+    // too small, or too near to the corner, to compare anything: no slot is
+    if left < m || top < m || right - left < m * 3 || bottom - top < m * 3 { return 0.0 }
+    let sides: [f32; 4] = [0.0; 4]
+    let (x0, y0, x1, y1) = (left.to_u64(), top.to_u64(), right.to_u64(), bottom.to_u64())
+    let around = m.to_u64()
+    let rows = (y1 - y0).to_f32()
+    for k in 0..2 {
+        // the brightest column at the border, and all of a few further in
+        let border = if k == 0 { x0 } else { x1 }
+        let on: i16 = 0
+        let c: u64 = 0
+        while c < 2 * around - 1 {
+            let sums = _across_16(g, border + 1 - around + c, y0, y1)
+            for i in 0..std.num.min(16, 2 * around - 1 - c) {
+                if border + 1 - around + c + i < g.width { on = std.num.max(on, sums[i]) }
+            }
+            c += 16
+        }
+        let start = if k == 0 { x0 + 2 * around } else { x1 - 3 * around }
+        let off: u32 = 0
+        c = 0
+        while c < around {
+            let sums = _across_16(g, start + c, y0, y1)
+            for i in 0..std.num.min(16, around - c) { off += sums[i].to_u32() }
+            c += 16
+        }
+        sides[k] = on.to_f32() / rows - off.to_f32() / (rows * around.to_f32())
+    }
+    let cols = (x1 - x0).to_f32()
+    for k in 0..2 {
+        let border = if k == 0 { y0 } else { y1 }
+        let on: u32 = 0
+        for y in border + 1 - around..std.num.min(border + around, g.height) { on = std.num.max(on, _down_sum(g, y, x0, x1)) }
+        let start = if k == 0 { y0 + 2 * around } else { y1 - 3 * around }
+        let off: u32 = 0
+        for y in start..start + around { off += _down_sum(g, y, x0, x1) }
+        sides[2 + k] = on.to_f32() / cols - off.to_f32() / (cols * around.to_f32())
+    }
+    std.slice.sort_f32(mut sides)
+    ((sides[1] + sides[2]) / 2.0).to_f64()
+}
+
+/// The same for all slots, or only for those that are always drawn.
+priv fn _frame_score(g: Grey, slots: [Slot], all: bool, origin: (f64, f64), s: f64) -> Vec<f64> {
+    [_frame(g, slot_rect(sl, origin, s), s) for sl in slots if all || !sl.opt]
+}
+
+/// Whether to go by all slots of a tab: only when it has none that is always drawn.
+priv fn _loose(slots: [Slot]) -> bool { slots.all({ sl => sl.opt }) }
+
+/// The tab in a picture: which of the layouts, and where its slot area begins.
+@derive(Copy, Eq, Show)
+pub struct Tab { pub layout: u64, pub origin: (f64, f64) }
+
+/// How far the game draws a tab from where its files say, at one scale.
+priv struct Nudge { tab: str, s: f64, dx: f64, dy: f64 }
+
+/// A tab may be drawn a little beside where the game's files say; Fragments is, which "lower" in layouts.json takes care
+/// of. Finds the real place once, when the frames can be seen well.
+priv fn _settle(mut e: Eyes, g: Grey, lay: u64, origin: (f64, f64), score: f64, s: f64) -> (f64, f64) {
+    let key = _round_to(s, 1000.0)
+    let known: Option<(f64, f64)> = .None
+    for n in e.nudge {
+        if n.tab == e.layouts[lay].tab && n.s == key { known = .Some((n.dx, n.dy)) }
+    }
+    if known.is_none() && score < 16.0 {
+        let all = _loose(e.layouts[lay].slots)
+        let spots: Vec<(f64, f64)> = []
+        let found: Vec<f64> = []
+        for i in 0..7 {
+            for j in 0..21 {
+                let (dx, dy) = (i.to_f64() * 2.0 - 6.0, j.to_f64() * 2.0 - 20.0)
+                spots.push((dx, dy))
+                let v = _frame_score(g, e.layouts[lay].slots, all, (origin.0 + dx * s, origin.1 + dy * s), s)
+                found.push(_median(mut v))
+            }
+        }
+        let top = found.fold(std.f64.NEG_INFINITY, { a, b => std.f64.max(a, b) })
+        if top >= 14.0 && top > 1.3 * score {
+            // equally good all around the right place: take the middle
+            let (dx, dy, n) = (0.0f64, 0.0f64, 0.0f64)
+            for i in 0..spots.len() {
+                if found[i] > top - 1.0 {
+                    dx += spots[i].0
+                    dy += spots[i].1
+                    n += 1.0
+                }
+            }
+            e.nudge.push(Nudge { tab: e.layouts[lay].tab.clone(), s: key, dx: dx / n, dy: dy / n })
+            known = .Some((dx / n, dy / n))
+        }
+    }
+    let (dx, dy) = known ?? (0.0, 0.0)
+    (origin.0 + dx * s, origin.1 + dy * s)
+}
+
+/// The special tab in the picture, or .None.
+pub fn Eyes.find_tab(mut e: Eyes, g: Grey, s: f64) -> Option<Tab> {
+    // of each tab at each place: how many frames can be seen, and how well
+    let best: Vec<(f64, f64, u64, (f64, f64))> = []
+    for i in 0..e.layouts.len() {
+        let lay = e.layouts[i]
+        let all = _loose(lay.slots)
+        for shift in [0.0f64, FOLDER_SHIFT] {
+            let origin = (ORIGIN.0 * s, (ORIGIN.1 + shift + lay.lower) * s)
+            let v = _frame_score(g, lay.slots, all, origin, s)
+            let seen: f64 = 0.0
+            for x in v { if x > 6.0 { seen += 1.0 } }
+            best.push((seen / v.len().to_f64(), _median(mut v), i, origin))
+        }
+    }
+    let top = _best_tab(best, .None)?
+    let other = _best_tab(best, .Some(top.2))?
+    if top.0 < 0.75 || top.1 < 9.0 || top.0 - other.0 < 0.15 && top.1 < other.1 * 1.6 { return .None }
+    .Some(Tab { layout: top.2, origin: _settle(mut e, g, top.2, top.3, top.1, s) })
+}
+
+priv fn _best_tab(all: [(f64, f64, u64, (f64, f64))], but: Option<u64>) -> Option<(f64, f64, u64, (f64, f64))> {
+    let best: Option<(f64, f64, u64, (f64, f64))> = .None
+    let most: f64 = 0.0
+    for b in all {
+        let score = b.0 * std.f64.min(b.1, 12.0)
+        if but is .Some(i) { if i == b.2 { continue } }
+        if best.is_none() || score > most {
+            best = .Some(b)
+            most = score
+        }
+    }
+    best
+}
+
+// ---------- the number in the corner of a slot ----------
+priv const TEXT_H: f64 = 25.0                       // font size of the stack number, in interface units
+priv const TEXT_AT: (f64, f64) = (9.0, 2.0)         // where the number starts inside a slot
+priv const PAD: u64 = 2
+
+/// A drawing in shades of grey.
+priv struct Drawing { name: str, w: u64, h: u64, bytes: Vec<u8> }
+
+/// Large pictures of the digits and titles, drawn by tools/update_glyphs.py.
+priv struct Glyphs {
+    size: f64,
+    ascent: f64,
+    advances: Vec<f64>,
+    digits: Vec<Drawing>,
+    titles: Vec<Drawing>,
+}
+
+priv fn glyphs_new(raw: [u8]) -> Glyphs fails { BadData } {
+    let z = _npz(raw)?
+    let size = std.bytes.load_u64_le(_take(mut z, "size", "<i8")?.bytes, 0).to_f64()
+    let ascent = std.bytes.load_u64_le(_take(mut z, "ascent", "<i8")?.bytes, 0).to_f64()
+    let wide = _take(mut z, "advances", "<f8")?
+    let all = _take(mut z, "digits", "|u1")?
+    if wide.bytes.len() != 80 || all.shape.len() != 3 || all.shape[0] != 10 { fail BadData { what: "glyphs.npz has other sizes" } }
+    let (h, w) = (all.shape[1], all.shape[2])
+    let digits = [Drawing { name: "$d", w, h, bytes: all.bytes.view_of()[d * w * h..(d + 1) * w * h].to_vec() } for d in 0..10]
+    let titles: Vec<Drawing> = []
+    for name in ["Stash", "Guild Stash", "Temple Console"] {
+        let a = _take(mut z, name, "|u1")?
+        titles.push(Drawing { name: name.clone(), w: a.shape[1], h: a.shape[0], bytes: std.mem.take(mut a.bytes) })
+    }
+    Glyphs { size, ascent, advances: [std.f64.from_bits(std.bytes.load_u64_le(wide.bytes, i * 8)) for i in 0..10], digits, titles }
+}
+
+/// The same drawing with an empty edge all around.
+priv fn _padded(big: Drawing, edge: u64) -> Drawing {
+    let (w, h) = (big.w + 2 * edge, big.h + 2 * edge)
+    let bytes: Vec<u8> = Vec.filled(w * h, 0u8)
+    for y in 0..big.h { bytes.copy_from_slice((y + edge) * w + edge, big.bytes, y * big.w, big.w) }
+    Drawing { name: "", w, h, bytes }
+}
+
+priv fn _edge_for(left: f64, top: f64, k: f64, w: u64, h: u64) -> u64 {
+    std.f64.ceil(std.f64.max(std.f64.max(left, top), std.num.max(w, h).to_f64()) * k).to_u64() + 2
+}
+
+/// The w x h picture whose pixels are k wide in a drawing, with its corner at (left, top). wide: it, _padded(edge).
+priv fn _shrunk(wide: Drawing, edge: u64, left: f64, top: f64, k: f64, w: u64, h: u64) -> Vec<u8> {
+    let (x, y) = (edge.to_f64() - left * k, edge.to_f64() - top * k)
+    _resize(wide.bytes, wide.w, wide.h, 1, w, h, .Box, .Some((x.to_f32(), y.to_f32(), (x + w.to_f64() * k).to_f32(), (y + h.to_f64() * k).to_f32())))
+}
+
+/// Digits at quarter-pixel offsets, each with its dark outline. Forty pictures, the four offsets of a digit together.
+priv struct Bank {
+    px: f64,
+    advs: Vec<f64>,
+    w: u64, h: u64,
+    room: u64,                  // numbers from one picture to the next
+    weights: Vec<f32>,
+    temps: Vec<f32>,
+}
+
+priv fn _bank_new(z: Glyphs, px: f64) -> Bank {
+    let k = z.size / px
+    let advs = [a / k for a in z.advances]
+    let w = std.f64.ceil(advs.fold(0.0, { a, b => std.f64.max(a, b) })).to_u64() + 2 * PAD + 1
+    let h = std.f64.ceil(z.ascent / k).to_u64() + 2 * PAD + 3
+    let n = w * h
+    let room = _eights(n)
+    let bank = Bank { px, advs, w, h, room, weights: Vec.filled(room * 40, 0.0f32), temps: Vec.filled(room * 40, 0.0f32) }
+    for d in 0..10 {
+        // the offset moves it less than a pixel: the edge is the same for all four
+        let edge = _edge_for(PAD.to_f64(), PAD.to_f64(), k, w, h)
+        let big = _padded(z.digits[d], edge)
+        for q in 0..4 {
+            let m = [b.to_f64() / 255.0 for b in _shrunk(big, edge, PAD.to_f64() + q.to_f64() / 4.0, PAD.to_f64(), k, w, h)]
+            let wt = m.clone()
+            for y in 0..h {
+                for x in 0..w {
+                    for dy in [h - 1, 0, 1] {
+                        for dx in [w - 1, 0, 1] { wt[y * w + x] = std.f64.max(wt[y * w + x], m[(y + dy) % h * w + (x + dx) % w]) }
+                    }
+                }
+            }
+            let (sum, both) = (0.0f64, 0.0f64)
+            for i in 0..n {
+                sum += wt[i]
+                both += m[i] * wt[i]
+            }
+            let power: f64 = 0.0
+            for i in 0..n { power += wt[i] / sum * (m[i] - both / sum) * (m[i] - both / sum) }
+            let at = (d * 4 + q) * room
+            for i in 0..n {
+                bank.weights[at + i] = (wt[i] / sum).to_f32()
+                bank.temps[at + i] = (wt[i] / sum * (m[i] - both / sum) / power.sqrt()).to_f32()
+            }
+        }
+    }
+    bank
+}
+
+/// Where the digits of this size are, drawn anew if need be. A few sizes are kept, like in Python.
+priv fn _bank(mut e: Eyes, px: f64) -> u64 {
+    for i in 0..e.banks.len() { if e.banks[i].px == px { return i } }
+    if e.banks.len() >= 4 { let _ = e.banks.remove(0) ?? { return 0 } }
+    let b = _bank_new(e.glyphs, px)
+    e.banks.push(move b)
+    e.banks.len() - 1
+}
+
+/// A piece of a grey picture: its first number is at (left, top) of the whole one, which is width x height.
+priv struct Window { left: i64, top: i64, stride: u64, width: i64, height: i64, data: Vec<f32> }
+
+/// The piece of g from (x0, y0) up to (x1, y1).
+priv fn _window(g: Grey, x0: i64, y0: i64, x1: i64, y1: i64) -> Window {
+    let ((a, b), (c, d)) = (_within(x0, x1, g.width), _within(y0, y1, g.height))
+    let data: Vec<f32> = Vec.with_capacity((b - a) * (d - c))
+    for y in c..d {
+        for v in g.data.view_of()[y * g.width + a..y * g.width + b] { data.push(v.to_f32()) }
+    }
+    Window { left: a.to_i64(), top: c.to_i64(), stride: b - a, width: g.width.to_i64(), height: g.height.to_i64(), data }
+}
+
+/// What the best digit near a place is, and where it stands.
+@derive(Copy)
+priv struct Hit { score: f64, digit: u64, x: f64, y: i64 }
+
+/// The best digit near (x, y), or .None where there is no room for one. xs and ys: how far to look, first and last.
+@overflow(wrap)
+priv fn _best_at(b: Bank, g: Window, x: f64, y: f64, xs: (i64, i64), ys: (i64, i64)) -> Option<Hit> {
+    let best = Hit { score: -1.0, digit: 0, x: 0.0, y: 0 }
+    let (any, most, which) = (false, -1.0f32, 40u64)
+    let (w, h, n) = (b.w, b.h, b.w * b.h)
+    let patch: Vec<f32> = Vec.filled(b.room, 0.0)
+    let (weights, temps) = (b.weights.view_of(), b.temps.view_of())
+    for dy in ys.0..=ys.1 {
+        for dx in xs.0..=xs.1 {
+            let xi = (x + dx.to_f64()).to_i64() - PAD.to_i64()
+            let yi = (y + dy.to_f64()).to_i64() - PAD.to_i64()
+            if xi < 0 || yi < 0 || xi + w.to_i64() > g.width || yi + h.to_i64() > g.height { continue }
+            if !any {
+                any = true
+                best = Hit { score: -1.0, digit: 0, x: (xi + PAD.to_i64()).to_f64(), y: yi + PAD.to_i64() }
+            }
+            let (low, high) = _copy_out(g, xi, yi, w, h, mut patch)
+            // numbers that lie this close together deviate less than the 22 that are asked for below
+            if high - low < 43.9 { continue }
+            for k in 0..40 {
+                let (mean, squares, match_) = _weigh(patch, weights, temps, k * b.room, n)
+                let dev = std.f32.max(squares - mean * mean, 0.0).sqrt()
+                if dev > 22.0 {
+                    let score = match_ / dev
+                    // of equal ones the first digit counts, and of those the first place
+                    if score > most || score == most && k < which {
+                        most = score
+                        which = k
+                        best = Hit { score: score.to_f64(), digit: k / 4, x: (xi + PAD.to_i64()).to_f64() + (k % 4).to_f64() / 4.0, y: yi + PAD.to_i64() }
+                    }
+                }
+            }
+        }
+    }
+    if any { .Some(best) } else { .None }
+}
+
+/// Copies w x h numbers into one row, and tells the least and the largest of them.
+@inline
+@overflow(wrap)
+priv fn _copy_out(g: Window, x: i64, y: i64, w: u64, h: u64, mut to: [f32]) -> (f32, f32) {
+    let (low, high) = (std.f32.INFINITY, std.f32.NEG_INFINITY)
+    for r in 0..h {
+        let start = (y - g.top).to_u64() * g.stride + (x - g.left).to_u64() + r * g.stride
+        let row = g.data.view_of()[start..start + w]
+        for c in 0..w {
+            let v = row[c]
+            to[r * w + c] = v
+            low = if v < low { v } else { low }
+            high = if v > high { v } else { high }
+        }
+    }
+    (low, high)
+}
+
+/// (weighted mean, weighted mean of the squares, match) of a patch and one picture of a digit.
+@inline(always)
+@overflow(wrap)
+priv fn _weigh(p: [f32], weights: [f32], temps: [f32], at: u64, n: u64) -> (f32, f32, f32) {
+    let none = std.simd.f32x8.splat(0.0)
+    let (m0, m1, q0, q1, t0, t1) = (none, none, none, none, none, none)
+    let i: u64 = 0
+    while i < n {
+        let v = std.simd.f32x8.load_slice(p, i)
+        let wv = v * std.simd.f32x8.load_slice(weights, at + i)
+        m0 = m0 + wv
+        q0 = std.simd.f32x8.fma(wv, v, q0)
+        t0 = std.simd.f32x8.fma(v, std.simd.f32x8.load_slice(temps, at + i), t0)
+        i += 8
+        if i >= n { break }
+        let v2 = std.simd.f32x8.load_slice(p, i)
+        let wv2 = v2 * std.simd.f32x8.load_slice(weights, at + i)
+        m1 = m1 + wv2
+        q1 = std.simd.f32x8.fma(wv2, v2, q1)
+        t1 = std.simd.f32x8.fma(v2, std.simd.f32x8.load_slice(temps, at + i), t1)
+        i += 8
+    }
+    (std.simd.f32x8.reduce_add(m0 + m1), std.simd.f32x8.reduce_add(q0 + q1), std.simd.f32x8.reduce_add(t0 + t1))
+}
+
+/// The stack size printed in a slot and how sure we are; (.None, 0) if there is none.
+pub fn Eyes.read_number(mut e: Eyes, g: Grey, rect: Rect, s: f64) -> (Option<u64>, f64) {
+    let (first, more) = (0.60f64, 0.59f64)
+    if _too_small(s) { return (.None, 0.0) }
+    let i = _bank(mut e, _round_to(TEXT_H * s, 100.0))
+    let b = e.banks[i]
+    let (x, y) = (rect.x + TEXT_AT.0 * s, rect.y + TEXT_AT.1 * s)
+    let r = std.num.max(2, _round(3.0 * s))
+    let wide = b.advs.fold(0.0, { a, b => std.f64.max(a, b) })
+    // five digits need no more room than this
+    let w = _window(g, x.to_i64() - r - 4, y.to_i64() - r - 4, x.to_i64() + 3 * r + 4 + (wide * 6.0).to_i64() + b.w.to_i64() * 2, y.to_i64() + r + 4 + b.h.to_i64())
+    let .Some(hit) = _best_at(b, w, x, y, (-r, r), (-r, r)) else { return (.None, 0.0) }
+    if hit.score < first { return (.None, 0.0) }
+    // the game sets digits tighter than the font does, a 1 most of all
+    let near = (-_round(4.5 * s), _round(3.0 * s))
+    let (number, sure, count, row) = (hit.digit, hit.score, 1u64, hit.y.to_f64())
+    while count < 5 {
+        let .Some(next) = _best_at(b, w, hit.x + b.advs[hit.digit], row, near, (0, 0)) else { break }
+        if next.score < more { break }
+        hit = next
+        number = number * 10 + hit.digit
+        sure = std.f64.min(sure, hit.score)
+        count += 1
+    }
+    (.Some(number), sure)
+}
+
+// ---------- free slots: recognise the item by its picture ----------
+priv const SIDE: u64 = 24           // ICON in Python: a stored picture is 24 x 24
+
+/// Names, pictures ready to compare, and the plain pictures.
+priv struct Icons {
+    names: Vec<str>,
+    plain: Vec<u8>,
+    spots: Vec<u64>,            // the pixels that count
+    room: u64,
+    temps: Vec<f32>,            // of each picture only those, red, green and blue in turn
+}
+
+/// The stack number covers one corner of a slot, and the tier mark another.
+@inline
+priv fn _covered(x: u64, y: u64) -> bool { y < 10 && x < 15 || y >= 17 && x >= 17 }
+
+priv fn icons_new(raw: [u8]) -> Icons fails { BadData } {
+    let z = _npz(raw)?
+    let named = _take(mut z, "names", _kind_of(z, "names"))?
+    let icons = _take(mut z, "icons", "|u1")?
+    let count = named.shape[0]
+    let size = SIDE * SIDE * 3
+    if icons.bytes.len() != count * size { fail BadData { what: "icons.npz has other sizes" } }
+    let spots = [i for i in 0..SIDE * SIDE if !_covered(i % SIDE, i / SIDE)]
+    let n = spots.len() * 3
+    let room = _eights(n)
+    let temps: Vec<f32> = Vec.filled(room * count, 0.0)
+    for k in 0..count {
+        let sum: f64 = 0.0
+        for i in spots { for c in 0..3 { sum += icons.bytes[k * size + i * 3 + c].to_f64() } }
+        let mean = sum / n.to_f64()
+        let power: f64 = 0.0
+        for i in spots {
+            for c in 0..3 {
+                let v = icons.bytes[k * size + i * 3 + c].to_f64() - mean
+                power += v * v
+            }
+        }
+        let scale = 1.0 / (power.sqrt() + 1e-3)
+        for i in 0..n { temps[k * room + i] = ((icons.bytes[k * size + spots[i / 3] * 3 + i % 3].to_f64() - mean) * scale).to_f32() }
+    }
+    Icons { names: _texts(named), plain: std.mem.take(mut icons.bytes), spots, room, temps }
+}
+
+priv fn _kind_of(z: [Array], name: str) -> str {
+    for a in z { if a.name == name { return a.kind.clone() } }
+    ""
+}
+
+/// Which of a few nearly equal pictures it is, judged by colour and only where they differ. The number is white on black,
+/// so it hides shapes but adds no colour of its own. .None when even that does not settle it.
+priv fn _closest(patches: [Vec<u8>], icons: Icons, near: [u64]) -> Option<u64> {
+    let size = SIDE * SIDE * 3
+    let spots: Vec<u64> = []
+    for i in 0..SIDE * SIDE {
+        if i / SIDE >= 17 && i % SIDE >= 17 { continue }
+        let most: u8 = 0
+        for c in 0..3 {
+            let (low, high): (u8, u8) = (255, 0)
+            for k in near {
+                let v = icons.plain[k * size + i * 3 + c]
+                low = std.num.min(low, v)
+                high = std.num.max(high, v)
+            }
+            most = std.num.max(most, high - low)
+        }
+        if most > 40 { spots.push(i) }
+    }
+    if spots.len() < 6 { return .None }
+    let seen = [_colour_of(p, spots) for p in patches]
+    let match_: Vec<f64> = []
+    for k in near {
+        let a = _colour_of(icons.plain.view_of()[k * size..(k + 1) * size], spots)
+        let best = std.f64.NEG_INFINITY
+        for p in seen {
+            let sum: f64 = 0.0
+            for i in 0..a.len() { sum += a[i] * p[i] }
+            best = std.f64.max(best, sum)
+        }
+        match_.push(best)
+    }
+    let (first, second) = _two_best(match_)
+    if match_[first] > 0.6 && match_[first] - match_[second] > 0.12 { .Some(first) } else { .None }
+}
+
+priv fn _colour_of(rgb: [u8], spots: [u64]) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(spots.len() * 3)
+    let power: f64 = 0.0
+    for i in spots {
+        let (r, g, b) = (rgb[i * 3].to_f64(), rgb[i * 3 + 1].to_f64(), rgb[i * 3 + 2].to_f64())
+        let mean = (r + g + b) / 3.0
+        for v in [r - mean, g - mean, b - mean] {
+            out.push(v)
+            power += v * v
+        }
+    }
+    let scale = 1.0 / (power.sqrt() + 1e-3)
+    for i in 0..out.len() { out[i] = out[i] * scale }
+    out
+}
+
+/// The places of the largest number and of the one after it.
+priv fn _two_best(xs: [f64]) -> (u64, u64) {
+    let first: u64 = 0
+    for i in 1..xs.len() { if xs[i] > xs[first] { first = i } }
+    let second = if first == 0 { std.num.min(1, xs.len() - 1) } else { 0 }
+    for i in 0..xs.len() { if i != first && xs[i] > xs[second] { second = i } }
+    (first, second)
+}
+
+/// The item in a free slot: (name, score, lead over the runner-up).
+@overflow(wrap)
+pub fn Eyes.name_icon(e: Eyes, rgb: Picture, rect: Rect, s: f64) -> (Option<str>, f64, f64) {
+    let .Some(icons) = e.icons else { return (.None, 0.0, 0.0) }
+    let count = icons.names.len()
+    let best: Vec<f64> = Vec.filled(count, -1.0)
+    let patches: Vec<Vec<u8>> = []
+    let ready: Vec<f32> = Vec.filled(icons.room * 9, 0.0)
+    for k in 0..9 {
+        let (dx, dy) = ((k / 3).to_f64() * 2.0 - 2.0, (k % 3).to_f64() * 2.0 - 2.0)
+        let part = rgb.part(
+            std.num.max(0, _round(rect.x + (dx + 1.0) * s)), std.num.max(0, _round(rect.y + (dy + 1.0) * s)),
+            _round(rect.x + rect.w + (dx - 1.0) * s), _round(rect.y + rect.h + (dy - 1.0) * s))
+        if part.width == 0 || part.height == 0 { return (.None, 0.0, 0.0) }
+        let p = _tiny(part)
+        let n = icons.spots.len() * 3
+        let sum: f64 = 0.0
+        for i in icons.spots { sum += p[i * 3].to_f64() + p[i * 3 + 1].to_f64() + p[i * 3 + 2].to_f64() }
+        let mean = sum / n.to_f64()
+        let power: f64 = 0.0
+        for i in 0..n {
+            let v = p[icons.spots[i / 3] * 3 + i % 3].to_f64() - mean
+            power += v * v
+        }
+        let scale = 1.0 / (power.sqrt() + 1e-3)
+        for i in 0..n { ready[k * icons.room + i] = ((p[icons.spots[i / 3] * 3 + i % 3].to_f64() - mean) * scale).to_f32() }
+        patches.push(move p)
+    }
+    for i in 0..count { best[i] = std.f64.max(best[i], _match_nine(icons.temps, i * icons.room, ready, icons.room).to_f64()) }
+    // another item with the very same picture counts as a rival: better no price than a wrong one
+    let (top, next) = _two_best(best)
+    let (score, lead) = (best[top], best[top] - best[next])
+    if score >= 0.85 && lead < 0.03 {
+        let near: Vec<u64> = [top]                  // such as Bloodvials: only the lid differs
+        let rest = best.clone()
+        rest[top] = -9.0
+        while near.len() < 8 {
+            let (i, _) = _two_best(rest)
+            if score - best[i] >= 0.06 || rest[i] == -9.0 { break }
+            near.push(i)
+            rest[i] = -9.0
+        }
+        if _closest(patches, icons, near) is .Some(k) {
+            top = near[k]
+            lead = 0.03
+        }
+    }
+    (.Some(icons.names[top].clone()), best[top], lead)
+}
+
+/// A piece of the picture made 24 x 24: red, green, blue.
+priv fn _tiny(p: Picture) -> Vec<u8> {
+    let ch = p.order.size()
+    let tight: Vec<u8> = Vec.with_capacity(p.width * p.height * ch)
+    for y in 0..p.height { tight.push_bytes(p.bytes[y * p.stride..y * p.stride + p.width * ch]) }
+    let small = _resize(tight, p.width, p.height, ch, SIDE, SIDE, .Box, .None)
+    let out: Vec<u8> = Vec.with_capacity(SIDE * SIDE * 3)
+    for i in 0..SIDE * SIDE {
+        for c in 0..3 { out.push(small[i * ch + if ch == 4 { 2 - c } else { c }]) }
+    }
+    out
+}
+
+/// The best match of one stored picture with nine others.
+@inline
+@overflow(wrap)
+priv fn _match_nine(temps: [f32], at: u64, nine: [f32], room: u64) -> f32 {
+    let none = std.simd.f32x8.splat(0.0)
+    let (a0, a1, a2, a3, a4) = (none, none, none, none, none)
+    let (a5, a6, a7, a8) = (none, none, none, none)
+    let i: u64 = 0
+    while i < room {
+        let t = std.simd.f32x8.load_slice(temps, at + i)
+        a0 = std.simd.f32x8.fma(t, std.simd.f32x8.load_slice(nine, i), a0)
+        a1 = std.simd.f32x8.fma(t, std.simd.f32x8.load_slice(nine, room + i), a1)
+        a2 = std.simd.f32x8.fma(t, std.simd.f32x8.load_slice(nine, room * 2 + i), a2)
+        a3 = std.simd.f32x8.fma(t, std.simd.f32x8.load_slice(nine, room * 3 + i), a3)
+        a4 = std.simd.f32x8.fma(t, std.simd.f32x8.load_slice(nine, room * 4 + i), a4)
+        a5 = std.simd.f32x8.fma(t, std.simd.f32x8.load_slice(nine, room * 5 + i), a5)
+        a6 = std.simd.f32x8.fma(t, std.simd.f32x8.load_slice(nine, room * 6 + i), a6)
+        a7 = std.simd.f32x8.fma(t, std.simd.f32x8.load_slice(nine, room * 7 + i), a7)
+        a8 = std.simd.f32x8.fma(t, std.simd.f32x8.load_slice(nine, room * 8 + i), a8)
+        i += 8
+    }
+    let best = std.simd.f32x8.reduce_add(a0)
+    for a in [a1, a2, a3, a4, a5, a6, a7, a8] { best = std.f32.max(best, std.simd.f32x8.reduce_add(a)) }
+    best
+}
+
+/// True when a slot holds an item: the game puts a deep blue backdrop behind it.
+pub fn is_stored(rgb: Picture, rect: Rect) -> bool {
+    let (x, y, w, h) = (_round(rect.x), _round(rect.y), _round(rect.w), _round(rect.h))
+    let (m, t) = (std.num.max(3, _round(w.to_f64() * 0.07)), std.num.max(3, _round(w.to_f64() * 0.12)))
+    let many: [u32; 511] = [0; 511]         // how often blue is how much stronger than red
+    let count: u32 = 0
+    for p in [rgb.part(x + t, y + h - t, x + w - t, y + h - m), rgb.part(x + m, y + h / 3, x + t, y + h - t)] {
+        for yy in 0..p.height {
+            for xx in 0..p.width {
+                let (r, _, b) = p.at(xx, yy)
+                many[255 + b.to_u64() - r.to_u64()] += 1
+                count += 1
+            }
+        }
+    }
+    if count == 0 { return false }
+    // the middle one, or the two in the middle
+    let (seen, low, high): (u32, i64, i64) = (0, -1000, -1000)
+    for i in 0..511 {
+        seen += many[i]
+        if low == -1000 && seen > (count - 1) / 2 { low = i.to_i64() - 255 }
+        if high == -1000 && seen > count / 2 { high = i.to_i64() - 255 }
+    }
+    low + high >= 16
+}
+
+/// Which slot frames can be seen, i.e. are not under a tooltip.
+pub fn slots_in_view(g: Grey, slots: [Slot], origin: (f64, f64), s: f64) -> Vec<bool> {
+    [_frame(g, slot_rect(sl, origin, s), s) > 8.0 for sl in slots]
+}
+
+/// What lies in a slot. No name: an item that is not known. No count: something is there but unreadable.
+@derive(Eq, Show, std.Json)
+pub struct Item { pub name: Option<str>, pub count: Option<u64> }
+
+/// What is in one slot, .None if nothing.
+pub fn Eyes.read_slot(mut e: Eyes, rgb: Picture, g: Grey, slot: Slot, origin: (f64, f64), s: f64) -> Option<Item> {
+    let rect = slot_rect(slot, origin, s)
+    if slot.w != slot.h { return .None }            // the crafting slot holds gear, not currency
+    let (n, _) = e.read_number(g, rect, s)
+    if n.is_none() { return if is_stored(rgb, rect) { .Some(Item { name: slot.name.clone(), count: .None }) } else { .None } }
+    if slot.name.is_some() { return .Some(Item { name: slot.name.clone(), count: n }) }
+    let (name, score, lead) = e.name_icon(rgb, rect, s)
+    .Some(Item { name: if score < 0.85 || lead < 0.03 { .None } else { move name }, count: n })
+}
+
+// ---------- window titles: a cheap first look before any real work ----------
+/// How large the game writes a title.
+priv fn _title_px(text: str) -> f64 { if text == "Temple Console" { 29.0 } else { 37.0 } }
+
+/// The lettering of a title at one size, less its mean. Each row has room for a multiple of eight.
+priv struct Title { text: str, px: f64, w: u64, h: u64, stride: u64, t: Vec<f32> }
+
+priv fn _title_new(z: Glyphs, text: str, px: f64) -> Title {
+    let k = z.size / px
+    let i = z.titles.find_index({ t => t.name == text }) ?? 0
+    let big = z.titles[i]
+    let (w, h) = ((big.w.to_f64() / k).to_u64() + 8, (big.h.to_f64() / k).to_u64() + 8)
+    let edge = _edge_for(4.0, 4.0, k, w, h)
+    let t = [255.0 - b.to_f64() for b in _shrunk(_padded(big, edge), edge, 4.0, 4.0, k, w, h)]
+    let mean = t.fold(0.0, { a, b => a + b }) / (w * h).to_f64()
+    let power = t.fold(0.0, { a, b => a + (b - mean) * (b - mean) }).sqrt()
+    let stride = _eights(w)
+    let out: Vec<f32> = Vec.filled(stride * h, 0.0)
+    for i in 0..w * h { out[i / w * stride + i % w] = ((t[i] - mean) / power).to_f32() }
+    Title { text: text.clone(), px, w, h, stride, t: out }
+}
+
+priv fn _title(mut e: Eyes, text: str, px: f64) -> u64 {
+    for i in 0..e.titles.len() { if e.titles[i].px == px && e.titles[i].text == text { return i } }
+    if e.titles.len() >= 16 { let _ = e.titles.remove(0) ?? { return 0 } }
+    let t = _title_new(e.glyphs, text, px)
+    e.titles.push(move t)
+    e.titles.len() - 1
+}
+
+/// Screen area that holds a panel title. where_: "stash" or "temple".
+pub fn title_box(where_: str, width: u64, s: f64) -> Area {
+    let (cx, cy) = if where_ == "stash" { (492.0 * s, 104.0 * s) } else { (width.to_f64() / 2.0, 45.5 * s) }
+    let (w, h) = (150.0 * s, 32.0 * s)
+    Area { x: _round(cx - w), y: _round(cy - h), w: _round(2.0 * w), h: _round(2.0 * h) }
+}
+
+/// How well the lettering matches; g is the title_box area. text: Stash, Guild Stash or Temple Console.
+pub fn Eyes.title_score(mut e: Eyes, g: Luma, text: str, s: f64) -> f64 {
+    let best: f64 = 0.0
+    let r = std.num.max(2, _round(5.0 * s))
+    if g.width * g.height == 0 || _too_small(s) { return 0.0 }
+    // the same picture less its mean, which changes nothing but loses less; with room to read eight numbers anywhere
+    let stride = _eights(g.width) + 8
+    let mean = g.data.fold(0.0f64, { a, b => a + b.to_f64() }) / (g.width * g.height).to_f64()
+    let plane: Vec<f32> = Vec.filled(stride * g.height, 0.0)
+    for y in 0..g.height { for x in 0..g.width { plane[y * stride + x] = (g.data[y * g.width + x].to_f64() - mean).to_f32() } }
+    for k in [0.96f64, 0.98, 1.0, 1.02, 1.04] {
+        let i = _title(mut e, text, _round_to(_title_px(text) * k * s, 100.0))
+        let t = e.titles[i]
+        let (cy, cx) = ((g.height.to_i64() - t.h.to_i64()) >> 1, (g.width.to_i64() - t.w.to_i64()) >> 1)
+        if cy < r || cx < r { continue }
+        for y in cy - r..=cy + r {
+            for x in cx - r..=cx + r {
+                if y + t.h.to_i64() > g.height.to_i64() || x + t.w.to_i64() > g.width.to_i64() { continue }
+                best = std.f64.max(best, _likeness(plane, stride, x.to_u64(), y.to_u64(), t))
+            }
+        }
+    }
+    best
+}
+
+@overflow(wrap)
+priv fn _likeness(g: [f32], stride: u64, x: u64, y: u64, t: Title) -> f64 {
+    let none = std.simd.f32x8.splat(0.0)
+    let (sum, squares, match_) = (none, none, none)
+    // the last eight numbers of a row may reach beyond the lettering
+    let over = t.stride - t.w
+    let last = std.simd.f32x8.from_array([
+        1.0, if over < 7 { 1.0 } else { 0.0 }, if over < 6 { 1.0 } else { 0.0 }, if over < 5 { 1.0 } else { 0.0 },
+        if over < 4 { 1.0 } else { 0.0 }, if over < 3 { 1.0 } else { 0.0 }, if over < 2 { 1.0 } else { 0.0 }, if over < 1 { 1.0 } else { 0.0 },
+    ])
+    for r in 0..t.h {
+        let (a, b) = ((y + r) * stride + x, r * t.stride)
+        let c: u64 = 0
+        while c + 8 < t.stride {
+            let v = std.simd.f32x8.load_slice(g, a + c)
+            sum = sum + v
+            squares = std.simd.f32x8.fma(v, v, squares)
+            match_ = std.simd.f32x8.fma(v, std.simd.f32x8.load_slice(t.t, b + c), match_)
+            c += 8
+        }
+        let v = std.simd.f32x8.load_slice(g, a + c) * last
+        sum = sum + v
+        squares = std.simd.f32x8.fma(v, v, squares)
+        match_ = std.simd.f32x8.fma(v, std.simd.f32x8.load_slice(t.t, b + c), match_)
+    }
+    let all = std.simd.f32x8.reduce_add(sum).to_f64()
+    let d = std.f64.max(std.simd.f32x8.reduce_add(squares).to_f64() - all * all / (t.w * t.h).to_f64(), 0.0).sqrt()
+    if d > 1.0 { std.simd.f32x8.reduce_add(match_).to_f64() / d } else { 0.0 }
+}

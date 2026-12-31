@@ -1,0 +1,339 @@
+namespace craft
+
+// What has to be true of any advice (Python: the class Ways in tests/test_craft.py), the plan as a task in the
+// background, and the short names of all wishes there are.
+
+const RING: str = "Item Class: Rings\nRarity: Rare\nDoom Loop\nSapphire Ring\n--------\nRequirements:\nLevel: 65\n--------\nItem Level: 81\n--------\n{ Implicit Modifier — Elemental, Cold, Resistance }\n+27(20-30)% to Cold Resistance\n--------\n{ Prefix Modifier \"Virile\" (Tier: 1) — Life }\n+127(120-139) to maximum Life\n{ Suffix Modifier \"of Magma\" (Tier: 2) — Elemental, Fire, Resistance }\n+38(36-40)% to Fire Resistance\n{ Suffix Modifier \"of the Pupil\" (Tier: 8) — Attribute }\n+6(5-8) to Intelligence\n"
+
+/// The adviser with one day's prices.
+struct Desk { facts: items.Facts, price: Map<str, f64>, adviser: Adviser }
+
+fn desk() -> Desk needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.compress.gzip.Error } {
+    Desk { facts: items.load_facts("../data")?, price: day_prices()?, adviser: Adviser.new() }
+}
+
+fn Desk.read(d: Desk, text: str) -> items.Item fails { NotFound } {
+    let .Some(it) = items.parse(text, d.facts) else { fail NotFound {} }
+    it
+}
+
+fn Desk.white(d: Desk, base: str, level: i64) -> items.Item fails { NotFound } { white(items.Pool.new(d.facts, base)?, level) }
+
+fn Desk.wishes(d: Desk, it: items.Item, words: str) -> Vec<items.Goal> fails { NotFound } {
+    let (goals, lost) = items.wish(words, items.Pool.new(d.facts, it.base)?, it.level)
+    assert lost.is_empty()
+    goals
+}
+
+/// Only the cheapest way.
+fn Desk.plan(mut d: Desk, it: items.Item, words: str) -> Plan fails { NotFound } {
+    let goals = d.wishes(it, words)?
+    d.adviser.plan_first(d.facts, it, goals, d.price, 0.0, BASE)
+}
+
+/// All ways, and what a little less would cost.
+fn Desk.all(mut d: Desk, it: items.Item, words: str) -> Plan fails { NotFound, Stopped } {
+    let goals = d.wishes(it, words)?
+    d.adviser.plan(d.facts, it, goals, d.price, 0.0, BASE, { => false }, { _ => () })?
+}
+
+/// A rare with these modifiers: (sentence, tier, kind).
+fn Desk.made(d: Desk, base: str, rows: [(str, u64, str)]) -> items.Item fails { NotFound } {
+    let pool = items.Pool.new(d.facts, base)?
+    let it = white(pool, 82)
+    it.rarity = "Rare"
+    for row in rows {
+        for l in pool.ladders.values_view() {
+            if l.texts.len() != 1 || l.texts[0] != row.0 || l.mods.is_empty() && row.2 != "desecrated" { continue }
+            it.affixes.push(placed_mod(if l.mods.is_empty() { l.special[0].clone() } else { l.mods[row.1 - 1].clone() }, row.2))
+            break
+        }
+    }
+    assert it.affixes.len() == rows.len
+    it
+}
+
+/// A use that is possible now: (what, prefix or suffix only, how many things it takes, [(chance, wishes there then)], the chance to lose the item)
+struct Can { kind: str, takes: u64, outs: Vec<(f64, u64)>, lose: f64 }
+
+/// All that is possible with an item, and the wishes there now, as bits.
+fn Desk.uses(mut d: Desk, it: items.Item, goals: [items.Goal]) -> (Vec<Can>, u64) fails { NotFound, Stopped, Lost } {
+    let pool = items.Pool.new(d.facts, it.base)?
+    let at = d.adviser.look(Question { facts: d.facts, pool, item: it, price: d.price, stamp: 0.0, base_cost: BASE }, goals, CLICK, false, { => false })?
+    let m = maker_of(d.adviser.kept, at.maker)
+    assert at.node >= 0
+    let node = at.node.to_u64()
+    let all: Vec<Can> = []
+    for x in m.pairs_at(node) {
+        let can = Can { kind: m.uses[x.1].kind.clone(), takes: m.uses[x.1].items.len(), outs: [], lose: 0.0 }
+        for o in m.outcomes(node, .Some(x.0)) { if o.1 == m.again { can.lose += o.0 } else { can.outs.push((o.0, if o.1 == m.done { m.full } else { m.mask[o.1].to_u64() })) } }
+        all.push(move can)
+    }
+    assert !all.is_empty()
+    (move all, m.mask[node].to_u64())
+}
+
+fn has_kind(all: [Can], kinds: [str]) -> bool {
+    for x in all { for k in kinds { if x.kind == k { return true } } }
+    false
+}
+
+fn round3(x: f64) -> f64 { std.f64.round_ties_even(x * 1000.0) / 1000.0 }
+
+test "a way from nothing to five" {
+    provide { std.sys.Host } {
+        let d = desk()?
+        let p = d.plan(d.white("Laced Boots", 82)?, "ms t2, life t3, triple res t3")?
+        assert p.steps[0].kind == "transmute"
+        assert p.there.len() == 0 && p.goals.len() == 5
+        for s in p.steps { assert s.chance > 0.0 && s.chance <= 1.0 && s.title != "" }
+        let all = p.bases * p.base_cost
+        for x in p.needs { all += x.1 * (d.price.get_cloned(x.0) ?? -1000000.0) }
+        assert std.f64.abs(p.total - all) < p.total * 0.01
+        assert p.bases > 1.0
+    }
+}
+
+test "asking for less never costs more" {
+    provide { std.sys.Host } {
+        let d = desk()?
+        let last: f64 = 0.0
+        for words in ["life t4", "life t4, fire res t4", "life t3, fire res t4", "life t3, fire res t3, cold res t3", "life t2, fire res t2, cold res t2"] {
+            let now = d.plan(d.white("Sapphire Ring", 82)?, words)?.total
+            assert now >= last * 0.99
+            last = now
+        }
+    }
+}
+
+test "knows when it is finished, and when one Flux is enough" {
+    provide { std.sys.Host } {
+        let d = desk()?
+        let it = d.read(RING)?
+        let p = d.plan(it, "life t1, fire res t2")?
+        assert p.done && p.steps.is_empty()
+        let q = d.plan(it, "life t1, lightning res t2")?
+        assert q.steps.len() == 1 && q.steps[0].items == ["Crackling Flux"]
+        assert q.steps[0].text.contains("+38% to Fire Resistance")
+    }
+}
+
+test "the item changes and so does the way" {
+    provide { std.sys.Host } {
+        let d = desk()?
+        let p = d.plan(d.read(RING)?, "life t1, fire res t2, mana t6")?
+        assert p.steps[0].kind == "exalt" || p.steps[0].kind == "bone"
+        let full = RING.clone()
+        for x in [("Prefix", "+12(10-14) to maximum Mana"), ("Prefix", "+35(33-60) to Accuracy Rating"), ("Suffix", "+6(5-8) to Dexterity")] { full.push("{ ${x.0} Modifier \"x\" (Tier: 9) }\n${x.1}\n") }
+        let q = d.plan(d.read(full)?, "life t1, fire res t2, mana t6")?
+        assert q.steps[0].kind != "exalt" && q.steps[0].kind != "regal"             // there is no room
+    }
+}
+
+test "uses are what the player clicks" {
+    provide { std.sys.Host } {
+        let d = desk()?
+        let p = d.all(d.read(RING)?, "life t2, fire res t3, cold res t5")?
+        let .Some(n) = p.ways.find_index({ w => w.0 == "Keep this item" }) else { assert false; return }
+        assert p.ways[n].1.own > 0.05 && p.ways[n].1.own < 0.95             // it can go wrong, and then a new base is needed
+        for way in [p.clicks / sum([x.1 for x in p.needs]), p.ways[n].1.clicks / sum([x.1 for x in p.ways[n].1.needs])] {
+            assert way > 0.4 && way < 1.001                                 // an omen or a second Flux is no click of its own
+        }
+    }
+}
+
+test "nothing impossible is advised" {
+    provide { std.sys.Host } {
+        let d = desk()?
+        for x in [(74i64, "life t1, +3 minion levels", "item level 75"), (82i64, "life, mana, es, spirit", "room for 3"), (82i64, "strength t1, +15 to strength and dexterity", "never be on one item")] {
+            let p = d.plan(d.white("Crimson Amulet", x.0)?, x.1)?
+            assert p.trouble.contains(x.2) && p.steps.is_empty()
+        }
+        assert d.plan(d.read("$RING--------\nCorrupted\n")?, "life")?.trouble.contains("corrupted")
+        assert d.plan(d.read("${RING}Desecrated Prefix\n")?, "life t1")?.steps[0].kind == "reveal"
+    }
+}
+
+test "locked modifiers stay" {
+    provide { std.sys.Host } {
+        let d = desk()?
+        let whole = d.made("Sapphire Ring", [("+# to maximum Life", 5, "fractured"), ("+# to maximum Mana", 5, "fractured"), ("+# to Accuracy Rating", 5, "fractured")])?
+        let p = d.plan(whole, "fire res t2, cold res t2")?
+        assert p.trouble == "" && !p.steps.is_empty()
+        let two = d.made("Sapphire Ring", [("+# to maximum Life", 1, "fractured"), ("+#% to Fire Resistance", 1, "fractured"), ("+# to Accuracy Rating", 5, ""), ("+# to Dexterity", 6, "")])?
+        let goals = d.wishes(two, "life t1, fire res t1, cold res t1")?
+        let (all, now) = d.uses(two, goals)?
+        assert !has_kind(all, ["mark", "fracture"])
+        let annuls: u64 = 0
+        for x in all {
+            if x.kind != "annul" || x.takes != 1 { continue }
+            annuls += 1
+            assert x.outs.len() == 2 && x.lose == 0.0
+            for o in x.outs { assert round3(o.0) == 0.5 && o.1 == now }     // only the two others can go
+        }
+        assert annuls == 1
+        let ring = d.read(RING.replace("{ Suffix Modifier \"of the Pupil", "{ Fractured Suffix Modifier \"of the Pupil"))?
+        let more = d.wishes(ring, "life t1, fire res t2, mana t4")?
+        assert !has_kind(d.uses(ring, more)?.0, ["mark", "fracture"])
+    }
+}
+
+test "the Fracturing Orb" {
+    provide { std.sys.Host } {
+        let d = desk()?
+        let pool = items.Pool.new(d.facts, "Sapphire Ring")?
+        let .Some(n) = pool.ladders.values_view().find_index({ l => l.mods.is_empty() && l.special[0].source == "abyss" && l.side == "suffix" }) else { assert false; return }
+        let deep = pool.ladders.values_view()[n]
+        let name = deep.texts[0].clone()
+        let it = d.made("Sapphire Ring", [(name, 1, "desecrated"), ("+# to maximum Life", 1, ""), ("+#% to Cold Resistance", 6, ""), ("+# to Accuracy Rating", 5, ""), ("+# to maximum Mana", 9, "")])?
+        let goals = d.wishes(it, "life t1, chaos res t1, rarity t1")?
+        goals.insert(0, items.Goal { keys: [deep.key.clone()] })?
+        let (all, _) = d.uses(it, goals)?
+        let .Some(k) = all.find_index({ x => x.kind == "fracture" }) else { assert false; return }          // the whole costs more than the orb
+        assert all[k].outs.find_index({ o => round3(o.0) == 0.25 }).is_some()                               // life, one of four; the desecrated one cannot be locked
+        assert all[k].lose < 0.3                                                                            // a miss costs a place, not the item
+    }
+}
+
+test "only one crafted modifier" {
+    provide { std.sys.Host } {
+        let d = desk()?
+        let many = d.made("Sapphire Ring", [("+# to maximum Life", 6, ""), ("+# to maximum Mana", 9, ""), ("+#% to Fire Resistance", 6, ""), ("+#% to Cold Resistance", 6, ""), ("#% increased Mana Regeneration Rate", 5, "crafted")])?
+        let one = d.read(RING.replace("{ Prefix Modifier \"Virile", "{ Crafted Prefix Modifier \"Virile"))?
+        let rare = d.read(RING.replace("{ Suffix Modifier \"of the Pupil", "{ Crafted Prefix Modifier \"Opalescent\" (Tier: 7) }\n+85(80-89) to maximum Mana\n{ Suffix Modifier \"of the Pupil"))?
+        for x in [(many, "life t1, mana t1, fire res t1, cold res t1, mana regen t1"), (one, "life t1, fire res t2, chaos res t4"), (rare, "life t4, mana t7, mana regen t2, chaos res t3")] {
+            let goals = d.wishes(x.0, x.1)?
+            assert !has_kind(d.uses(x.0, goals)?.0, ["swap", "essence"])
+        }
+    }
+}
+
+test "a Bloodvial is on the list" {
+    provide { std.sys.Host } {
+        let d = desk()?
+        let pool = items.Pool.new(d.facts, "Sapphire Ring")?
+        let .Some(n) = pool.ladders.values_view().find_index({ l => l.mods.is_empty() && l.special[0].source == "blood" && d.price.contains(l.special[0].vial) }) else { assert false; return }
+        let blood = pool.ladders.values_view()[n]
+        let it = d.read(RING)?
+        let p = d.adviser.plan_first(d.facts, it, [items.Goal { keys: [blood.key.clone()] }], d.price, 1.0, BASE)
+        let many: f64 = 0.0
+        for x in p.needs { if x.0 == blood.special[0].vial { many = x.1 } }
+        assert many > 0.5 && p.steps[0].count >= 1
+    }
+}
+
+test "there is more than one way" {
+    provide { std.sys.Host } {
+        let d = desk()?
+        let p = d.all(d.read(RING)?, "life t1, fire res t2, cold res t3, chaos res t3")?
+        let .Some(n) = p.ways.find_index({ w => w.0 == "Fewer clicks" }) else { assert false; return }
+        assert p.ways[n].1.clicks < p.clicks && p.ways[n].1.total >= p.total * 0.98
+        assert !p.other.is_empty() && !p.cheaper.is_empty()
+        for x in p.other { assert x.0 > -0.000001 && !x.1.is_empty() }
+        for x in p.cheaper { assert x.1 < p.total }
+    }
+}
+
+test "works without prices, and on every kind of base" {
+    provide { std.sys.Host } {
+        let d = desk()?
+        let ring = d.white("Sapphire Ring", 82)?
+        let two = d.wishes(ring, "life t3, fire res t3")?
+        let p = d.adviser.plan_first(d.facts, ring, two, usual(), 1.0, BASE)
+        assert !p.steps.is_empty() && p.trouble == ""
+        let one_of: Map<u64, str> = Map.new()
+        for i in 0..d.facts.affixes.bases.len() { one_of.insert(d.facts.affixes.bases.values_view()[i].group, d.facts.affixes.bases.keys_view()[i].clone()) }
+        assert one_of.len() > 40
+        for base in one_of.values_view() {
+            let pool = items.Pool.new(d.facts, base)?
+            let goals: Vec<items.Goal> = []
+            for side in SIDES {
+                for l in pool.ladders.values_view() { if l.side == side && !l.mods.is_empty() { goals.push(items.Goal { keys: [l.key.clone()], tier: std.num.max(1, l.mods.len().to_i64() - 1) }); break } }
+            }
+            let q = d.adviser.plan_first(d.facts, white(pool, 82), goals, d.price, 0.0, BASE)
+            if q.steps.is_empty() || q.trouble != "" { std.sys.Stdio.eprintln("$base: ${q.trouble}") }
+            assert goals.len() == 2 && !q.steps.is_empty() && q.trouble == ""
+        }
+    }
+}
+
+/// The question the overlay asks: in a task of its own, given up as soon as another one comes.
+test "a plan in the background can be stopped after its first answer" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let d = desk()?
+        let it = d.white("Crimson Amulet", 82)?
+        let goals = d.wishes(it, "+3 minion levels, spirit 50, life t2, all res t2, int t2")?
+        let stop: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+        let first: std.sync.Channel<Early> = std.sync.Channel.new(0)
+        let t0 = std.perf.now_ns()
+        let gave_up = false
+        scope {
+            let t = fork {
+                let a = Adviser.new()
+                a.plan(d.facts, it, goals, d.price, 1.0, BASE, { => stop.load(.Acquire) }, { p => let _ = first.try_send(Early { total: p.total, steps: p.steps.len(), cheaper: p.cheaper.len() }) })?
+            }
+            let got = first.recv() catch { std.sync.ChannelClosed { .. } => Early { total: 0.0, steps: 0, cheaper: 0 } }
+            let t1 = std.perf.now_ns()
+            stop.store(true, .Release)
+            let end = std.tasks.Task.join(move t)
+            gave_up = end is .Err(_)
+            std.sys.Stdio.eprintln("first answer after ${(t1 - t0) / 1000000} ms, given up ${(std.perf.now_ns() - t1) / 1000} us later")
+            assert got.total > 1000.0 && got.steps > 0 && got.cheaper == 0
+        }
+        assert gave_up
+        std.sync.Channel.release(move first)
+    }
+}
+
+@derive(Copy)
+struct Early { total: f64, steps: u64, cheaper: u64 }
+
+@overflow(wrap)
+fn fnv(text: str) -> str {
+    let h: u64 = 0xcbf29ce484222325
+    for b in std.bytes.of_str(text) { h = (h ^ b.to_u64()) * 0x100000001b3 }
+    std.text.fmt_hex_u64(h, 16)
+}
+
+/// All wishes of all bases, by their first and last tier, as Python calls them (cases/names.json holds a sum per base).
+test "short names" {
+    provide { std.sys.Host } {
+        let facts = items.load_facts("../data")?
+        let file = std.json.Value.parse(std.sys.Fs.read_text("craft/cases/names.json")?)?
+        let c = part(file, "names")
+        assert c.len() > 40
+        let wrong: Vec<str> = []
+        for i in 0..c.len() {
+            let base = text(nth(nth(c, i), 0))
+            let pool = items.Pool.new(facts, base)?
+            let all = ""
+            for l in pool.ladders.values_view() {
+                for tier in [1i64, std.num.max(1, l.mods.len().to_i64())] {
+                    let g = items.Goal { keys: [l.key.clone()], tier }
+                    all.push("${short(g, pool)}\n${tiny(g, pool)}\n")
+                }
+            }
+            if fnv(all) != text(nth(nth(c, i), 1)) { wrong.push(base.clone()) }
+        }
+        if !wrong.is_empty() { std.sys.Stdio.eprintln("other names on ${std.text.join(wrong, ", ")}") }
+        assert wrong.is_empty()
+        let chances = part(file, "percent")
+        for i in 0..chances.len() { assert percent(real(nth(nth(chances, i), 0))) == text(nth(nth(chances, i), 1)) }
+    }
+}
+
+test "there is a way at every item level" {
+    // where no tier is strong enough for a Perfect orb only the best one can come, also of the elements for a Flux
+    provide { std.sys.Host } {
+        let d = desk()?
+        for level in [50i64, 58, 70] {
+            for x in [("Laced Boots", "fire res t8"), ("Heavy Belt", "cold res t8, life t8"), ("Iron Crown", "lightning res t7")] {
+                let pool = items.Pool.new(d.facts, x.0)?
+                let (goals, _) = items.wish(x.1, pool, level)
+                let it = items.Item { cls: pool.cls.clone(), rarity: "Normal", name: x.0.clone(), base: x.0.clone(), level }
+                let p = d.adviser.plan_first(d.facts, it, goals, d.price, 1.0, BASE)
+                assert p.trouble == "" && p.total > 0.0 && p.total < 30.0
+            }
+        }
+    }
+}

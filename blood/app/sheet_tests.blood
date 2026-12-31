@@ -1,0 +1,694 @@
+/// The cheat sheet: the same words on the same lines as the Python window (cases/sheet.json, made by book/cases.py), and
+/// what a player does with it. Nothing is shown: `ui` draws into memory.
+namespace app.sheet_tests
+
+@derive(std.Json) struct View {
+    do: str
+    page: str = ""
+    words: str = ""
+    code: str = ""
+    panel: Option<str> = .None
+    held: Map<str, i64> = Map.new()
+    missing: u64 = 0
+    /// (block, row) of what is opened
+    open: Vec<Vec<u64>>
+    title: str
+    about: str
+    count: u64
+    sums: str
+    faces: u64
+}
+@derive(std.Json) struct Cases { views: Vec<View> }
+
+/// A window with its prices, and what it asked of the main program last.
+struct Bed { w: app.sheet.Window, shop: app.shop.Shop, wish: app.sheet.Wish = .Nothing }
+
+fn same(m: app.sheet.Msg) -> app.sheet.Msg { m.clone() }
+fn draw(b: Bed, mut v: ui.View<app.sheet.Msg>) { b.w.draw(b.shop, same, mut v) }
+fn on(mut b: Bed, move m: app.sheet.Msg, move c: ui.Cmds<app.sheet.Msg>) -> ui.Cmds<app.sheet.Msg> {
+    b.wish = b.w.on(move m, b.shop)
+    move c
+}
+
+fn crc(s: str) -> u64 { std.hash.crc32(std.bytes.of_str(s)).to_u64() }
+/// The made-up prices of cases.py.
+fn made_price(name: str) -> f64 { let c = crc(name); if c % 11 == 0 { 0.0 } else { let x = (c % 997).to_f64(); (x * x + 1.0) / 60000.0 } }
+fn made_trend(name: str) -> Option<f64> { let c = crc(name); if c % 5 == 0 { .None } else { .Some((c % 61).to_f64() - 30.0) } }
+
+fn bed() -> Bed needs { std.sys.Fs } fails { std.sys.IoError, book.Unreadable, trade.Wrong } {
+    let sheet = book.Sheet.new("../data", Map.new())?
+    let b = trade.Book { league: "Test", when: 0.0 }
+    for x in [("divine", 1.0f64), ("exalted", 342.0), ("chaos", 13.0)] { b.rates.insert(x.0.clone(), x.1) }
+    for n in sheet.facts.items.keys_view() {
+        if made_price(n) == 0.0 { continue }
+        b.divine.insert(n.clone(), made_price(n))
+        if made_trend(n) is .Some(t) { b.trend.insert(n.clone(), t) }
+    }
+    let shop = app.shop.Shop { shelf: trade.Shelf { path: "", rows: [] }, now: 0.0, book: .Some(move b) }
+    let z = zip.Archive.from_bytes(std.sys.Fs.read("../data/uniques.zip")?) catch { _ => { fail trade.Wrong { why: "uniques.zip" } } }
+    let list = z.bytes("names.json", zip.Options.default()) catch { _ => { fail trade.Wrong { why: "names.json" } } }
+    let names = std.json.decode<Map<str, str>>(std.text.from_utf8_lossy(list)) catch { _ => Map.new() }
+    for n in names.keys_view() {
+        if made_price(n) != 0.0 { shop.uniques.insert(n.clone(), (made_price(n), made_price(n), 1)) }
+        shop.unique_facts.insert(n.clone(), ("Heavy Belt", ["[Attributes|+(40–60) to Strength]", "(20–30)% increased Stun Buildup"], if made_price(n) == 0.0 { .None } else { made_trend(n) }))
+    }
+    let w = app.sheet.Window.new(move sheet)
+    w.extra = app.sheet.unique_rows(shop)
+    Bed { w, shop }
+}
+
+fn layouts() -> Vec<eyes.Layout> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, eyes.BadData } { eyes.layouts_from(std.sys.Fs.read_text("../data/layouts.json")?)? }
+
+/// The words of a text, in no order yet.
+fn words_of(text: str, mut out: Vec<str>) {
+    let word = ""
+    for c in text.chars() {
+        if std.text.is_whitespace(c) || c == 0xa0 { if !word.is_empty() { out.push(std.mem.take(mut word)) } } else { word.push_char(c) }
+    }
+    if !word.is_empty() { out.push(word) }
+}
+
+/// All words drawn in a node and what is inside of it, in the order of the alphabet, without the signs of a row that opens.
+/// Pieces of a line that touch are one text: only their colours differ.
+fn told(d: ui.engine.Decl, node: u64, but: [ui.Id]) -> str {
+    let all = ""
+    let i = node
+    let last: u64 = 0                               // the text before, if nothing stood between
+    while i < d.end[node].to_u64() {
+        if (but.any { x => x == d.id[i] }) { i = d.end[i].to_u64(); last = 0; continue }
+        let (at, long) = (d.text_at[i].to_u64(), d.text_len[i].to_u64())
+        if long > 0 {
+            let up = d.parent[i].to_u64()
+            let touch = last > 0 && d.kind[last] is .Text && d.kind[i] is .Text && d.parent[last].to_u64() == up && d.kind[up] is .Row { .. } && d.gap[up] == 0.0
+            if !touch { all.push(" ") }
+            all.push(std.text.from_utf8_lossy(d.bytes.view_of()[at..at + long]))
+            last = i
+        } else { last = 0 }
+        i += 1
+    }
+    let out: Vec<str> = []
+    words_of(all, mut out)
+    out.retain { x => x != "▾" && x != "▴" }
+    out.sort()
+    std.text.join(out, " ")
+}
+
+fn four(s: str) -> str {
+    let n = crc(s)
+    let out = ""
+    for shift in [12u64, 8, 4, 0] { out.push_byte(std.enc.hex_digit_lower((n >> shift) & 15)) }
+    out
+}
+
+/// The words of every line as `ui` got them, what is above the contents first. All lines are laid out for this.
+fn lines(b: Bed) -> Vec<str> {
+    let scene = ui.Scene.open<app.sheet.Msg>(60000, app.sheet.WIDE, app.sheet.TALL)
+    let sh = ui.FakeShell {}
+    let _ = scene.step_with(b, mut sh, ui.OutlineText {}, draw)
+    let d: view ui.engine.Decl = scene.slab.v.decl
+    let root = ui.key("root")
+    let out: Vec<str> = []
+    if d.find(root) is .Some(i) { out.push(told(d, i.to_u64(), [root.child("mid"), root.child("find"), root.child("foot")])) }
+    for i in 0..b.w.lines.len() {
+        if d.find(root.child("mid").child(b.w.body()).child("line").index(i)) is .Some(n) { out.push(told(d, n.to_u64(), [])) } else { out.push("line $i is not there") }
+    }
+    out
+}
+
+/// Goes where a case is.
+fn go(mut b: Bed, c: View, all: [eyes.Layout]) {
+    let start = book.Around {}
+    if c.do == "now" {
+        start.panel = c.panel.clone()
+        if c.panel is .Some(tab) { for l in all { if l.tab == tab { for x in l.slots { if x.name is .Some(n) { start.items.push(n.clone()) } } } } }
+        start.held = c.held.clone()
+        start.dear = ["Divine Orb"]
+        start.missing = [book.Row { title: "Bonus $k", text: "Act 1", value: "2 passive points", sign: "plus" } for k in 0..c.missing]
+        if c.code == "G1_11" { start.bonuses = [("open", "The Crowbell", "2 passive points")] }
+    }
+    b.w.open = false
+    b.w.panel = .None
+    b.w.around = book.Around {}
+    b.w.here(if c.do == "now" { .Some(c.code.clone()) } else { .None }, move start, true, b.shop)
+    b.w.show(false, b.shop)
+    if c.do == "page" { b.w.show_page(c.page, b.shop) }
+    if c.do == "find" { let _ = b.w.on(.Edit { e: typing(b.w, c.words) }, b.shop) }
+}
+
+/// A key press that puts these words at the caret.
+fn typing(w: app.sheet.Window, text: str) -> app.sheet.Edit { app.sheet.Edit { what: 1, anchor: w.field.selection.anchor, caret: w.field.selection.caret, text: text.clone(), when: 0, basis: .None } }
+
+fn compare(from_: u64, until: u64) needs { std.sys.Fs, std.test.Asserts } fails { std.sys.IoError, std.json.Bad, std.Malformed, eyes.BadData, book.Unreadable, trade.Wrong } {
+    let all = layouts()?
+    let b = bed()?
+    let views = std.json.decode_bytes<Cases>(std.sys.Fs.read("app/cases/sheet.json")?)?.views
+    std.test.assert_eq("how many views", views.len(), 111)
+    for i in from_..until {
+        let c = views[i]
+        let name = "$i: ${c.do} ${c.page}${c.words}${c.code} ${c.panel ?? ""}"
+        go(mut b, c, all)
+        for o in c.open { let key = b.w.key(b.w.blocks[o[0]].rows[o[1]]); let _ = b.w.on(.Open { key }, b.shop) }
+        std.test.assert_eq("$name: title", [b.w.title.clone(), b.w.about.clone()], [c.title.clone(), c.about.clone()])
+        b.w.seen = 1.0e7                                    // so much is seen that nothing is left out
+        let got = lines(b)
+        for k in 0..std.num.min(got.len(), c.count) {
+            let want = c.sums[k * 4..k * 4 + 4].clone()
+            if four(got[k]) != want { std.test.assert_eq("$name: line $k is «${got[k]}»", four(got[k]), want) }
+        }
+        std.test.assert_eq("$name: how many lines", got.len(), c.count)
+        let faces: Vec<str> = []
+        for x in b.w.blocks { if x.kind is .Row && !x.rows[0].head && !x.rows[0].title.is_empty() { faces.push(b.w.face(x.rows[0])) } }
+        std.test.assert_eq("$name: the pictures in front", crc(std.text.join(faces, "|")), c.faces)
+    }
+}
+
+@timeout(ms: 120000)
+test "every word of the first half of the pages as in Python" { provide { std.sys.Host } { compare(0, 30)? } }
+@timeout(ms: 120000)
+test "every word of the other pages as in Python" { provide { std.sys.Host } { compare(30, 66)? } }
+@timeout(ms: 120000)
+test "every word of the searches and the first page as in Python" { provide { std.sys.Host } { compare(66, 111)? } }
+
+// ---------- what the Python tests check ----------
+/// The game's log says that the player is somewhere else.
+fn walk(mut b: Bed, code: str, level: i64 = 79) { b.w.here(.Some(code.clone()), book.Around { level, panel: b.w.panel.clone() }, true, b.shop) }
+
+/// A stash tab was opened, or closed.
+fn stash(mut b: Bed, tab: Option<str>, all: [eyes.Layout]) {
+    let a = book.Around { level: b.w.around.level, panel: tab.clone() }
+    if tab is .Some(t) { for l in all { if l.tab == t { for x in l.slots { if x.name is .Some(n) { a.items.push(n.clone()) } } } } }
+    b.w.here(b.w.code.clone(), move a, false, b.shop)
+}
+
+/// The names of what stands on the sheet.
+fn names(w: app.sheet.Window) -> Vec<str> { let out: Vec<str> = []; for x in w.blocks { for r in x.rows { out.push(r.title.clone()) } }; out }
+
+fn does(mut b: Bed, move m: app.sheet.Msg) -> app.sheet.Wish { b.w.on(move m, b.shop) }
+
+/// Opens the row with this name.
+fn open_row(mut b: Bed, title: str) -> str {
+    for x in b.w.blocks { for r in x.rows { if r.title == title { let key = b.w.key(r); let _ = b.w.on(.Open { key: key.clone() }, b.shop); return key } } }
+    ""
+}
+
+fn write(mut b: Bed, text: str) { b.w.field.select_all(); let e = typing(b.w, text); let _ = b.w.on(.Edit { e }, b.shop) }
+
+test "it opens on the place the player is in, and that page follows" {
+    provide { std.sys.Host } {
+        let b = bed()?
+        walk(mut b, "G1_11", 10)
+        assert !b.w.open
+        b.w.show(false, b.shop)
+        assert b.w.open
+        assert b.w.title == "Hunting Grounds" && b.w.tab == "Now" && b.w.page.is_empty() && b.w.back.is_empty()
+        walk(mut b, "MapUberBoss_Monolith")
+        assert b.w.title == "The Burning Monolith" && b.w.strip.is_empty() && names(b.w) == ["The Arbiter of Ash"]
+        walk(mut b, "Sanctum_1_Foyer_1", 75)
+        assert b.w.title == "Trial of the Sekhemas" && names(b.w).contains("Honour Resistance")
+        let _ = does(mut b, .Part { at: 1 })                    // one click on Now, no page to go to
+        assert names(b.w).contains("Major afflictions") && b.w.page.is_empty()
+    }
+}
+
+test "nothing pulls a page away" {
+    provide { std.sys.Host } {
+        let b = bed()?
+        walk(mut b, "G1_11", 10)
+        b.w.show(false, b.shop)
+        b.w.show_page("instil", b.shop)
+        let before = names(b.w)
+        walk(mut b, "MapRazedFields")
+        assert b.w.title == "Instilling" && names(b.w) == before && b.w.strip == "Razed Fields"
+        let _ = does(mut b, .Now)                               // "You are in Razed Fields now: show"
+        assert b.w.title == "Razed Fields" && b.w.strip.is_empty()
+        write(mut b, "breach")
+        walk(mut b, "G1_11", 10)
+        assert b.w.title == "Search" && b.w.field.value == "breach" && b.w.strip == "Hunting Grounds"
+        b.w.refresh(b.shop)                                     // new prices
+        assert b.w.title == "Search" && b.w.strip == "Hunting Grounds"
+    }
+}
+
+test "the stash tab that is open" {
+    provide { std.sys.Host } {
+        let b = bed()?
+        let all = layouts()?
+        walk(mut b, "G1_11", 10)
+        b.w.show(false, b.shop)
+        stash(mut b, .Some("Essences"), all)
+        assert b.w.title == "Stash: Essences"
+        std.test.assert_eq("with the way to the topic", names(b.w).filter({ t => t.contains("Essence") }).len(), 85)
+        stash(mut b, .None, all)                                // closing the stash takes nothing away
+        assert b.w.title == "Stash: Essences"
+        b.w.show_tab("Now", b.shop)                             // asked anew it is about the place
+        assert b.w.title == "Hunting Grounds"
+        b.w.show_page("bosses", b.shop)
+        stash(mut b, .Some("Ritual"), all)
+        assert b.w.title == "Bosses" && b.w.strip.is_empty()
+        let _ = does(mut b, .Close)
+        b.w.show(false, b.shop)
+        assert b.w.title == "Stash: Ritual" && names(b.w).contains("Omen of Whittling")
+    }
+}
+
+test "it closes only when asked" {
+    provide { std.sys.Host } {
+        let b = bed()?
+        let all = layouts()?
+        walk(mut b, "G1_11", 10)
+        b.w.show(false, b.shop)
+        walk(mut b, "MapRazedFields")
+        stash(mut b, .Some("Currency"), all)
+        stash(mut b, .None, all)
+        b.w.refresh(b.shop)
+        for m in [app.sheet.Msg.Back, .Now, .Help, .First, .Type, .Clear, .Tab { name: "Craft" }, .Go { to: "nowhere" }, .Go { to: "pool:3" }, .Back, .Back, .Back, .Bar { at: .Some(0.5) }, .Bar { at: .None }, .Open { key: "nothing" }] {
+            let _ = b.w.on(m.clone(), b.shop)
+            assert b.w.open
+        }
+        let _ = does(mut b, .Close)
+        assert !b.w.open
+        b.w.show(false, b.shop)
+        let _ = does(mut b, .Escape)
+        assert !b.w.open
+    }
+}
+
+test "two clicks to every topic, and a tab remembers its last one" {
+    provide { std.sys.Host } {
+        let b = bed()?
+        b.w.show(false, b.shop)
+        for tab in ["Endgame", "Mechanics", "Trials", "Craft", "Character"] {
+            let topics = b.w.sheet.topics(tab)
+            for id in topics {
+                let _ = does(mut b, .Tab { name: "Now" })
+                let _ = does(mut b, .Tab { name: "$tab" })
+                assert b.w.sheet.topics(b.w.tab) == topics
+                let _ = does(mut b, .Go { to: id.clone() })
+                assert b.w.page == id && b.w.tab == tab
+            }
+            let _ = does(mut b, .Tab { name: "Now" })
+            let _ = does(mut b, .Tab { name: "$tab" })
+            assert b.w.page == topics[topics.len() - 1]
+        }
+    }
+}
+
+test "prices are live" {
+    provide { std.sys.Host } {
+        let b = bed()?
+        b.w.show(false, b.shop)
+        let k = trade.Book { league: "Test", when: 0.0 }
+        for x in [("divine", 1.0f64), ("exalted", 60.0), ("chaos", 100.0)] { k.rates.insert(x.0.clone(), x.1) }
+        for x in [("Divine Orb", 1.0f64), ("Chaos Orb", 0.01), ("Omen of Light", 13.0), ("Omen of Whittling", 3.7)] { k.divine.insert(x.0.clone(), x.1) }
+        b.shop.book = .Some(move k)
+        b.w.show_page("omens", b.shop)
+        assert names(b.w)[1..3].to_vec() == ["Omen of Light", "Omen of Whittling"]
+        assert app.sheet.cost(b.shop, "Omen of Light") == "13.0 div" && app.sheet.cost(b.shop, "Chaos Orb") == "0.6 ex" && app.sheet.cost(b.shop, "Unheard Of") == ""
+        b.shop.unit = "chaos"
+        assert app.sheet.cost(b.shop, "Omen of Light") == "1.3k c" && app.sheet.cost(b.shop, "Chaos Orb", 3) == "3.0 c"
+        b.w.show_page("worth", b.shop)
+        assert names(b.w)[1..3].to_vec() == ["Omen of Light", "Omen of Whittling"]
+        b.shop.book = .None
+        b.w.refresh(b.shop)
+        assert b.w.blocks[0].rows[0].text == "No prices yet."
+    }
+}
+
+test "things open where they stand" {
+    provide { std.sys.Host } {
+        let b = bed()?
+        b.w.show(false, b.shop)
+        b.w.show_page("omens", b.shop)
+        let (lines, talls) = (b.w.lines.clone(), b.w.talls.clone())
+        let key = open_row(mut b, "Omen of Whittling")
+        let at = b.w.lines.find_index({ l => match l { .Row { block } => b.w.blocks[block].rows[0].title == "Omen of Whittling", _ => false } }) ?? 0
+        assert at > 0 && b.w.lines == lines                      // neither it nor what is above moves
+        for i in 0..at { assert b.w.talls[i].0 == talls[i].0 }
+        assert b.w.talls[at].0 > talls[at].0 && b.w.title == "Omens"
+        assert does(mut b, .Copy { key: "name:Omen of Whittling", text: "Omen of Whittling" }) == .Copy { text: "Omen of Whittling" } && b.w.done == "name:Omen of Whittling"
+        let a = book.Around {}
+        a.held.insert("Omen of Whittling", 3)
+        b.w.know(move a)
+        b.w.refresh(b.shop)
+        assert b.w.opened.contains(key) && b.w.around.held.get_cloned("Omen of Whittling") == .Some(3)
+        let _ = does(mut b, .Open { key })
+        assert b.w.opened.len() == 0 && b.w.talls[at].0 == talls[at].0
+    }
+}
+
+test "search, open in place, and back" {
+    provide { std.sys.Host } {
+        let b = bed()?
+        walk(mut b, "G1_11", 10)
+        b.w.show(false, b.shop)
+        write(mut b, "a")
+        assert b.w.title == "Hunting Grounds"                   // one letter is no search yet
+        write(mut b, "breach")
+        assert b.w.title == "Search"
+        let heads: Vec<u64> = [i for i in 0..b.w.blocks.len() if b.w.blocks[i].rows[0].head]
+        for i in heads { assert b.w.blocks[i].rows[0].few == 4 && (book.GROUPS.any { g => g == b.w.blocks[i].rows[0].title }) }
+        let shown = b.w.lines.len()
+        let first = b.w.key(b.w.blocks[heads[0]].rows[0])
+        let _ = does(mut b, .Open { key: first })                // "N more"
+        assert b.w.lines.len() > shown
+        write(mut b, "aberration")
+        let _ = does(mut b, .First)                             // Enter
+        assert b.w.is_open(b.w.blocks[1].rows[0]) && b.w.title == "Search"
+        let _ = does(mut b, .Go { to: "bosses" })                // the words stay, and so does what they found
+        assert b.w.title == "Bosses" && b.w.field.value == "aberration"
+        let _ = does(mut b, .Back)
+        assert b.w.title == "Search" && b.w.is_open(b.w.blocks[1].rows[0])
+        let _ = does(mut b, .Tab { name: "Now" })
+        let e = app.sheet.Edit { what: 0, anchor: 3, caret: 3, text: "", when: 0, basis: .None }
+        assert does(mut b, .Edit { e }) == .Type && b.w.title == "Search"         // a click into the field brings back what its words found
+        let _ = does(mut b, .Escape)
+        assert b.w.title == "Hunting Grounds" && b.w.field.value.is_empty() && b.w.open
+        let _ = does(mut b, .Escape)
+        assert !b.w.open
+    }
+}
+
+test "the search is remembered for Ctrl+Alt+F, and Ctrl+Alt+G opens on the place" {
+    provide { std.sys.Host } {
+        let b = bed()?
+        walk(mut b, "G1_11", 10)
+        b.w.show(false, b.shop)
+        write(mut b, "kulemak")
+        let _ = does(mut b, .Close)
+        b.w.show(true, b.shop)                                  // ready to be written over
+        assert b.w.title == "Search" && b.w.field.selected() == "kulemak"
+        let _ = does(mut b, .Close)
+        b.w.show(false, b.shop)
+        assert b.w.title == "Hunting Grounds" && b.w.field.value.is_empty()
+        b.w.show(true, b.shop)
+        assert b.w.title == "Hunting Grounds"
+    }
+}
+
+test "a click marks a modifier, and the search texts follow at once" {
+    provide { std.sys.Host } {
+        let b = bed()?
+        b.w.show(false, b.shop)
+        b.w.show_page("waystones", b.shop)
+        let (order, text) = (names(b.w), b.w.sheet.texts[1].copy.clone())
+        assert does(mut b, .Mark { mod: "MapMonsterPoisoning" }) == .Save
+        let tag = ""
+        for x in b.w.blocks { for r in x.rows { if r.mark == "MapMonsterPoisoning" { tag = r.tag.clone() } } }
+        assert tag == "careful" && names(b.w) == order          // nothing changes its place
+        let now = b.w.sheet.texts[1].copy.clone()
+        assert now.contains("to poison") && !text.contains("to poison")
+        assert b.w.blocks.any { x => x.rows.any { r => r.copy == now } }
+        assert b.w.marks().len() == 1 && b.w.marks().get_cloned("MapMonsterPoisoning") == .Some("careful")
+    }
+}
+
+test "the line at the bottom warns after a patch" {
+    provide { std.sys.Host } {
+        let b = bed()?
+        let patch = b.w.sheet.facts.patch.clone()
+        b.w.set_foot(patch, ("prices from 18:32 · Test", false))
+        assert b.w.foot == "Facts from $patch · prices from 18:32 · Test" && !b.w.foot_warn
+        b.w.set_foot("9.9.9", ("prices from 18:32 · Test", false))
+        assert b.w.foot_warn && b.w.foot.contains("9.9.9") && b.w.foot.contains("\n")
+        b.w.set_foot("", ("No prices: poe.ninja can't be reached", true))
+        assert b.w.foot_warn
+    }
+}
+
+test "what the first page needs to know" {
+    provide { std.sys.Host } {
+        let b = bed()?
+        let all = layouts()?
+        let table = book.bonuses("../data")?
+        let me = book.Character { name: .Some("Me"), level: 23, points: [("G1_11", 2)] }
+        let icons = app.icons.Icons.open("../data")
+        let held: Map<str, i64> = Map.new()
+        held.insert("Divine Orb", 7)
+        let town = app.sheet.moment(.Some("G2_town"), 32, .None, all, table, .Some(me), Map.new(), move held, b.shop, icons)
+        assert town.me == .Some(23) && town.held.len() == 1 && town.dear.len() == 4 && town.items.is_empty()
+        for i in 1..4u64 { assert icons.has(town.dear[i]) && app.sheet.worth(b.shop, town.dear[i]) <= app.sheet.worth(b.shop, town.dear[i - 1]) }
+        assert !town.missing.is_empty() && town.missing.all { r => r.text.starts_with("Act 1, ") || r.text.starts_with("Act 2, ") }      // only what is behind the player
+        let home = app.sheet.moment(.Some("HideoutDivine"), 65, .Some("Essences"), all, table, .Some(me), Map.new(), Map.new(), b.shop, icons)
+        assert home.missing.len() > town.missing.len() && home.items.len() > 50
+        let there = app.sheet.moment(.Some("G1_11"), 10, .None, all, table, .Some(me), Map.new(), Map.new(), b.shop, icons)
+        assert there.bonuses.len() == 1 && there.bonuses[0].0 == "done" && there.bonuses[0].1 == "The Crowbell"
+        let nobody = app.sheet.moment(.Some("G1_11"), 10, .None, all, table, .None, Map.new(), Map.new(), b.shop, icons)
+        assert nobody.me.is_none() && nobody.bonuses[0].0 == "" && nobody.missing.is_empty()
+    }
+}
+
+// ---------- with the mouse and the keyboard, through `ui` ----------
+/// The window as `ui` has it.
+struct Live { s: ui.Session<app.sheet.Msg>, sh: ui.FakeShell = ui.FakeShell {}, ns: u64 = 1_000_000_000 }
+
+/// Draws until nothing changes any more, as the main loop does.
+fn rest(mut l: Live, mut b: Bed) {
+    let fresh = l.s.scene.frames == 0
+    for _ in 0..80u64 {
+        l.ns += 16_000_000
+        l.s.scene.input_with(mut b, .Tick { now_ns: l.ns }, draw, on)
+        let _ = l.s.scene.step_with(b, mut l.sh, ui.OutlineText {}, draw)
+        let again = b.w.settle(mut l.s, fresh)
+        if b.w.pressed(l.s.scene.pressed()) { b.wish = b.w.on(.Press, b.shop); again = true }
+        fresh = false
+        if again { l.s.scene.invalidate() } else if !l.s.scene.wants_frame_now() { return }
+    }
+}
+
+fn live(mut b: Bed) -> Live {
+    let l = Live { s: ui.Session.open<app.sheet.Msg>(app.sheet.NODES, app.sheet.WIDE, app.sheet.TALL) }
+    rest(mut l, mut b)
+    l
+}
+
+fn send(mut l: Live, mut b: Bed, ev: ui.Input) { l.s.scene.input_with(mut b, ev, draw, on) }
+fn press(mut l: Live, mut b: Bed, x: f32, y: f32) { send(mut l, mut b, .Move { x, y }); send(mut l, mut b, .Down { x, y }) }
+fn click(mut l: Live, mut b: Bed, x: f32, y: f32) { press(mut l, mut b, x, y); rest(mut l, mut b); send(mut l, mut b, .Up { x, y }); rest(mut l, mut b) }
+
+fn body(w: app.sheet.Window) -> ui.Id { ui.key("root").child("mid").child(w.body()) }
+fn line_at(w: app.sheet.Window, i: u64) -> ui.Id { body(w).child("line").index(i) }
+fn middle(l: Live, id: ui.Id) -> (f32, f32) { match l.s.scene.rect_of(id) { .Some(r) => (r.x + r.w / 2.0, r.y + r.h / 2.0), .None => (-1.0, -1.0) } }
+
+test "a click counts when the button is let go, and on the same thing" {
+    provide { std.sys.Host } {
+        let b = bed()?
+        b.w.show(false, b.shop)
+        b.w.show_page("words", b.shop)
+        let l = live(mut b)
+        let (x, y) = middle(l, line_at(b.w, 2))
+        press(mut l, mut b, x, y)
+        assert b.w.opened.len() == 0
+        send(mut l, mut b, .Up { x: 260.0, y: 740.0 })
+        assert b.w.opened.len() == 0
+        click(mut l, mut b, x, y)
+        assert b.w.opened.len() == 1 && b.w.is_open(b.w.blocks[2].rows[0])
+        // the row that is open closes by its first line, not by its words
+        let .Some(r) = l.s.scene.rect_of(line_at(b.w, 2)) else { assert false; return }
+        assert r.h > 60.0
+        click(mut l, mut b, x, r.y + r.h - 14.0)
+        assert b.w.opened.len() == 1
+        click(mut l, mut b, x, r.y + 20.0)
+        assert b.w.opened.len() == 0
+    }
+}
+
+test "the wheel scrolls, only what is near is laid out, and every view keeps its place" {
+    provide { std.sys.Host } {
+        let b = bed()?
+        b.w.show(false, b.shop)
+        b.w.show_page("words", b.shop)
+        let l = live(mut b)
+        assert b.w.lines.len() > 800 && b.w.most > 30000.0 && b.w.seen > 400.0 && b.w.top() == 0.0
+        assert l.s.scene.rect_of(line_at(b.w, 5)).is_some() && l.s.scene.rect_of(line_at(b.w, 400)).is_none()
+        for _ in 0..6u64 { send(mut l, mut b, .Wheel { x: 200.0, y: 400.0, dy: 100.0, notch: true }); rest(mut l, mut b) }
+        let top = b.w.top()
+        assert top > 500.0 && top < 700.0
+        // what is seen is there, and at the place its height says
+        let y: f32 = 6.0
+        let seen: u64 = 0
+        let .Some(all) = l.s.scene.rect_of(body(b.w)) else { assert false; return }
+        for i in 0..b.w.lines.len() {
+            if y + b.w.talls[i].0 > top && y < top + b.w.seen {
+                let .Some(r) = l.s.scene.rect_of(line_at(b.w, i)) else { assert false; return }
+                if i > 0 { assert (r.y - (all.y + y - top)).abs() < 20.0 }
+                seen += 1
+            }
+            y += b.w.talls[i].0
+        }
+        assert seen > 8
+        b.w.show_page("bosses", b.shop)
+        rest(mut l, mut b)
+        assert b.w.top() == 0.0
+        let _ = does(mut b, .Back)
+        l.s.scene.invalidate()
+        rest(mut l, mut b)
+        assert b.w.title == "Dictionary" && b.w.top() == top
+        // the window goes, for another program covers the game, and comes back as it was
+        let again = live(mut b)
+        assert (b.w.top() - top).abs() < 1.0 && (again.s.scene.scroll_of(body(b.w)) - top).abs() < 1.0
+    }
+}
+
+test "the bar beside the contents can be pulled" {
+    provide { std.sys.Host } {
+        let b = bed()?
+        b.w.show(false, b.shop)
+        b.w.show_page("words", b.shop)
+        let l = live(mut b)
+        press(mut l, mut b, 512.0, 690.0)
+        rest(mut l, mut b)
+        assert b.w.hold && b.w.top() > b.w.most * 0.8
+        send(mut l, mut b, .Move { x: 480.0, y: 400.0 })
+        rest(mut l, mut b)
+        assert b.w.top() > b.w.most * 0.3 && b.w.top() < b.w.most * 0.7
+        let i = b.w.lines.len() / 2
+        let near = false
+        for k in i - 40..i + 40 { if l.s.scene.rect_of(line_at(b.w, k)).is_some() { near = true } }
+        assert near
+        send(mut l, mut b, .Up { x: 480.0, y: 400.0 })
+        rest(mut l, mut b)
+        assert !b.w.hold && b.w.opened.len() == 0 && b.w.open
+    }
+}
+
+/// No empty room that stands for lines which are not laid out is ever seen.
+fn whole(l: Live, w: app.sheet.Window) -> bool {
+    let .Some(all) = l.s.scene.rect_of(body(w)) else { return false }
+    let empty: Vec<ui.Id> = [body(w).child("skip").index(i) for i in 0..w.lines.len()]
+    empty.push(body(w).child("after"))
+    !empty.any { id => match l.s.scene.rect_of(id) { .Some(r) => r.y < all.y + all.h - 1.0 && r.y + r.h > all.y + 1.0, .None => false } }
+}
+
+test "with everything open nothing is missing, wherever one looks" {
+    provide { std.sys.Host } {
+        let b = bed()?
+        b.w.show(false, b.shop)
+        for page in ["bosses", "instil", "essences", "chaos"] {
+            b.w.show_page(page, b.shop)
+            let keys: Vec<str> = []
+            for i in 0..b.w.blocks.len() {
+                if page == "instil" && i % 7 != 1 { continue }
+                for r in b.w.blocks[i].rows { if !r.head && !r.title.is_empty() && keys.len() < 60 { keys.push(b.w.key(r)) } }
+            }
+            for key in keys { let _ = b.w.on(.Open { key: key.clone() }, b.shop) }
+            let l = live(mut b)
+            for k in 0..=12u64 {
+                let _ = b.w.on(.Bar { at: .Some(k.to_f32() / 12.0) }, b.shop)
+                l.s.scene.invalidate()
+                rest(mut l, mut b)
+                if !whole(l, b.w) { std.test.assert_eq("$page, $k of 12: something is missing", true, false) }
+            }
+            assert (b.w.top() - b.w.most).abs() < 1.0
+            for _ in 0..12u64 { send(mut l, mut b, .Wheel { x: 200.0, y: 400.0, dy: -300.0, notch: true }); rest(mut l, mut b); assert whole(l, b.w) }
+            let _ = b.w.on(.Bar { at: .None }, b.shop)
+        }
+    }
+}
+
+test "what is opened comes into view, and no further" {
+    provide { std.sys.Host } {
+        let b = bed()?
+        b.w.show(false, b.shop)
+        b.w.show_page("bosses", b.shop)
+        let l = live(mut b)
+        let .Some(all) = l.s.scene.rect_of(body(b.w)) else { assert false; return }
+        let last: u64 = 0
+        for i in 0..b.w.lines.len() { if b.w.lines[i] is .Row { .. } && l.s.scene.rect_of(line_at(b.w, i)) is .Some(r) { if r.y + r.h < all.y + all.h { last = i } } }
+        let (x, y) = middle(l, line_at(b.w, last))
+        click(mut l, mut b, x, y)
+        assert b.w.opened.len() == 1 && b.w.top() > 0.0
+        let .Some(r) = l.s.scene.rect_of(line_at(b.w, last)) else { assert false; return }
+        assert r.y >= all.y + 60.0 && r.y + r.h <= all.y + all.h + 4.0 || (r.y - all.y - 78.0).abs() < 4.0
+    }
+}
+
+test "typing, Enter and Escape" {
+    provide { std.sys.Host } {
+        let b = bed()?
+        walk(mut b, "G1_11", 10)
+        b.w.show(false, b.shop)
+        let l = live(mut b)
+        click(mut l, mut b, 200.0, 62.0)
+        assert l.s.scene.focused() == ui.key("root").child("find").child("field")
+        for letter in ["w", "h", "i", "t"] { send(mut l, mut b, .Commit { text: letter.clone() }); rest(mut l, mut b) }
+        assert b.w.field.value == "whit" && b.w.title == "Search" && names(b.w)[1] == "Omen of Whittling"
+        send(mut l, mut b, .Key { key: .Enter })
+        rest(mut l, mut b)
+        assert b.w.is_open(b.w.blocks[1].rows[0])
+        b.wish = .Nothing
+        let _ = does(mut b, .Tab { name: "Now" })
+        l.s.scene.invalidate()
+        rest(mut l, mut b)
+        click(mut l, mut b, 120.0, 62.0)                        // a click into the field: what its words found is back
+        assert b.wish == .Type && b.w.title == "Search"
+        send(mut l, mut b, .Key { key: .Escape })
+        rest(mut l, mut b)
+        assert b.w.field.value.is_empty() && b.w.title == "Hunting Grounds" && b.w.open
+        send(mut l, mut b, .Key { key: .Escape })
+        assert !b.w.open
+    }
+}
+
+/// The words at the bottom.
+fn foot(l: Live) -> str {
+    let d: view ui.engine.Decl = l.s.scene.slab.v.decl
+    match d.find(ui.key("root").child("foot")) { .Some(i) => told(d, i.to_u64(), []), .None => "" }
+}
+
+test "the line at the bottom says what the mouse is on" {
+    provide { std.sys.Host } {
+        let b = bed()?
+        walk(mut b, "MapRazedFields")
+        b.w.show(false, b.shop)
+        b.w.set_foot("", ("prices from 18:32", false))
+        let l = live(mut b)
+        let chips = b.w.lines.find_index({ x => x is .Chips { .. } }) ?? 0
+        let .Some(r) = l.s.scene.rect_of(line_at(b.w, chips)) else { assert false; return }
+        assert foot(l).contains("18:32")
+        send(mut l, mut b, .Move { x: r.x + 40.0, y: r.y + 20.0 })
+        rest(mut l, mut b)
+        std.test.assert_eq("tip", foot(l).contains("Monsters"), true)
+    }
+}
+
+test "the window is dragged by what is not to be clicked" {
+    provide { std.sys.Host } {
+        let b = bed()?
+        walk(mut b, "MapRazedFields")
+        b.w.show(false, b.shop)
+        let l = live(mut b)
+        for at in [(300.0f32, 24.0f32), (250.0, 700.0), (260.0, 620.0)] {          // the head, below the contents, the empty rest of them
+            b.wish = .Nothing
+            press(mut l, mut b, at.0, at.1)
+            assert b.wish == .Move { phase: .Down }
+            send(mut l, mut b, .Move { x: at.0 + 30.0, y: at.1 - 9.0 })
+            assert b.wish == .Move { phase: .Move }
+            send(mut l, mut b, .Up { x: at.0 + 30.0, y: at.1 - 9.0 })
+            assert b.wish == .Move { phase: .Up }
+        }
+        b.wish = .Nothing
+        let (x, y) = middle(l, line_at(b.w, 1))
+        press(mut l, mut b, x, y)
+        send(mut l, mut b, .Move { x: x + 60.0, y })
+        send(mut l, mut b, .Up { x: x + 60.0, y })
+        std.test.assert_eq("on a row", b.wish == .Nothing, true)
+    }
+}
+
+test "it stands at the left edge, beside the stash, or where the player put it" {
+    for size in [(0i64, 0i64, 1280i64, 720i64), (0, 0, 1920, 1080), (0, 0, 2560, 1440), (0, 0, 3440, 1440), (100, 50, 3840, 2160)] {
+        let game = win.Rect { x: size.0, y: size.1, w: size.2, h: size.3 }
+        let zoom = app.zoom_for(game.h)
+        let (panel, wide) = (eyes.panel_size(game.h.to_u64()).0.to_f64(), app.sheet.WIDE.to_f64() * zoom)
+        let (x, y) = app.sheet.place(game, .None, false, zoom)
+        let low = size.3.to_f64() - app.sheet.TALL.to_f64() * zoom - 4.0                         // a low screen has less room above it
+        assert x == (size.0.to_f64() + 24.0 * zoom).round_ties_even() && y == (size.1.to_f64() + std.f64.min(140.0 * zoom, low)).round_ties_even()
+        assert y + app.sheet.TALL.to_f64() * zoom <= (size.1 + size.3).to_f64()
+        let (beside, _) = app.sheet.place(game, .None, true, zoom)
+        assert beside > x && beside + wide <= (size.0 + size.2).to_f64() - panel + 1.0          // not on the bag
+        let (own, high) = app.sheet.place(game, .Some((0.3, 0.2)), true, zoom)
+        assert (own - size.0.to_f64() - 0.3 * size.2.to_f64()).abs() <= 1.0 && (high - size.1.to_f64() - std.f64.min(0.2 * size.3.to_f64(), low)).abs() <= 1.0
+        let (far, down) = app.sheet.place(game, .Some((2.0, 2.0)), false, zoom)                 // always whole on the screen
+        assert far + wide <= (size.0 + size.2).to_f64() + 1.0 && down + app.sheet.TALL.to_f64() * zoom <= (size.1 + size.3).to_f64()
+    }
+}

@@ -1,0 +1,122 @@
+/// The player's own list: what they looked at. Starred things stay, the others make room for newer ones.
+namespace trade
+
+/// One thing of the list, as it stands in `items.json`.
+@derive(Eq, Show)
+pub struct Row {
+    pub key: str
+    pub kind: str
+    pub name: str
+    pub base: str = ""
+    pub text: str = ""
+    pub star: bool = false
+    /// (when, the price in Exalted Orbs)
+    pub log: Vec<(f64, f64)> = []
+    /// when it was looked at last; 0: never
+    pub seen: f64 = 0.0
+}
+
+pub struct Shelf {
+    pub path: str
+    pub rows: Vec<Row>
+}
+
+/// How many things without a star are kept.
+pub const RECENT: u64 = 30
+priv const NOTES: u64 = 60
+
+/// Reads the list; a file that is missing or broken is an empty one.
+pub fn Shelf.new(path: str) -> Shelf needs { std.sys.Fs } {
+    let out = Shelf { path: path.clone(), rows: [] }
+    let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return out }
+    let d = std.json.Value.parse_bytes(bytes) catch { std.json.Bad { .. } => return out }
+    for i in 0..(if d.is_array() { d.len() } else { 0u64 }) {
+        let .Some(r) = d.at_view(i) else { continue }
+        if word(r, "key").is_empty() { continue }
+        let log: Vec<(f64, f64)> = []
+        for x in list(r, "log") {
+            let (.Some(when), .Some(price)) = (at_number(x, 0), at_number(x, 1)) else { continue }
+            log.push((when, price))
+        }
+        out.rows.push(Row { key: word(r, "key").to_owned(), kind: word(r, "kind").to_owned(), name: word(r, "name").to_owned(), base: word(r, "base").to_owned(),
+            text: word(r, "text").to_owned(), star: truth(r, "star"), log, seen: number(r, "seen") ?? 0.0 })
+    }
+    out
+}
+
+priv fn at_number(v: std.json.Value, i: u64) -> Option<f64> {
+    match v.at_view(i) { .Some(x) => x.as_f64(), .None => .None }
+}
+
+pub fn Shelf.save(s: Shelf) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let all: Vec<std.json.Value> = []
+    for r in s.rows {
+        let log: Vec<std.json.Value> = []
+        for x in r.log { log.push(rows([std.json.Value.from_f64(x.0), std.json.Value.from_f64(x.1)])) }
+        let n = node()
+        put(mut n, "key", text(r.key))
+        put(mut n, "kind", text(r.kind))
+        put(mut n, "name", text(r.name))
+        put(mut n, "base", text(r.base))
+        put(mut n, "text", text(r.text))
+        put(mut n, "star", .Bool { value: r.star })
+        put(mut n, "log", rows(move log))
+        put(mut n, "seen", std.json.Value.from_f64(r.seen))
+        all.push(done(move n))
+    }
+    std.sys.Fs.write_atomic(s.path, rows(move all).encode())?
+}
+
+pub fn Shelf.find(s: Shelf, key: str) -> Option<view Row> {
+    s.rows.get_view(place_of(s, key) ?? return .None)
+}
+
+priv fn place_of(s: Shelf, key: str) -> Option<u64> {
+    for i in 0..s.rows.len() { if s.rows[i].key == key { return .Some(i) } }
+    .None
+}
+
+/// Remembers a look, and the price that was found. The row is the first of `rows` afterwards.
+pub fn Shelf.note(mut s: Shelf, check: Check, exalted: Option<f64>) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let key = check.key()
+    let fresh = Row { key: key.clone(), kind: check.kind.clone(), name: check.name.clone(), base: check.base.clone(), text: check.text.clone() }
+    let row = match place_of(s, key) { .Some(at) => s.rows.remove(at) ?? fresh, .None => fresh }
+    let time = now()
+    row.seen = time
+    if exalted is .Some(price) {
+        if !row.log.is_empty() && time - row.log[row.log.len() - 1].0 < 3600.0 { row.log.truncate(row.log.len() - 1) }     // looked at twice within the hour: one price is enough
+        row.log.push((time, rounded(price, 3)))
+        while row.log.len() > NOTES { let _ = row.log.remove(0) ?? (0.0, 0.0) }
+    }
+    s.rows.insert(0, move row) ?? ()
+    let plain_ones: u64 = 0
+    s.rows.retain { r =>
+        if !r.star { plain_ones += 1 }
+        r.star || plain_ones <= RECENT
+    }
+    s.save()?
+}
+
+pub fn Shelf.star(mut s: Shelf, key: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(at) = place_of(s, key) else { return }
+    s.rows[at].star = !s.rows[at].star
+    s.save()?
+}
+
+/// The starred ones first, then what was looked at last.
+pub fn Shelf.shown(s: Shelf) -> Vec<Row> {
+    let out = s.rows.clone()
+    out.sort_by { a, b =>
+        if a.star != b.star { if a.star { .Less } else { .Greater } } else if a.seen == b.seen { .Equal } else if a.seen > b.seen { .Less } else { .Greater }
+    }
+    out
+}
+
+/// How a price noted by looking moved since the first look of the last 7 days, in percent, or `.None`.
+pub fn change(log: [(f64, f64)]) -> Option<f64> needs { std.sys.Clock } {
+    let from = now() - 7.0 * 86400.0
+    let new: Vec<f64> = []
+    for x in log { if x.0 > from { new.push(x.1) } }
+    if new.len() < 2 || new[0] == 0.0 { return .None }
+    .Some((new[new.len() - 1] / new[0] - 1.0) * 100.0)
+}

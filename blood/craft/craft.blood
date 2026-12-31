@@ -1,0 +1,132 @@
+namespace craft
+
+// Finds the cheapest way to the item the player wants, and says it step by step.
+//
+// How it works: an item in the making is described by what counts, such as which wished modifiers are on it, how many
+// others are in the way, whether one is locked, crafted or desecrated. For every such state all currencies are tried
+// with their odds and today's prices, and the way that costs least on average is kept (a Markov decision process,
+// solved by policy iteration). So the advice holds for whatever comes out: copy the item again and the next step is known.
+//
+// The rules are those of the game's own texts for 1.0; what the game does not publish is marked as an estimate.
+//
+// Files: odds (what is likely), states (what an item can be), build (what can happen), solve (the cheapest way),
+// words (what is said), adviser (what ties it together).
+
+/// Lowest modifier level of plain, Greater and Perfect currency on a rare item (Python: `FLOORS["rare"]`).
+pub const RARE_FLOORS: [i64; 3] = [0, 35, 50]
+/// The same on a magic item (Python: `FLOORS["magic"]`).
+pub const MAGIC_FLOORS: [i64; 3] = [0, 44, 70]
+pub const STRONG: [str; 3] = ["", "Greater ", "Perfect "]
+/// Amanamu, Kurgal, Ulaman
+pub const LORDS: [str; 3] = ["Omen of the Liege", "Omen of the Blackblooded", "Omen of the Sovereign"]
+/// What one use costs in time, in Exalted Orbs: stops advice like a thousand clicks to save one orb.
+pub const CLICK: f64 = 0.3
+pub const CAP: f64 = 10000000.0
+/// A new white base with the item level, in Exalted Orbs; the player can change it.
+pub const BASE: f64 = 5.0
+
+/// The Flux that makes this element.
+pub fn flux_of(element: str) -> str {
+    if element == "Fire" { "Blazing Flux" } else if element == "Cold" { "Chilling Flux" } else { "Crackling Flux" }
+}
+
+/// Prices in Exalted Orbs, for when none can be loaded: only their order matters (Python: `USUAL`).
+pub fn usual() -> Map<str, f64> {
+    let out: Map<str, f64> = Map.new()
+    out.insert("Orb of Transmutation", 0.3)
+    out.insert("Greater Orb of Transmutation", 0.5)
+    out.insert("Perfect Orb of Transmutation", 15.0)
+    out.insert("Orb of Augmentation", 0.3)
+    out.insert("Greater Orb of Augmentation", 0.5)
+    out.insert("Perfect Orb of Augmentation", 70.0)
+    out.insert("Regal Orb", 1.0)
+    out.insert("Greater Regal Orb", 3.0)
+    out.insert("Perfect Regal Orb", 21.0)
+    out.insert("Exalted Orb", 1.0)
+    out.insert("Greater Exalted Orb", 5.0)
+    out.insert("Perfect Exalted Orb", 900.0)
+    out.insert("Orb of Alchemy", 1.0)
+    out.insert("Chaos Orb", 25.0)
+    out.insert("Greater Chaos Orb", 70.0)
+    out.insert("Perfect Chaos Orb", 1600.0)
+    out.insert("Orb of Annulment", 190.0)
+    out.insert("Fracturing Orb", 1400.0)
+    out.insert("Divine Orb", 380.0)
+    out
+}
+
+/// One thing to do, whatever state the item is in.
+pub struct Use {
+    /// transmute, augment, regal, alchemy, essence, exalt, chaos, annul, swap, bone, fracture, mark, flux, restart; add is a place in between
+    pub kind: str
+    /// what is used up, the orb first, then omens
+    pub items: Vec<str> = []
+    pub cost: f64 = 0.0
+    /// the wish it is about, -1: none
+    pub goal: i64 = -1
+    /// prefix or suffix, when only that side is touched
+    pub side: str = ""
+    /// how many of the first item
+    pub count: i64 = 1
+}
+
+/// One thing to do: what is shown as pictures, and the words for when the player points at it.
+@derive(Eq, Show)
+pub struct Step {
+    pub kind: str
+    pub title: str
+    pub text: str = ""
+    /// the orb first, then the omens to make active
+    pub items: Vec<str> = []
+    /// so many of the first one
+    pub count: i64 = 1
+    /// what it is hoped to bring, in very few words
+    pub want: Vec<str> = []
+    pub chance: f64 = 1.0
+    /// when it goes wrong: again, base (take a new one), then (use miss_items)
+    pub miss: str = ""
+    pub miss_items: Vec<str> = []
+}
+
+/// All there is to say about an item. It owns what it holds, so it can go to another task as it is.
+pub struct Plan {
+    /// the item it is about; `there` and `flux` name its modifiers by their place in `item.affixes`
+    pub item: items.Item
+    pub goals: Vec<items.Goal> = []
+    /// wish -> the modifier on the item that fills it
+    pub there: Map<u64, u64> = Map.new()
+    /// wish -> the wrong element that will become it
+    pub flux: Map<u64, u64> = Map.new()
+    pub steps: Vec<Step> = []
+    /// (what, how many on average), the dearest first
+    pub needs: Vec<(str, f64)> = []
+    /// Exalted Orbs, on average
+    pub total: f64 = 0.0
+    /// the chance that this very item gets there
+    pub own: f64 = 1.0
+    /// new bases needed on average
+    pub bases: f64 = 0.0
+    pub base_cost: f64 = 0.0
+    pub done: bool = false
+    /// why there is no way
+    pub trouble: str = ""
+    /// uses on average
+    pub clicks: f64 = 0.0
+    /// (what it costs more, steps): other good things to do now
+    pub other: Vec<(f64, Vec<Step>)> = []
+    /// the steps when the first one goes wrong
+    pub missed: Vec<Step> = []
+    /// (name, plan) of other ways to go about it
+    pub ways: Vec<(str, Plan)> = []
+    pub notes: Vec<str> = []
+    /// (what to give up, total then, wishes)
+    pub cheaper: Vec<(str, f64, Vec<items.Goal>)> = []
+}
+
+/// Another question came in; this one does not matter any more.
+@derive(Copy, Eq, Show)
+pub struct Stopped { pub turn: u64 = 0 }
+
+/// Something about the item or the odds that the arithmetic has no place for. `Adviser.plan` turns it into `Plan.trouble`.
+@derive(Eq, Show)
+pub struct Lost { pub why: str }

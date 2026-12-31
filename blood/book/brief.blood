@@ -1,0 +1,120 @@
+/// Texts of the game and of poe.ninja in few words.
+namespace book
+
+/// A text of poe.ninja without the game's markup: [Key|shown].
+pub fn plain(text: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    while at < text.len() {
+        let open = text.find_from("[", at) ?? text.len()
+        let close = if open < text.len() { text.find_from("]", open) ?? text.len() } else { open }
+        if close == text.len() { break }
+        out.push(text[at..open])
+        let inside = text[open + 1..close].clone()
+        let bar = inside.find("|") ?? inside.len()
+        out.push(if bar < inside.len() { inside[bar + 1..inside.len()].clone() } else { inside.clone() })
+        at = close + 1
+    }
+    out.push(text[at..text.len()])
+    out.replace("\n", ", ")
+}
+
+const ACTIVE: str = "While this item is active in your inventory "
+
+/// A text of the game in few words, for one line: without what all of its kind say.
+///
+/// Python has a list of patterns for this. A page asks for some hundred of these texts, so here they are plain
+/// comparisons, in the same order.
+pub fn brief(text: str) -> str {
+    let t = "$text"
+    let left = "No longer drops since 1.0. "
+    if t.starts_with("${left}While ") && t.len() > left.len() + 6 { t = "Drops no more. ${brief(t[left.len()..t.len()].clone())}" }
+    if t.starts_with("${ACTIVE}your next ") || t.starts_with("${ACTIVE}the next ") {
+        let from = ACTIVE.len() + (if t[ACTIVE.len()..t.len()].starts_with("your") { 10u64 } else { 9 })
+        let will = t.find_from(" will ", from + 1) ?? t.len()
+        if will < t.len() { t = "Next ${t[from..will].clone()}: ${t[will + 6..t.len()].clone()}" }
+    }
+    if t.starts_with(ACTIVE) && t.len() > ACTIVE.len() { t = "${first_large(t[ACTIVE.len()..t.len()].clone())}" }
+    if t.starts_with("Next ") {
+        let colon = t.find(":") ?? 0
+        if colon > 5 && t[colon..t.len()].starts_with(": ") {
+            let does = says_he(t[colon + 2..t.len()].clone())
+            t = "${t[0..colon + 2].clone()}$does"
+        }
+    }
+    t = instead(t, "Upgrades a Magic item to a Rare item, adding a guaranteed modifier\n", "Makes it rare. ")
+    for word in ["modifier", "modifer"] {               // the game has both
+        t = instead(t, "Removes a random $word and augments a Rare item with a new guaranteed modifier\n", "Swaps one. ")
+        let rare = "Removes a random $word and Augments a Rare "
+        if t.starts_with(rare) {
+            let with = " with a new guaranteed Crafted modifier"
+            let at = t.find_from(with, rare.len() + 1) ?? t.len()
+            if at < t.len() { t = "${t[rare.len()..at].clone()}: swaps one${t[at + with.len()..t.len()].clone()}" }
+        }
+    }
+    let quality = "Adds quality that enhances "
+    if t.starts_with(quality) {
+        let other = "\nReplaces other quality types"
+        let on = t.find_from(" modifiers on ", quality.len() + 1) ?? t.len()
+        let end = if on < t.len() { t.find_from(other, on + 15) ?? t.len() } else { t.len() }
+        if end < t.len() { t = "${t[quality.len()..end].clone()}${t[end + other.len()..t.len()].clone()}" }
+    }
+    t = t.replace(" in place of a suffix modifier of your choice on", " for one suffix modifier on").replace(" in place of a modifier of your choice on", " for one modifier on")
+    unnamed(dotted(t))
+}
+
+priv fn instead(text: str, start: str, short: str) -> str { if text.starts_with(start) { "$short${text[start.len()..text.len()].clone()}" } else { text.clone() } }
+
+priv fn first_large(text: str) -> str {
+    let n = std.text.decode_char(text, 0).len
+    "${std.text.upper(text[0..n].clone())}${text[n..text.len()].clone()}"
+}
+
+/// "not destroy the Item" -> "does not destroy the Item": the words after "Next Orb of Chance: ".
+priv fn says_he(does: str) -> str {
+    let t = "$does"
+    t = instead(t, "not destroy", "does not destroy")
+    t = instead(t, "have ", "has ")
+    t = instead(t, "be ", "is ")
+    for how in ["always", "only"] { for what in ["result", "reroll"] { if t.starts_with("$how $what") { return "$how ${what}s${t[how.len() + what.len() + 1..t.len()].clone()}" } } }
+    for what in ["add", "remove", "replace", "consume", "upgrade", "guarantee", "grant", "summon"] {
+        if t.starts_with(what) && (t.len() == what.len() || !is_word(std.text.decode_char(t, what.len()).c)) { return "${what}s${t[what.len()..t.len()].clone()}" }
+    }
+    t
+}
+
+/// Two blanks and more, or new lines, become a dot between the words.
+priv fn dotted(text: str) -> str {
+    if !text.contains("\n") && !text.contains("  ") { return text.clone() }
+    let out = ""
+    let at: u64 = 0
+    let from: u64 = 0
+    while at < text.len() {
+        let end = at
+        let c = text.byte(at)
+        if c == ' ' || c == '\n' { while end < text.len() && text.byte(end) == c { end += 1 } }
+        if end > at && (c == '\n' || end > at + 1) {
+            out.push(text[from..at])
+            out.push(" · ")
+            from = end
+        }
+        at = std.num.max(end, at + 1)
+    }
+    out.push(text[from..text.len()])
+    out
+}
+
+/// The text without the braces around its items.
+pub fn unnamed(text: str) -> str {
+    let found = items_in(text)
+    if found.is_empty() { return text.clone() }
+    let out = ""
+    let from: u64 = 0
+    for n in found {
+        out.push(text[from..n.start])
+        out.push(n.name)
+        from = n.end
+    }
+    out.push(text[from..text.len()])
+    out
+}

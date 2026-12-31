@@ -1,0 +1,451 @@
+namespace items
+
+/// What the player wants: one modifier, or one of several.
+pub struct Goal {
+    /// one `Ladder.key`, or several when any of them will do
+    pub keys: Vec<str>
+    /// this one or a better one
+    pub tier: i64 = 1
+    /// and at least this number, 0: any
+    pub least: f64 = 0.0
+    /// as the player said it
+    pub text: str = ""
+}
+
+/// A modifier that fits what was typed, and how well.
+@derive(Copy)
+pub struct Fit { pub score: f64, pub ladder: view Ladder }
+
+/// `[keys, tier, least, text]` as JSON, the way the settings keep a wish.
+pub fn Goal.save(g: Goal) -> str {
+    let out = "[${std.json.encode(g.keys)},${g.tier},"
+    out.push_f64_shortest(g.least)
+    out.push(",${std.json.encode(g.text)}]")
+    out
+}
+
+/// The other way round: a wish from the settings.
+pub fn Goal.from_saved(json: str) -> Goal fails { std.json.Bad } {
+    let p = std.json.Pull.new(json)
+    p.enter_array()?
+    next(mut p)?
+    let keys = read_strs(mut p)?
+    next(mut p)?
+    let tier = p.read_i64()?
+    next(mut p)?
+    let least = p.read_f64()?
+    next(mut p)?
+    let text = p.read_str()?
+    close(mut p)?
+    Goal { keys, tier, least, text }
+}
+
+/// The ladders of this wish that the pool has.
+pub fn Goal.ladders(g: Goal, pool: Pool) -> Vec<view Ladder> from { pool } {
+    let out: Vec<view Ladder> = []
+    for k in g.keys {
+        if pool.ladders.get_view_str(k) is .Some(l) { out.push(l) }
+    }
+    out
+}
+
+/// prefix or suffix; empty when the pool has none of the ladders (Python: an IndexError).
+pub fn Goal.side(g: Goal, pool: Pool) -> str {
+    for k in g.keys {
+        if pool.ladders.get_view_str(k) is .Some(l) { return l.side.clone() }
+    }
+    ""
+}
+
+/// The place in `mods` of this tier, or of the last one when there are not so many. Python counts from the end below zero.
+priv fn at_tier(lad: Ladder, tier: i64) -> u64 {
+    let n = lad.mods.len().to_i64()
+    let i = std.num.min(tier, n) - 1
+    if i < 0 { std.num.max(n + i, 0).to_u64() } else { i.to_u64() }
+}
+
+/// (the sentence with its numbers, the tier as a word)
+pub fn Goal.label(g: Goal, pool: Pool) -> (str, str) {
+    let lads = g.ladders(pool)
+    if lads.is_empty() { return ("", "") }
+    let lad = lads[0]
+    if lads.len() > 1 {
+        let low = ""
+        if !lad.mods.is_empty() {
+            let r = lad.mods[at_tier(lad, g.tier)].parts[0].ranges[0]
+            low = "${fmt_g(std.num.min(r.low, r.high))}% or more "
+        }
+        return ("${low}to any elemental resistance", "T${g.tier}")
+    }
+    if lad.mods.is_empty() {
+        let best: u64 = 0
+        for i in 0..lad.special.len() {
+            if lad.special[i].level > lad.special[best].level { best = i }
+        }
+        let m = lad.special[best]
+        return (ranged(m.parts), match m.source { "essence" => "Essence", "abyss" => "Abyss", _ => "Bloodvial" })
+    }
+    (ranged(lad.mods[at_tier(lad, g.tier)].parts), "T${g.tier}")
+}
+
+/// Whether this modifier on an item is what the player wants. (Python also takes the values, and does not look at them.)
+pub fn Goal.met_by(g: Goal, m: Mod, pool: Pool) -> bool {
+    let .Some(lad) = pool.ladder(m) else { return false }
+    if !g.keys.contains(lad.key) { return false }
+    if m.source == "roll" { return m.tier <= g.tier }
+    if lad.mods.is_empty() { return true }
+    m.top() >= lad.mods[at_tier(lad, g.tier)].top() - 0.01
+}
+
+// ---------- which modifier is meant ----------
+/// How well what the player wrote fits a modifier; 0: not at all. percent: whether a % was written, if that matters.
+pub fn score(words: [str], lad: Ladder, percent: Option<bool>, value: f64) -> f64 {
+    let want: Vec<str> = []
+    for w in words {
+        if !is_filler(w) && !is_sign(w) { insert_new(mut want, stem(w)) }
+    }
+    score_of(want, lad, percent, value)
+}
+
+/// The same for words that are ready: their stems, each once, without fillers and signs.
+priv fn score_of(want: Vec<str>, lad: Ladder, percent: Option<bool>, value: f64) -> f64 {
+    if want.is_empty() { return 0.0 }
+    let whole = std.text.join(lad.texts, " ")
+    let text: Vec<str> = []
+    for w in tokens(whole) { insert_new(mut text, stem(w)) }
+    let hits: Vec<f64> = []
+    for w in want {
+        // half a word counts too, but less
+        hits.push(if text.contains(w) { 1.0 } else if text.any({ t => w.len() > 2 && t.starts_with(w) || t.len() > 3 && w.starts_with(t) }) { 0.8 } else { 0.0 })
+    }
+    let hit = py_sum(hits)
+    let n = want.len().to_f64()
+    if hit < n * 0.67 || hit < 0.8 { return 0.0 }
+    let extra: f64 = 0.0
+    for t in text {
+        if !want.contains(t) && !is_light(t) && !is_sign(t) { extra += 1.0 }
+    }
+    let s = hit / n * 10.0 - extra * 1.1 - (lad.texts.len().to_f64() - 1.0) * 1.5
+    if percent is .Some(wanted) { s += if whole.contains("#%") == wanted { 0.9 } else { -0.9 } }
+    if value != 0.0 && !lad.mods.is_empty() {
+        let low: Option<f64> = .None
+        for m in lad.mods {
+            for p in m.parts {
+                if p.ranges.is_empty() { continue }
+                let here = range_bottom(p.ranges[0])
+                low = .Some(if low is .Some(old) { std.num.min(old, here) } else { here })
+            }
+        }
+        // a modifier without any number cannot be meant by one (Python: a ValueError)
+        s += if low is .Some(least) && least <= value && value <= lad.mods[0].top() * 1.3 { 0.8 } else { -1.5 }
+    }
+    if want.contains("increased") && !text.contains("increased") { s -= 0.5 }
+    if lad.texts.len() == 1 && is_popular(lad.texts[0]) { s += 0.6 }
+    if lad.mods.is_empty() { s -= 0.8 }                      // what can also roll is more likely meant
+    s
+}
+
+priv fn is_popular(text: str) -> bool {
+    for p in POPULAR {
+        if p == text { return true }
+    }
+    false
+}
+
+/// The modifiers that fit what has been typed, the most likely first. Python's usual `ilvl` is 100 and `most` 12.
+pub fn suggestions(text: str, pool: Pool, ilvl: i64, most: u64) -> Vec<Fit> from { pool } {
+    let low = items.re.lower(text)
+    let want: Vec<str> = []
+    for w in tokens(items.re.Re.new(r"\bt(?:ier)?\s?\d+\+?|\d+(?:\.\d+)?", "").sub(low, " ")) {
+        if !is_filler(w) && !is_sign(w) { insert_new(mut want, stem(w)) }
+    }
+    let value = first_number(items.re.Re.new(r"\bt(?:ier)?\s?\d+", "").sub(low, " "))
+    let percent: Option<bool> = if text.contains("%") { .Some(true) } else { .None }
+    let rows: Vec<(f64, f64, view Ladder)> = []
+    for l in pool.ladders.values_view() {
+        if l.texts[0].starts_with("Bears the Mark") { continue }
+        let s = score_of(want, l, percent, value)
+        if s > 3.0 {
+            let weight: f64 = 0.0
+            for m in l.mods { weight += m.weight }
+            rows.push((s, weight, l))
+        }
+    }
+    rows.sort_by { a, b =>
+        let (x, y) = (round1(a.0), round1(b.0))
+        if x != y { largest_first(x, y) } else if a.2.texts.len() != b.2.texts.len() { a.2.texts.len().cmp(b.2.texts.len()) } else { largest_first(a.1, b.1) }
+    }
+    let out: Vec<Fit> = []
+    for r in rows {
+        if out.len() >= most { break }
+        out.push(Fit { score: r.0, ladder: r.2 })
+    }
+    out
+}
+
+/// The first number that stands by itself, or 0.
+priv fn first_number(text: str) -> f64 {
+    if items.re.Re.new(r"(?<![\w.])\d+(?:\.\d+)?", "").search(text) is .Some(m) { to_float(m.text(text, 0).to_owned()) } else { 0.0 }
+}
+
+/// What a player means who names no strength: one of the good ones that this item level allows.
+pub fn usual_tier(lad: Ladder, ilvl: i64) -> i64 {
+    let n = lad.mods.len()
+    let good: i64 = if n >= 6 { 3 } else if n >= 3 { 2 } else { 1 }
+    let can: i64 = 1
+    for i in 0..n {
+        if lad.mods[i].level <= ilvl {
+            can = lad.mods[i].tier                          // the best first, so this is the smallest
+            break
+        }
+    }
+    std.num.max(good, can)
+}
+
+/// The weakest tier that can reach a number, or 0 if none can.
+pub fn tier_for(lad: Ladder, value: f64) -> i64 {
+    for back in 0..lad.mods.len() {
+        let m = lad.mods[lad.mods.len() - 1 - back]
+        let highs: Vec<f64> = []
+        let lows: Vec<f64> = []
+        for r in m.parts[0].ranges {
+            highs.push(std.f64.abs(r.high))
+            lows.push(std.f64.abs(r.low))
+        }
+        let n = highs.len().to_f64()
+        if n > 0.0 && std.num.max(py_sum(highs) / n, py_sum(lows) / n) >= value - 0.01 { return m.tier }
+    }
+    0
+}
+
+/// "Any resistance" beside a named one means another one: takes the named out of the choice.
+pub fn settled(move goals: Vec<Goal>) -> Vec<Goal> {
+    let named: Vec<str> = []
+    for g in goals {
+        if g.keys.len() == 1 { insert_new(mut named, g.keys[0].clone()) }
+    }
+    let out: Vec<Goal> = []
+    for g in move goals {
+        if g.keys.len() > 1 {
+            g.keys.retain { k => !named.contains(k) }
+            if g.keys.is_empty() { continue }
+        }
+        out.push(move g)
+    }
+    let loose: Vec<u64> = []
+    for i in 0..out.len() {
+        if out[i].keys.len() > 1 { loose.push(i) }
+    }
+    let gone: Vec<u64> = []
+    if !loose.is_empty() && loose.len() >= out[loose[0]].keys.len() {        // as many as there are: each gets its own
+        let each = out[loose[0]].keys.clone()
+        for n in 0..each.len() { out[loose[n]].keys = [each[n].clone()] }
+        let kinds: Vec<Vec<str>> = []
+        for i in loose {
+            if !kinds.contains(out[i].keys) { kinds.push(out[i].keys.clone()) }
+        }
+        for n in kinds.len()..loose.len() { gone.push(loose[n]) }
+    }
+    // of two that are alike, the last stays
+    for i in 0..out.len() {
+        if gone.contains(i) || out[i].keys.len() != 1 { continue }
+        for j in i + 1..out.len() {
+            if !gone.contains(j) && out[j].keys == out[i].keys {
+                gone.push(i)
+                break
+            }
+        }
+    }
+    let kept: Vec<Goal> = []
+    let i: u64 = 0
+    for g in move out {
+        if !gone.contains(i) { kept.push(move g) }
+        i += 1
+    }
+    kept
+}
+
+priv const ALL_RES: str = r"\b(?:any |some |random |triple |double |tri |dual )?(?:ele(?:mental)? )?res(?:ist(?:ance)?s?|es)?\b"
+
+/// `fire and cold res` -> `fire res, cold res`.
+priv fn spread(text: str) -> str {
+    let joined = items.re.Re.new(r"\b((?:fire|cold|light(?:ning)?|chaos)(?:\s*(?:,|/|&|\+|and)\s*(?:fire|cold|light(?:ning)?|chaos))+)\s*(res\w*)((?:\s*(?:t\d+|\d+%?))?)", "i")
+    let kinds = items.re.Re.new(r"(?:fire|cold|light(?:ning)?|chaos)", "i")
+    let out = ""
+    let done: u64 = 0
+    for m in joined.all(text) {
+        out.push(text[done..m.from()])
+        let which = m.text(text, 1).to_owned()
+        let first = true
+        for k in kinds.all(which) {
+            if !first { out.push(", ") }
+            first = false
+            out.push(k.text(which, 0))
+            out.push(" res")
+            out.push(m.text(text, 3))
+        }
+        done = m.to()
+    }
+    out.push(text[done..])
+    out
+}
+
+/// Turns plain words into goals. Returns (goals, the parts that were not understood).
+pub fn wish(text: str, pool: Pool, ilvl: i64) -> (Vec<Goal>, Vec<str>) {
+    let goals: Vec<Goal> = []
+    let lost: Vec<str> = []
+    let all_res = items.re.Re.new(ALL_RES, "i")
+    let whole = items.re.Re.new(r"(\d),(\d{3})\b", "").sub(spread(text), r"\1\2")
+    let clauses: Vec<str> = []
+    for raw in items.re.Re.new(r"[,;\n]|\s\+\s|\s\|\s", "").split(whole) {
+        let p = items.re.strip_of(raw, " .:-*•\t").to_owned()
+        if p.is_empty() { continue }
+        let halves: Vec<str> = []
+        for h in items.re.Re.new(r"\s(?:and|&|with|plus)\s", "").split(p) {
+            let bare = items.re.strip(h).to_owned()
+            if !bare.is_empty() { halves.push(move bare) }
+        }
+        let known = halves.len() > 1 && halves.all { h => res_count(h) > 0 || !suggestions(h, pool, ilvl, 1).is_empty() }
+        let split = if known {
+            let one = suggestions(p, pool, ilvl, 1)
+            one.is_empty() || one[0].score < 9.0
+        } else { false }
+        if split { clauses.append_move(move halves) } else { clauses.push(move p) }
+    }
+    let used: Vec<str> = []
+    for c in clauses {
+        let tier: i64 = if items.re.Re.new(r"\bt(?:ier)?\s?(\d+)\b", "i").search(c) is .Some(m) { to_int(m.text(c, 1).to_owned()) }
+            else if items.re.Re.new(r"\b(best|top|perfect|highest|max(?:imum)? roll)\b", "i").has(c) { 1 } else { 0 }
+        let many = res_count(c)
+        if many == 0 && items.re.Re.new(r"\ball\b", "i").has(c) && all_res.has(c) && !items.re.lower(c).contains("chaos") && suggestions(c, pool, ilvl, 1).is_empty() {
+            many = 3                                            // this base has no single modifier for it
+        }
+        if many > 0 {
+            let lads: Vec<view Ladder> = []
+            for e in ELEMENTS {
+                if pool.resistance(e) is .Some(l) { lads.push(l) }
+            }
+            if lads.is_empty() {
+                lost.push(c.clone())
+                continue
+            }
+            // the number is what stands there without the tier and the count
+            let left = items.re.Re.new(r"\bt(?:ier)?\s?\d+|\b[1-6]\s?x?\s+(?=(?:\w+\s+)?res)|(?<=[a-z])\s+x?\s?[1-6]\b", "i").sub(c, " ")
+            let least = if items.re.Re.new(r"\d+", "").search(left) is .Some(m) { Option.Some(to_float(m.text(left, 0).to_owned())) } else { Option<f64>.None }
+            let free: Vec<str> = []
+            let keys: Vec<str> = []
+            for l in lads {
+                keys.push(l.key.clone())
+                if !used.contains(l.key) { free.push(l.key.clone()) }
+            }
+            let want = tier
+            if want == 0 && least is .Some(v) { want = tier_for(lads[0], v) }
+            if want == 0 { want = usual_tier(lads[0], ilvl) }
+            want = std.num.min(want, lads[0].mods.len().to_i64())
+            for n in 0..std.num.min(many, 3) {
+                if many >= 3 && n < free.len() {
+                    goals.push(Goal { keys: [free[n].clone()], tier: want, least: least ?? 0.0, text: c.clone() })
+                    used.push(free[n].clone())
+                } else if many < 3 { goals.push(Goal { keys: keys.clone(), tier: want, least: least ?? 0.0, text: c.clone() }) }
+            }
+            continue
+        }
+        let found: Vec<Fit> = []
+        for f in suggestions(c, pool, ilvl, 12) {
+            if !used.contains(f.ladder.key) { found.push(Fit { score: f.score, ladder: f.ladder }) }
+        }
+        if found.is_empty() {
+            let odd = tokens(c).any { w => !is_filler(w) && w != "#" && w != "%" }
+            if odd { lost.push(c.clone()) }
+            continue
+        }
+        // a word in a long sentence is no wish, and one that fits many modifiers alike is a question
+        let alike: u64 = 0
+        for f in found {
+            if round1(f.score) == round1(found[0].score) { alike += 1 }
+        }
+        if found[0].score < 5.6 || alike > 2 {
+            lost.push(c.clone())
+            continue
+        }
+        used.push(found[0].ladder.key.clone())
+        goals.push(goal_from_words(found[0].ladder, c, tier, ilvl))
+    }
+    (settled(move goals), lost)
+}
+
+/// How many elemental resistances are meant without saying which: `2 res` -> 2, `fire res` -> 0.
+priv fn res_count(c: str) -> u64 {
+    if items.re.Re.new(r"\b(fire|cold|light\w*|chaos|all|max\w*|pen\w*|minion\w*)\b", "i").has(c) || !items.re.Re.new(ALL_RES, "i").has(c) { return 0 }
+    for w in tokens(items.re.Re.new(r"\d+", "").sub(c, "")) {
+        let known = match w {
+            "resistance" | "elemental" | "any" | "random" | "triple" | "double" | "tri" | "dual" | "x" | "t" | "%" | "+" | "each" => true
+            _ => is_filler(w)
+        }
+        if !known { return 0 }
+    }
+    if items.re.Re.new(r"\b(triple|tri)\b", "i").has(c) { return 3 }
+    if items.re.Re.new(r"\b(double|dual)\b", "i").has(c) { return 2 }
+    if items.re.Re.new(r"\b([1-6])\s?x?\s+(?:\w+\s+)?res|\bres\w*\s+x?\s?([1-6])\b", "i").search(c) is .Some(m) {
+        return std.num.min(3, to_int(m.text(c, if m.has(1) { 1 } else { 2 }).to_owned()).to_u64())
+    }
+    1
+}
+
+/// One modifier with the strength the words name: `life 120`, `life t2`. tier 0: not said.
+pub fn goal_from_words(lad: Ladder, text: str, tier: i64, ilvl: i64) -> Goal {
+    let plain = items.re.Re.new(r"\bt(?:ier)?\s?\d+\+?", "i").sub(text, " ")
+    let value = first_number(plain)
+    let pair = false
+    if items.re.Re.new(r"(\d+(?:\.\d+)?)\s*(?:to|-|–)\s*(\d+(?:\.\d+)?)", "").search(plain) is .Some(m) {
+        pair = true
+        if !lad.mods.is_empty() && lad.mods[0].parts[0].ranges.len() == 2 { value = (to_float(m.text(plain, 1).to_owned()) + to_float(m.text(plain, 2).to_owned())) / 2.0 }
+    }
+    let by = if value != 0.0 { tier_for(lad, value) } else { 0 }
+    let want = tier
+    if want == 0 { want = if by != 0 { by } else if value != 0.0 { 1 } else { usual_tier(lad, ilvl) } }
+    let most = std.num.max(lad.mods.len().to_i64(), 1)
+    Goal { keys: [lad.key.clone()], tier: std.num.max(1, std.num.min(want, most)), least: if by != 0 && !pair { value } else { 0.0 }, text: text.clone() }
+}
+
+/// The modifiers of another item as the wish for this one. Returns (goals, what this base cannot have).
+pub fn goals_from_item(item: Item, pool: Pool) -> (Vec<Goal>, Vec<str>) {
+    let goals: Vec<Goal> = []
+    let lost: Vec<str> = []
+    for a in item.affixes {
+        if a.mod is .Some(m) {
+            if pool.ladder(m) is .Some(lad) {
+                let tier: i64 = 1
+                if !lad.mods.is_empty() {
+                    let top = m.top()
+                    let same = lad.mods.find_index { x => x.id == m.id }
+                    if same is .None {
+                        for i in 0..lad.mods.len() {
+                            if lad.mods[i].top() >= top - 0.01 { same = .Some(i) }         // the weakest that is as strong
+                        }
+                    }
+                    tier = lad.mods[same ?? 0].tier
+                }
+                goals.push(Goal { keys: [lad.key.clone()], tier, text: a.text.clone() })
+            } else { lost.push(a.text.replace("\n", " / ")) }
+        } else if a.kind != "unrevealed" && a.kind != "forgemark" { lost.push(a.text.replace("\n", " / ")) }
+    }
+    (goals, lost)
+}
+
+/// Splits what stands on an item into what makes it good and what is only there. Returns (main, filler).
+pub fn main_ones(move goals: Vec<Goal>, pool: Pool) -> (Vec<Goal>, Vec<Goal>) {
+    let main: Vec<Goal> = []
+    let filler: Vec<Goal> = []
+    for g in move goals {
+        let lads = g.ladders(pool)
+        if lads.is_empty() {                                // not on this base (Python: an IndexError)
+            filler.push(move g)
+            continue
+        }
+        let n = lads[0].mods.len().to_f64()
+        let liked = lads[0].texts.len() == 1 && is_popular(lads[0].texts[0])
+        if n == 0.0 || g.tier.to_f64() <= std.num.max(1.0, n * (if liked { 0.65 } else { 0.5 })) { main.push(move g) } else { filler.push(move g) }
+    }
+    if main.is_empty() { (filler, []) } else { (main, filler) }
+}

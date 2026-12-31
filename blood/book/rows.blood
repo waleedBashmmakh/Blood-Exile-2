@@ -1,0 +1,459 @@
+/// Rows made from the facts: what a line `= name argument` in data/guide.txt stands for.
+namespace book
+
+/// The rows of `= name arg`, or None if nothing has that name.
+priv fn made_rows(s: Sheet, name: str, arg: str, bonuses: [Bonus]) -> Option<Vec<Row>> fails { Unreadable } {
+    let f: view Facts = s.facts
+    let rows = match name {
+        "items" => item_rows(s, arg)?
+        "waystone" => waystone_rows(s)
+        "tablets" => tablet_rows(f)
+        "chaos" => chaos_rows(f)
+        "sekhemas" => sekhema_rows(f, arg)
+        "rooms" => [Row { title: r.0.clone(), text: r.1.clone() } for r in f.rooms]
+        "content" => content_rows(f)
+        "atlas" => atlas_rows(f, arg)
+        "instil" => instil_rows(f)
+        "keystones" => [Row { title: k.0.clone(), text: k.1.replace("\n", ". ") } for k in f.keystones]
+        "shapes" => shape_rows(f)
+        "rune_effects" => rune_rows(f)
+        "troops" => troop_rows(f, arg)
+        "tiers" => tier_rows(f)
+        "bones" => bone_rows(f)
+        "reforge" => [Row { title: "3× ${r.0}", text: "makes 1× ${r.1}", item: r.1.clone(), pic: r.0.clone(), pics: [r.1.clone()] } for r in f.reforge]
+        "penalty" => penalty_rows(f)
+        "words" => [Row { title: w.kind.clone(), text: w.text.clone() } for w in f.words]
+        "gems" => gem_rows(f, arg)
+        "bonuses" => bonus_rows(bonuses)
+        "search" => [t.clone() for t in s.texts if arg.is_empty() || t.title.contains("aystones")]       // those for waystones, or all
+        "pool" => s.pool_rows()
+        _ => { return .None }
+    }
+    .Some(move rows)
+}
+
+/// `= items Ritual /Omen/`: tradeable items of one kind; shown the dearest first.
+priv fn item_rows(s: Sheet, arg: str) -> Vec<Row> fails { Unreadable } {
+    let kind = std.text.trim(before(arg, "/"))
+    let rest = without(without(arg, before(arg, "/")), "/")
+    while rest.ends_with("/") { rest = rest[0..rest.len() - 1].clone() }
+    let fit = Pattern.new(rest)?                // an empty one fits everything
+    let rows: Vec<Row> = []
+    let names = s.facts.items.keys_view()
+    let items = s.facts.items.values_view()
+    for i in 0..names.len() { if items[i].kind == kind && fit.search(names[i]) { rows.push(s.item(names[i])) } }
+    rows
+}
+
+/// An item that is traded, also one the facts do not know.
+pub fn Sheet.item(s: Sheet, name: str) -> Row {
+    let text = if s.facts.items.get_view(name) is .Some(item) { item.text.clone() } else { "" }
+    Row { title: name.clone(), text: "${if gone(name) { "No longer drops since 1.0. " } else { "" }}$text", item: name.clone(), kind: "Items", priced: true }
+}
+
+priv fn waystone_rows(s: Sheet) -> Vec<Row> {
+    let rows: Vec<Row> = []
+    for w in s.facts.waystone {
+        let gives: Vec<str> = [short(g) for g in w.gives]
+        let text = std.text.join(gives, ", ")
+        let because = why(w.mod)
+        if !because.is_empty() { text.push(". ${capital(because)}.") }
+        rows.push(Row { title: w.text.replace("\n", ", "), text: move text, tag: s.mark(w.mod), mark: w.mod.clone(), short: briefly(w) })
+    }
+    worst_first(mut rows)
+    rows
+}
+
+priv fn worst_first(mut rows: Vec<Row>) {
+    rows.sort_by { a, b => place_of(b.tag).cmp(place_of(a.tag)) }
+}
+
+/// A modifier of a waystone on a chip.
+priv fn briefly(w: Waystone) -> str {
+    match w.mod {
+        "MapPlayerMaximumResists" => "Lower maximum resistances"
+        "MapMonstersElementalPenetration" => "Penetration"
+        "MapMonsterCritIncrease" => "Critical hits"
+        "MapMonsterDamageAsChaos" => "Extra chaos"
+        "MapMonsterSpeedIncrease" => "Fast monsters"
+        "MapPlayerRecoveryRate" => "Less recovery"
+        "MapMonsterDamageAsFire" => "Extra fire"
+        "MapMonsterDamageAsCold" => "Extra cold"
+        "MapMonsterDamageAsLightning" => "Extra lightning"
+        "MapMonsterDamageIncrease" => "More damage"
+        "MapMonsterLifeIncrease" => "More life"
+        "MapMonsterElementalResistances" => "Resistant monsters"
+        "MapMonsterPoisoning" => "Poison"
+        "MapMonsterBleeding" => "Bleeding"
+        "MapMonsterStunAilmentThreshold" => "Hard to stun or freeze"
+        "MapMonsterArmourBreak" => "Armour break"
+        "MapMonsterAccuracy" => "Accuracy"
+        "MapMonsterStunBuildup" => "Stuns"
+        "MapMonsterElementAilmentChance" => "Ailments"
+        "MapSpreadBurningGround" => "Burning ground"
+        "MapSpreadChilledGround" => "Chilled ground"
+        "MapSpreadShockedGround" => "Shocked ground"
+        "MapPlayerFlaskChargeGain" => "Fewer flask charges"
+        "MapPlayerCooldownRecovery" => "Slower cooldowns"
+        "MapMonstersBaseSelfCriticalMultiplier" => "Your crits are weaker"
+        "MapMonstersCurseEffectOnSelf" => "Weaker curses"
+        _ => w.name.clone()
+    }
+}
+
+priv fn why(mod: str) -> str {
+    match mod {
+        "MapPlayerMaximumResists" => "every elemental hit hurts far more"
+        "MapMonstersElementalPenetration" => "hits ignore part of your resistance"
+        "MapMonsterCritIncrease" => "sudden big hits"
+        "MapMonsterDamageAsChaos" => "bad with low chaos resistance; chaos removes twice as much energy shield"
+        "MapMonsterSpeedIncrease" => "less time to react"
+        "MapPlayerRecoveryRate" => "leech, regeneration and recharge suffer"
+        "MapMonsterElementAilmentChance" => "more freezes, shocks and ignites"
+        "MapPlayerCooldownRecovery" => "bad if you rely on a cooldown"
+        "MapPlayerFlaskChargeGain" => "bad if you live on flasks"
+        "MapMonstersCurseEffectOnSelf" => "bad for curse builds"
+        "MapMonstersBaseSelfCriticalMultiplier" => "bad for critical hit builds"
+        "MapMonsterElementalResistances" => "bad for elemental builds"
+        "MapMonsterStunAilmentThreshold" => "bad if you freeze or stun to stay safe"
+        "MapMonsterAccuracy" => "bad for evasion"
+        "MapMonsterArmourBreak" => "bad for armour"
+        _ => ""
+    }
+}
+
+/// A reward of a waystone modifier in few words.
+pub fn short(gives: str) -> str {
+    let s = gives.replace("more Waystones found in Area", "waystones")
+    s = s.replace("more Rarity of Items found in this Area", "item rarity")
+    s = s.replace("more Pack size", "pack size")
+    s = s.replace("more Effectiveness", "effectiveness")
+    s = s.replace("more Magic and Rare Monsters", "magic and rare monsters")
+    s = s.replace("more chance of Monster Modifiers", "monster modifiers")
+    // the first number with a %, then what stands behind the first "% " of the first line
+    for i in 0..s.len() {
+        if !numeral(s.byte(i)) { continue }
+        let end = i
+        while end < s.len() && numeral(s.byte(end)) { end += 1 }
+        if end == s.len() || s.byte(end) != '%' { continue }
+        let cut = s.find("% ") ?? s.len()
+        let line = s.find("\n") ?? s.len()
+        let rest = if cut < line { s[cut + 2..s.len()].clone() } else { s.clone() }
+        return "+${s[i..end].clone()}% $rest"
+    }
+    s
+}
+
+priv fn numeral(b: u8) -> bool { b == '.' || (b >= '0' && b <= '9') }
+
+priv fn tablet_rows(f: Facts) -> Vec<Row> {
+    let order: Vec<u64> = [i for i in 0..f.tablets.len()]
+    order.sort_by { a, b => f.tablets[a].group.cmp(f.tablets[b].group) }
+    let rows: Vec<Row> = []
+    let last = ""
+    for i in order {
+        let t: view Tablet = f.tablets[i]
+        if t.group != last {
+            rows.push(Row { title: if t.group.starts_with("Any") { t.group.clone() } else { "${t.group} Tablet" }, head: true })
+            last = t.group.clone()
+        }
+        rows.push(Row { title: t.text.replace("\n", ", "), value: t.kind.clone() })
+    }
+    rows
+}
+
+priv fn chaos_rows(f: Facts) -> Vec<Row> {
+    let rows: Vec<Row> = []
+    for t in f.chaos {
+        let same = true
+        for step in t.steps { if step != t.steps[0] { same = false } }
+        let text = if same { t.steps[0].clone() } else { "${t.steps[0]}\nAt its worst: ${t.steps[t.steps.len() - 1]}" }
+        let tag = match t.name {
+            "Reduced Recovery" | "Escalating Damage Taken" | "Volatile Fiends" | "Stalking Shade" | "Wager of Ruin" => "deadly"
+            "Petrification Statues" | "Enraged Bosses" | "Impending Doom" | "Reduced Resistances" | "Monster Speed" => "careful"
+            "Shielding Monsters" | "Burning Turrets" | "Shocking Turrets" => "good"
+            _ => "fine"
+        }
+        rows.push(Row { title: t.name.clone(), text: text.replace("  ", " "), tag })
+    }
+    worst_first(mut rows)
+    rows
+}
+
+priv fn sekhema_rows(f: Facts, kind: str) -> Vec<Row> {
+    let some: Vec<Note> = [n.clone() for n in f.sekhemas if n.kind == kind]
+    some.sort_by { a, b => a.name.cmp(b.name).then(a.text.cmp(b.text)) }
+    [Row { title: n.name.clone(), text: n.text.replace("\n", ". "), sign: if kind.contains("Aff") { "warn" } else { "plus" } } for n in some]
+}
+
+priv fn content_rows(f: Facts) -> Vec<Row> {
+    let all: Vec<(str, str)> = f.content.clone()
+    all.sort_by { a, b => a.0.cmp(b.0).then(a.1.cmp(b.1)) }
+    [Row { title: c.0.clone(), text: c.1.replace("\\n", ". ").replace("\n", ". ") } for c in all]
+}
+
+/// The core tree first. `arg`: only this tree, without headings.
+priv fn atlas_rows(f: Facts, arg: str) -> Vec<Row> {
+    let order: Vec<u64> = [i for i in 0..f.atlas.len()]
+    order.sort_by { a, b =>
+        let x: view Note = f.atlas[a]
+        let y: view Note = f.atlas[b]
+        (x.kind != "Core tree").cmp(y.kind != "Core tree").then(x.kind.cmp(y.kind)).then(x.name.cmp(y.name))
+    }
+    let rows: Vec<Row> = []
+    let last = ""
+    for i in order {
+        let n: view Note = f.atlas[i]
+        if !arg.is_empty() && n.kind != arg { continue }
+        if n.kind != last && arg.is_empty() {
+            rows.push(Row { title: n.kind.clone(), head: true })
+            last = n.kind.clone()
+        }
+        rows.push(Row { title: n.name.clone(), text: n.text.replace("\n", ". ") })
+    }
+    rows
+}
+
+priv fn instil_rows(f: Facts) -> Vec<Row> {
+    let rows: Vec<Row> = []
+    for n in f.instil {
+        let parts: Vec<str> = ["{${f.emotions[i]}}" for i in n.how]
+        rows.push(Row { title: n.name.clone(), text: "${n.text.replace("\n", ". ")}\n${std.text.join(parts, ", ")}", tag: if n.only { "amulet only" } else { "" }, pics: [f.emotions[i].clone() for i in n.how] })
+    }
+    rows
+}
+
+priv fn shape_rows(f: Facts) -> Vec<Row> {
+    let rows: Vec<Row> = []
+    for s in f.shapes {
+        let title = if s.count > 1 { "${s.count}× ${s.what}" } else { s.what.clone() }
+        if s.level != 0 { title.push(" (Level ${s.level})") }
+        let same = true
+        for r in s.runes { if r != s.runes[0] { same = false } }
+        let names: Vec<str> = [f.runes[r].clone() for r in s.runes]
+        let text = if same { "${s.runes.len()}× ${names[0]}" } else { std.text.join(names, " + ") }
+        if s.high < 100 { text.push("   (area level ${s.low}–${s.high})") }
+        rows.push(Row { title: move title, text: move text, item: s.what.clone(), times: s.count, priced: true })
+    }
+    rows
+}
+
+priv fn rune_rows(f: Facts) -> Vec<Row> {
+    let rows: Vec<Row> = []
+    for n in f.runes {
+        let term = "$n Rune"
+        let text = ""
+        for w in f.words { if w.kind == term { text = w.text.clone() } }
+        if text.is_empty() { continue }
+        let lines = text.split("\n")
+        let told: Vec<str> = []
+        for i in 1..lines.len() {
+            let t: view str = lines[i]
+            if !t.is_empty() && !t.ends_with("gain:") && !t.ends_with("gains:") { told.push(t.to_owned()) }
+        }
+        rows.push(Row { title: n.clone(), text: std.text.join(told, ", ") })
+    }
+    rows
+}
+
+priv fn troop_rows(f: Facts, side: str) -> Vec<Row> {
+    let rows: Vec<Row> = []
+    for t in f.troops {
+        if t.side != side { continue }
+        let weak: Vec<str> = [r.replace(" vulnerable", "") for r in t.res if r.contains("vulnerable")]
+        let hard: Vec<str> = [r.replace(" resistant", "") for r in t.res if r.contains("resistant")]
+        let told: Vec<str> = []
+        for p in t.props {
+            if p.starts_with("Effective against") {
+                told.push("Double damage to ${std.text.lower(without(p, "Effective against "))}")
+            } else if p.ends_with(" Damage") {          // the rules on top say what an element does
+                told.push("Deals ${std.text.lower(p)}")
+            } else if p != "Grounded" {                 // it only repeats a resistance
+                if f.traits.get_view(p) is .Some(trait_text) {
+                    told.push("$p: ${std.text.lower(trait_text[0..1].clone())}${trait_text[1..trait_text.len()].clone()}")
+                } else {
+                    told.push(p.clone())
+                }
+            }
+        }
+        let text = std.text.join(told, ". ")
+        if text.is_empty() { text = t.about.clone() }
+        let more: Vec<str> = []
+        if !weak.is_empty() { more.push("Weak to ${std.text.join(weak, " and ")}") }
+        if !hard.is_empty() && !text.contains("esist") { more.push("Resists ${std.text.join(hard, " and ")}") }
+        while text.ends_with(".") { text = text[0..text.len() - 1].clone() }
+        text.push(if more.is_empty() { "." } else { ". ${std.text.join(more, ". ")}." })
+        rows.push(Row { title: t.name.clone(), text: move text, value: std.text.join(t.tags, ", ") })
+    }
+    rows
+}
+
+priv fn tier_rows(f: Facts) -> Vec<Row> {
+    let bases: Vec<str> = []
+    let greater: Map<str, i64> = Map.new()
+    let perfect: Map<str, i64> = Map.new()
+    for t in f.tiers {
+        let base = without(without(t.0, "Greater "), "Perfect ")
+        if !bases.contains(base) { bases.push(base.clone()) }
+        if t.0.starts_with("Greater ") { greater.insert(base.clone(), t.1) }
+        if t.0.starts_with("Perfect ") { perfect.insert(base.clone(), t.1) }
+    }
+    [Row {
+        title: b.clone()
+        text: "Greater: only modifiers of level ${greater.get(b) ?? 0} or higher.  Perfect: level ${perfect.get(b) ?? 0} or higher."
+    } for b in bases]
+}
+
+priv fn bone_rows(f: Facts) -> Vec<Row> {
+    let rows: Vec<Row> = []
+    for b in f.bones {
+        let text = if f.items.get_view(b.name) is .Some(item) { item.text.clone() } else { "" }
+        let value = if b.low != 0 { "modifiers of level ${b.low}+" } else if b.high != 0 { "items up to level ${b.high}" } else { "" }
+        rows.push(Row { title: b.name.clone(), text: move text, item: b.name.clone(), value: move value })
+    }
+    rows
+}
+
+priv fn penalty_rows(f: Facts) -> Vec<Row> {
+    let rows: Vec<Row> = []
+    for i in 0..f.penalty.len() {
+        let step = f.penalty[i]
+        let until = if i + 1 < f.penalty.len() { " to ${f.penalty[i + 1].0 - 1}" } else { " and above" }
+        rows.push(Row { title: "Area level ${step.0}$until", text: "to all elemental resistances", value: "${step.1}%" })
+    }
+    rows
+}
+
+priv fn gem_rows(f: Facts, kind: str) -> Vec<Row> {
+    let rows: Vec<Row> = []
+    let names = f.gems.keys_view()
+    let gems = f.gems.values_view()
+    for i in 0..names.len() {
+        if gems[i].kind == kind { rows.push(Row { title: names[i].clone(), text: gems[i].text.replace("\n", " "), item: names[i].clone(), priced: true }) }
+    }
+    rows
+}
+
+priv fn bonus_rows(bonuses: [Bonus]) -> Vec<Row> {
+    let rows: Vec<Row> = []
+    let act: i64 = 0
+    for b in bonuses {
+        if b.act != act {
+            act = b.act
+            rows.push(Row { title: "Act $act", head: true })
+        }
+        rows.push(Row { title: b.name.clone(), text: b.area.clone(), value: b.reward.clone() })
+    }
+    rows
+}
+
+// ---------- the modifiers of each kind of base ----------
+/// One click per kind of base: its page of modifiers is made when it is opened.
+priv fn Sheet.pool_rows(s: Sheet) -> Vec<Row> {
+    let a: view Affixes = s.facts.affixes
+    let rows: Vec<Row> = []
+    let seen: Set<str> = Set.new()
+    for i in 0..a.groups.len() {
+        let name = s.pool_name(i)
+        if !seen.insert(name.clone()) { continue }
+        let kinds: Set<str> = Set.new()
+        for m in a.groups[i].mods { let _ = kinds.insert(a.mods[m].family.clone()) }
+        let cut = without(without(name, before(name, " · ")), " · ")
+        let short = if cut.is_empty() { name.clone() } else { move cut }
+        rows.push(Row { title: move name, text: "${kinds.len()} kinds of modifiers", go: "pool:$i", short: if short.split(" and ").len() > 2 { "All three" } else { short.replace(" and ", " + ") } })
+    }
+    rows.sort_by { x, y => x.title.cmp(y.title) }
+    rows
+}
+
+/// What the kind of base with this number is called.
+pub fn Sheet.pool_name(s: Sheet, i: u64) -> str {
+    let a: view Affixes = s.facts.affixes
+    let g: view Group = a.groups[i]
+    let names = a.bases.keys_view()
+    let groups = a.bases.values_view()
+    let first = ""
+    let count: u64 = 0
+    for n in 0..names.len() {
+        if groups[n] == i {
+            if count == 0 { first = names[n].clone() }
+            count += 1
+        }
+    }
+    for t in g.tags {
+        if !t.ends_with("_armour") { continue }
+        let kinds: Vec<str> = []
+        for part in before(t, "_armour").split("_") {
+            kinds.push(match part { "str" => "Armour", "dex" => "Evasion", _ => "Energy Shield" })
+        }
+        return "${g.cls} · ${std.text.join(kinds, " and ")}"
+    }
+    if g.cls == "Jewels" {
+        if g.tags.len() != 1 { return "Jewels · $first" }
+        return match g.tags[0] { "strjewel" => "Jewels · Ruby", "dexjewel" => "Jewels · Emerald", _ => "Jewels · Sapphire" }
+    }
+    let same: u64 = 0
+    for other in a.groups { if other.cls == g.cls { same += 1 } }
+    if same == 1 || count > 5 { return g.cls.clone() }
+    if count > 1 { "${g.cls} · $first and ${count - 1} more" } else { "${g.cls} · $first" }
+}
+
+/// The modifiers of one kind of base, each as its tiers, the best first; places in `Affixes.mods`.
+pub fn ladders(facts: Facts, group: u64) -> Vec<Vec<u64>> {
+    let mods: [Tier] = facts.affixes.mods
+    let steps: Map<str, Vec<u64>> = Map.new()
+    for m in facts.affixes.groups[group].mods {
+        let key = "${mods[m].slot}\n${mods[m].family}"
+        for p in mods[m].parts { key.push("\n\n${p.text}") }
+        steps.push_entry(move key, m)
+    }
+    let out: Vec<Vec<u64>> = []
+    for e in move steps.into_entries() {
+        let ladder = e.1.clone()
+        ladder.sort_by { a, b => mods[b].level.cmp(mods[a].level) }
+        out.push(move ladder)
+    }
+    out
+}
+
+/// What can be on one kind of base: the best tier of each modifier and the item level it needs.
+pub fn Sheet.pool(s: Sheet, i: u64) -> Page {
+    let mods: [Tier] = s.facts.affixes.mods
+    let rows: Vec<Row> = [Row { title: "Prefixes", head: true }]
+    let after: Vec<Row> = [Row { title: "Suffixes", head: true }]
+    for ladder in ladders(s.facts, i) {
+        let best: view Tier = mods[ladder[0]]
+        let steps: Vec<str> = []
+        for n in 0..std.num.min(ladder.len(), 6) { steps.push("T${n + 1}: ${mods[ladder[n]].level}") }
+        let row = Row {
+            title: spoken(best.parts).replace("\n", ", ")
+            text: "Item level ${std.text.join(steps, ", ")}${if ladder.len() > 6 { " …" } else { "" }}"
+            value: "${ladder.len()} tier${if ladder.len() > 1 { "s" } else { "" }}"
+            sign: "none"
+        }
+        if best.slot == "prefix" { rows.push(move row) } else { after.push(move row) }
+    }
+    for r in move after { rows.push(move r) }
+    let blocks: Vec<Block> = []
+    for r in move rows { blocks.push(one(move r)) }
+    Page { id: "pool:$i", group: "-", title: s.pool_name(i), about: "The best tier of every modifier, and the item level each tier needs.", parts: [Part { blocks }] }
+}
+
+/// The parts of a modifier as text with their ranges.
+pub fn spoken(parts: [Sentence]) -> str {
+    let out = ""
+    for i in 0..parts.len() {
+        if i > 0 { out.push("\n") }
+        let pieces = parts[i].text.split("#")
+        for n in 0..pieces.len() {
+            if n > 0 { out.push(if n <= parts[i].ranges.len() { range(parts[i].ranges[n - 1]) } else { "#" }) }
+            out.push(pieces[n])
+        }
+    }
+    out
+}
+
+priv fn range(r: (f64, f64)) -> str {
+    if r.0 == r.1 { return general(r.0) }
+    if r.1 < 0.0 { "-(${general(-r.1)}–${general(-r.0)})" } else { "(${general(r.0)}–${general(r.1)})" }
+}

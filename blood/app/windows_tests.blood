@@ -1,0 +1,177 @@
+/// The behaviour of the two windows, without drawing them.
+namespace app.windows_tests
+
+fn offers(n: u64) -> Vec<trade.Offer> { [trade.Offer { amount: (i + 1).to_f64(), money: "Exalted Orb", when: 0.0, level: 80, lines: ["+112 to maximum Life"], exalted: .Some((i + 1).to_f64()) } for i in 0..n] }
+
+fn gear(name: str) -> trade.Check {
+    let ids: Vec<str> = ["$i" for i in 0..25u64]
+    trade.Check { kind: "gear", name: name.clone(), base: "Sapphire Ring", total: 25, ids, question: "q", offers: offers(10)
+        filters: [trade.Filter { label: "Life: 127", ids: [], value: .Some(127.0) }, trade.Filter { label: "Fire: 38%", ids: [], value: .Some(38.0) }] }
+}
+
+test "several clicks are one question, and the old offers stay until the answer is there" {
+    let c = app.cost.Cost {}
+    let _ = c.show(gear("Doom Loop"))
+    assert !c.loading()
+    let first = c.on(.Filter { at: 0 })
+    let second = c.on(.Near { at: 1 })
+    assert c.soon && c.loading()
+    let (.Wait { turn: a }, .Wait { turn: b }) = (first, second) else { assert false; return }
+    assert c.on(.Soon { turn: a }) == .Nothing          // the click before asks nothing
+    let .Ask { turn } = c.on(.Soon { turn: b }) else { assert false; return }
+    let .Some(k) = c.check else { assert false; return }
+    assert k.offers.is_empty() && k.busy && !k.filters[0].on && k.close == 0.8
+    let .Some(seen) = c.seen() else { assert false; return }
+    assert seen.offers.len() == 10                       // paler, but there
+    let new = gear("Doom Loop")
+    new.offers = offers(3)
+    assert !c.answer(turn - 1, gear("late"), "")         // an answer to an older question finds nobody
+    assert c.answer(turn, move new, "")
+    let .Some(now) = c.seen() else { assert false; return }
+    assert now.offers.len() == 3 && !c.loading()
+}
+
+test "a failed question keeps the old offers and says why" {
+    let c = app.cost.Cost {}
+    let _ = c.show(gear("Doom Loop"))
+    let .Ask { turn } = c.on(.Again) else { assert false; return }
+    let empty = gear("Doom Loop")
+    empty.offers = []
+    assert c.answer(turn, move empty, "The trade site wants a pause: again in 23 s.")
+    let .Some(k) = c.check else { assert false; return }
+    assert k.note.contains("23 s")
+    let .Some(seen) = c.seen() else { assert false; return }
+    assert seen.offers.len() == 10
+}
+
+test "an offer opens where it is, and nothing but the close button closes the window" {
+    let c = app.cost.Cost {}
+    let _ = c.show(gear("Doom Loop"))
+    assert c.on(.Offer { at: 2 }) == .Nothing && c.offer == .Some(2)
+    assert c.on(.Offer { at: 2 }) == .Nothing && c.offer == .None
+    for m in [app.cost.Msg.Star, .Browser, .Again, .More, .Hush, .Filter { at: 0 }, .Near { at: 3 }, .Tab { list: true }] {
+        let _ = c.on(m.clone())
+        assert c.open
+    }
+    let _ = c.on(.Close)
+    assert !c.open
+}
+
+test "back to the item before" {
+    let c = app.cost.Cost {}
+    let _ = c.show(gear("Doom Loop"))
+    let _ = c.show(gear("Grim Knot"))
+    let _ = c.show(gear("Grim Knot"))
+    assert c.past.len() == 1
+    let _ = c.on(.Back)
+    let .Some(k) = c.check else { assert false; return }
+    assert k.name == "Doom Loop" && c.past.is_empty()
+}
+
+test "signs fill their rows" {
+    assert app.cost.rows_of([100.0f32, 100.0, 100.0], 210.0, 6.0) == [0u64, 2]
+    assert app.cost.rows_of([500.0f32, 20.0], 210.0, 6.0) == [0u64, 1]
+}
+
+const RING: str = "Item Class: Rings\nRarity: Rare\nDoom Loop\nSapphire Ring\n--------\nItem Level: 81\n--------\n{ Prefix Modifier \"Virile\" (Tier: 1) — Life }\n+127(120-139) to maximum Life\n{ Suffix Modifier \"of Magma\" (Tier: 2) — Elemental, Fire, Resistance }\n+38(36-40)% to Fire Resistance\n{ Suffix Modifier \"of the Pupil\" (Tier: 8) — Attribute }\n+6(5-8) to Intelligence\n"
+const MANA: str = "{ Prefix Modifier \"Beryl\" (Tier: 12) — Mana }\n+12(10-14) to maximum Mana\n"
+const COLD: str = "{ Suffix Modifier \"of the Yeti\" (Tier: 4) — Elemental, Cold, Resistance }\n+28(26-30)% to Cold Resistance\n"
+
+/// The adviser's answer to what is open now.
+fn think(mut b: app.bench.Bench, mut a: craft.Adviser, facts: items.Facts) {
+    let j = b.jobs[b.at]
+    let .Some(it) = j.item else { return }
+    let plan = a.plan_first(facts, it, j.goals, craft.usual(), 1.0, 5.0)
+    let (at, turn) = (b.at, j.turn)
+    b.answer(at, turn, move plan, true)
+}
+
+test "a way through the adviser: say, use, check, finished" {
+    let facts = provide { std.sys.Host } { items.load_facts("../data")? }
+    let a = craft.Adviser.new()
+    let b = app.bench.Bench {}
+    let prices = craft.usual()
+    assert b.now().0 == 0
+    let .Some(ring) = items.parse(RING, facts) else { assert false; return }
+    let _ = b.take(ring, facts, [], prices)
+    assert b.now().0 == 1 && b.open
+    let _ = b.on(.Find { text: "life t2, fire res t3, cold res t5" })
+    assert b.on(.Enter) == .Ask
+    assert b.now().1 == "Working out the best way …" && b.loading()
+    think(mut b, mut a, facts)
+    assert b.now().0 == 2 && b.now().1.contains("Alt+C again") && !b.loading()
+    let _ = b.take(ring, facts, [], prices)                                       // only looked at
+    assert b.jobs[0].work.is_empty()
+    think(mut b, mut a, facts)
+    let .Some(missed) = items.parse("$RING$MANA", facts) else { assert false; return }
+    let _ = b.take(missed, facts, [], prices)
+    assert b.jobs[0].work.len() == 1 && b.jobs[0].work[0].good == 0 && b.jobs[0].work[0].says().contains("not on your list") && b.jobs[0].work[0].cost > 0.0
+    think(mut b, mut a, facts)
+    let .Some(hit) = items.parse("$RING$MANA$COLD", facts) else { assert false; return }
+    let _ = b.take(hit, facts, [], prices)
+    assert b.jobs[0].work.len() == 2 && b.jobs[0].work[1].good == 1
+    think(mut b, mut a, facts)
+    assert b.now().0 == 3
+    let other = "$RING".replace("Doom Loop", "Grim Knot").replace("+127", "+130").replace("+38", "+37").replace("+6(", "+7(")
+    let .Some(stranger) = items.parse(other, facts) else { assert false; return }
+    let _ = b.take(stranger, facts, [], prices)
+    assert b.jobs[0].work.is_empty()                                              // another ring has a history of its own
+}
+
+test "wishes are taken away, brought back and made weaker" {
+    let facts = provide { std.sys.Host } { items.load_facts("../data")? }
+    let b = app.bench.Bench {}
+    let .Some(ring) = items.parse(RING, facts) else { assert false; return }
+    let _ = b.take(ring, facts, [], craft.usual())
+    let _ = b.on(.Find { text: "life t1, xyzzy" })
+    assert b.on(.Enter) == .Ask
+    assert b.find == "xyzzy" && b.say_bad && b.jobs[0].goals.len() == 1
+    let _ = b.on(.Weaker { at: 0 })
+    assert b.jobs[0].goals[0].tier == 2
+    let _ = b.on(.Stronger { at: 0 })
+    let _ = b.on(.Drop { at: 0 })
+    assert b.jobs[0].goals.is_empty() && b.jobs[0].spare.len() == 1
+    let _ = b.on(.Back { at: 0 })
+    assert b.jobs[0].goals.len() == 1 && b.jobs[0].goals[0].tier == 1 && b.jobs[0].spare.is_empty()
+}
+
+test "several items, each with its own" {
+    let facts = provide { std.sys.Host } { items.load_facts("../data")? }
+    let b = app.bench.Bench { several: true }
+    let .Some(one) = items.parse(RING, facts) else { assert false; return }
+    let .Some(two) = items.parse("$RING".replace("Doom Loop", "Grim Knot"), facts) else { assert false; return }
+    let _ = b.take(one, facts, [], craft.usual())
+    let _ = b.take(two, facts, [], craft.usual())
+    assert b.jobs.len() == 2 && b.at == 1
+    let _ = b.take(one, facts, [], craft.usual())
+    assert b.jobs.len() == 2 && b.at == 0
+    let _ = b.on(.Several)
+    assert b.jobs.len() == 1
+}
+
+test "the adviser works where nothing attacks" {
+    let friendly: Set<str> = Set.new()
+    let areas: Set<str> = Set.new()
+    let _ = friendly.insert("Abyss_Hub")
+    let _ = areas.insert("MapSavanna")
+    for x in [("HideoutDivine", true), ("G1_town", true), ("MapSavanna", false), ("Abyss_Hub", true), ("MapNew", false)] { assert app.may_craft(.Some(x.0.clone()), friendly, areas) == x.1 }
+    assert app.may_craft(.None, friendly, areas)
+}
+
+test "a window is always whole inside the game" {
+    let r = win.Rect { x: 100, y: 50, w: 1920, h: 1080 }
+    let (x, y) = app.keep(r, 5000.0, -300.0, 500.0, 640.0, 0.82)
+    assert x == 100.0 + 1920.0 - 410.0 && y == 54.0
+}
+
+test "the settings of the Python version are understood, and ours come back the same" {
+    let old = "{\"unit\": \"exalted\", \"league\": \"Test\", \"craft_at\": [0.39, 0.12], \"wishes\": {\"Rings\": [[[\"p|# to maximum life\"], 2, 0, \"life t2\"]]}, \"base_ex\": 20.0, \"alt_e\": false, \"price_at\": null}"
+    let s = app.settings.Settings.from_json(old)
+    assert s.unit == "exalted" && s.league == "Test" && !s.alt_e && s.base_ex == 20.0 && s.price_at == .None && s.craft_at == .Some((0.39, 0.12))
+    let again = app.settings.Settings.from_json(s.to_json())
+    assert again.to_json() == s.to_json()
+    let kept = again.wishes.get_cloned("Rings") ?? []
+    assert kept.len() == 1
+    let g = items.Goal.from_saved(kept[0])?
+    assert g.tier == 2 && g.keys == ["p|# to maximum life"]
+}

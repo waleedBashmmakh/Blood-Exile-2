@@ -1,0 +1,417 @@
+namespace craft
+
+// The cheapest way: the best use in every state, found by policy iteration. What a policy costs is worked out exactly
+// for all states, as one equation for each with few unknowns.
+
+/// Finds the cheapest way.
+/// special: modifiers in the way on the item at hand; locked: wishes that are locked already; made: the wish that is
+/// crafted already; here: the item at hand; lock: also look at the Fracturing Orb, which takes many more states.
+/// stop: asked now and then, true gives up.
+pub fn Maker.solve(mut m: Maker, pool: items.Pool, facts: items.Facts, price: Map<str, f64>, special: [Special], locked: [u64], here: Option<Here>, made: Option<u64>, lock: bool, stop: () -> bool) fails { Stopped, Lost } {
+    m.start_locked = locked.to_vec()
+    m.may_lock = lock && m.dead == 0 && locked.len == 0 && price.contains("Fracturing Orb")
+    m.lay_out(special, made)
+    m.build(pool, facts, price)?
+    m.slim = []
+    m.zero = 0
+    m.begin = .None
+    if here is .Some(h) { m.begin = .Some(std.num.max(m.node(h), 0).to_u64()) }
+    let nodes = m.nodes
+    let pairs = m.pu.len()
+    let V = Vec.filled<f64>(nodes, CAP)
+    V[m.done] = 0.0
+    for i in 0..m.count { if m.states[i].m.to_u64() == m.full && m.states[i].x == 0 { V[i] = 0.0 } }
+    let q = Vec.filled<f64>(pairs, 0.0)
+    for _ in 0..26 {                // a first rough idea
+        m.value(V, mut q)
+        for a in 0..nodes {
+            let from = m.first[a]
+            let to = m.first[a + 1]
+            if from == to { continue }
+            let low = CAP
+            for r in from..to { low = std.f64.min(low, q[r.to_u64()]) }
+            V[a] = low
+        }
+        V[m.again] = if m.fresh is .Some(x) { x } else { std.f64.min(CAP, m.base_cost + V[m.zero]) }
+    }
+    let best: Vec<u32> = Vec.filled(nodes, NONE)
+    let work = Work.new(m)
+    for turn in 0..40u64 {
+        if stop() { fail Stopped {} }
+        m.value(V, mut q)
+        let same = turn > 0
+        for a in 0..nodes {
+            let from = m.first[a]
+            let to = m.first[a + 1]
+            if from == to { continue }
+            let pick = from
+            let low = q[from.to_u64()]
+            for r in from + 1..to { low = std.f64.min(low, q[r.to_u64()]) }
+            while q[pick.to_u64()] > low * 1.000000001 { pick += 1 }        // of equals the first, whatever the last digit says
+            // keep what is as good, so that it ends
+            if turn > 0 && q[best[a].to_u64()] <= low * (1.0 + 0.0000001) + 0.000000001 { continue }
+            if best[a] != pick { best[a] = pick; same = false }
+        }
+        if same { break }
+        if !m.follow(best, mut work, mut V) { fail Lost { why: "The equations have no answer." } }
+    }
+    for a in 0..nodes { V[a] = ten_digits(V[a]) }
+    m.V = move V
+    m.best = move best
+}
+
+/// More digits are noise. Without them equal states cost the same, and the first of them is named, not one by chance.
+fn ten_digits(x: f64) -> f64 {
+    let size = std.f64.pow(10.0, 9.0 - std.f64.floor(std.f64.log10(std.f64.max(x, 0.000000001))))
+    std.f64.round_ties_even(x * size) / size
+}
+
+/// Lets go of what was only needed for solving.
+pub fn Maker.let_go(mut m: Maker) {
+    let slim: Vec<f32> = Vec.with_capacity(m.p.len())
+    for x in m.p { slim.push(x.to_f32()) }
+    m.slim = move slim
+    m.p = []
+    m.at = []
+    m.blocks = []
+    m.b = m.b.view_of().to_vec()
+    m.pu = m.pu.view_of().to_vec()
+    m.row = m.row.view_of().to_vec()
+    m.cost = m.cost.view_of().to_vec()
+    m.stay = m.stay.view_of().to_vec()
+}
+
+@inline fn Maker.chance(m: Maker, t: u64) -> f64 { if m.p.len() > 0 { m.p[t] } else { m.slim[t].to_f64() } }
+
+/// Per pair: its cost and what comes after, with waiting for something else than the same state worked in.
+fn Maker.value(m: Maker, V: [f64], mut q: Vec<f64>) {
+    let b: [u32] = m.b
+    let p: [f64] = m.p
+    for a in 0..m.nodes {
+        for r in m.first[a].to_u64()..m.first[a + 1].to_u64() {
+            let sum: f64 = 0.0
+            for t in m.row[r].to_u64()..m.row[r + 1].to_u64() {
+                let to = b[t].to_u64()
+                if to != a { sum += p[t] * V[to] }
+            }
+            q[r] = (m.cost[r] + sum) / std.f64.max(1.0 - m.stay[r], 0.000000001)
+        }
+    }
+}
+
+/// The same for one pair, once it is solved.
+fn Maker.value_of(m: Maker, a: u64, r: u64) -> f64 {
+    let sum: f64 = 0.0
+    for t in m.row[r].to_u64()..m.row[r + 1].to_u64() {
+        let to = m.b[t].to_u64()
+        if to != a { sum += m.chance(t) * m.V[to] }
+    }
+    (m.cost[r] + sum) / std.f64.max(1.0 - m.stay[r], 0.000000001)
+}
+
+/// What follows a policy: its outcomes, and what it cost the last time.
+struct Work {
+    /// per node: where its outcomes start
+    first: Vec<u32> = []
+    b: Vec<u32> = []
+    p: Vec<f64> = []
+    c: Vec<f64> = []
+    /// what comes until a new base or the end, and the chance that a new base is needed
+    A: Vec<f64> = []
+    B: Vec<f64> = []
+}
+
+fn Work.new(m: Maker) -> Work {
+    let n = m.nodes
+    let w = Work { A: Vec.filled(n, 0.0), B: Vec.filled(n, 0.0) }
+    w.B[m.again] = 1.0
+    w
+}
+
+/// The outcomes of one policy, without those that stay where they are.
+fn Maker.sub(m: Maker, best: [u32], mut w: Work) {
+    w.first.clear()
+    w.b.clear()
+    w.p.clear()
+    w.c.clear()
+    w.first.push(0)
+    for a in 0..m.nodes {
+        if best[a] != NONE {
+            let r = best[a].to_u64()
+            let free = std.f64.max(1.0 - m.stay[r], 0.000000001)
+            for t in m.row[r].to_u64()..m.row[r + 1].to_u64() {
+                if m.b[t].to_u64() != a { w.b.push(m.b[t]); w.p.push(m.chance(t) / free) }
+            }
+            w.c.push(m.cost[r] / free)
+        } else { w.c.push(0.0) }
+        w.first.push(w.b.len().to_u32())
+    }
+}
+
+/// The states a policy can come to from these, in their order.
+fn Maker.reached(m: Maker, w: Work, from: [u64]) -> Vec<u64> {
+    let seen = Vec.filled<bool>(m.nodes, false)
+    let todo: Vec<u64> = []
+    for a in from { if !seen[a] { seen[a] = true; todo.push(a) } }
+    while todo.try_pop() is .Some(a) {
+        for t in w.first[a].to_u64()..w.first[a + 1].to_u64() {
+            let b = w.b[t].to_u64()
+            if !seen[b] { seen[b] = true; todo.push(b) }
+        }
+    }
+    seen[m.again] = false
+    seen[m.done] = false
+    [a for a in 0..m.nodes if seen[a]]
+}
+
+/// Gives the price of "never" to states from which a policy goes round in circles for good. Python has no such step:
+/// there these circles leave its equations without an answer or with a senseless one (see the top of cases.py).
+fn Maker.close_circles(m: Maker, best: [u32], mut w: Work) {
+    let n = m.nodes
+    // the arrows of the policy the other way round
+    let from = Vec.filled<u32>(n + 1, 0)
+    for b in w.b { from[b.to_u64() + 1] += 1 }
+    for a in 0..n { from[a + 1] += from[a] }
+    let at = from.clone()
+    let who = Vec.filled<u32>(w.b.len(), 0)
+    for a in 0..n {
+        for t in w.first[a].to_u64()..w.first[a + 1].to_u64() {
+            let b = w.b[t].to_u64()
+            who[at[b].to_u64()] = a.to_u32()
+            at[b] += 1
+        }
+    }
+    let ends = Vec.filled<bool>(n, false)
+    let todo: Vec<u64> = []
+    for a in 0..n { if best[a] == NONE { ends[a] = true; todo.push(a) } }
+    while todo.try_pop() is .Some(b) {
+        for t in from[b].to_u64()..from[b + 1].to_u64() {
+            let a = who[t].to_u64()
+            if !ends[a] { ends[a] = true; todo.push(a) }
+        }
+    }
+    for a in 0..n {
+        if ends[a] { continue }
+        for t in w.first[a].to_u64()..w.first[a + 1].to_u64() { w.p[t] = 0.0 }
+        w.c[a] = CAP
+        w.A[a] = CAP
+        w.B[a] = 0.0
+    }
+}
+
+/// What a policy costs from every state. New bases are worked out exactly, not by waiting.
+/// Python solves the equations of the states a policy visits and only repeats the others until they change little. Here all
+/// are solved: a state that nobody visits yet has to look as cheap as it is, or a better way through it is never seen.
+fn Maker.follow(m: Maker, best: [u32], mut w: Work, mut V: Vec<f64>) -> bool {
+    m.sub(best, mut w)
+    m.close_circles(best, mut w)
+    if !m.settle([a for a in 0..m.nodes if best[a] != NONE], mut w) { return false }
+    let x: f64 = CAP
+    if m.fresh is .Some(f) { x = f } else if w.B[m.zero] <= 1.0 - 0.000001 { x = (m.base_cost + w.A[m.zero]) / (1.0 - w.B[m.zero]) }
+    for a in 0..m.nodes { V[a] = std.f64.min(w.A[a] + w.B[a] * x, CAP) }
+    true
+}
+
+/// An unknown in an equation and how much of it.
+@derive(Copy)
+struct Term { of: u32, p: f64 }
+
+/// Solves x = c + P x for these states, once for the cost and once for the chance of a new base.
+/// Python hands a full matrix to LAPACK. Each state leads to a few others only, so here one unknown after the other is
+/// put into the equations it stands in, those first that stand in few: thousands of steps instead of billions.
+/// False when there is no answer; `close_circles` has taken out what could cause that.
+fn Maker.settle(m: Maker, near: [u64], mut w: Work) -> bool {
+    let n = near.len
+    let at: Vec<u32> = Vec.filled(m.nodes, NONE)
+    for i in 0..n { at[near[i]] = i.to_u32() }
+    let rows: Vec<Vec<Term>> = Vec.with_capacity(n)
+    let users: Vec<Vec<u32>> = [[] for _ in 0..n]          // the equations an unknown stands in
+    let many = Vec.filled<u32>(n, 0)
+    let own = Vec.filled<f64>(n, 1.0)
+    let ca: Vec<f64> = []
+    let cb: Vec<f64> = []
+    let place: Vec<u32> = Vec.filled(n, NONE)               // where an unknown stands in the row at work
+    for i in 0..n {
+        let a = near[i]
+        let row: Vec<Term> = []
+        let back: f64 = 0.0
+        for t in w.first[a].to_u64()..w.first[a + 1].to_u64() {
+            let b = w.b[t].to_u64()
+            if w.p[t] == 0.0 { continue }
+            if b == m.again { back += w.p[t] }
+            if at[b] == NONE { continue }
+            let j = at[b].to_u64()
+            if place[j] == NONE {
+                place[j] = row.len().to_u32()
+                row.push(Term { of: at[b], p: w.p[t] })
+                users[j].push(i.to_u32())
+                many[j] += 1
+            } else { row[place[j].to_u64()].p += w.p[t] }
+        }
+        for x in row { place[x.of.to_u64()] = NONE }
+        rows.push(move row)
+        ca.push(w.c[a])
+        cb.push(back)
+    }
+    let queue: std.BinaryHeap<u64> = std.BinaryHeap.with_capacity(2 * n)
+    for i in 0..n { queue.push(rank(rows[i].len(), many[i], i)) }
+    let gone = Vec.filled<bool>(n, false)
+    let order: Vec<u64> = []
+    while queue.pop() is .Some(key) {
+        let i = key & 4294967295
+        if gone[i] { continue }
+        let now = rank(rows[i].len(), many[i], i)
+        if now < key { queue.push(now); continue }          // it has grown since
+        let d = own[i]
+        if d <= 0.0000000000001 { return false }
+        gone[i] = true
+        order.push(i)
+        let row = std.mem.take(mut rows[i])
+        for x in row { many[x.of.to_u64()] -= 1 }
+        let mine = std.mem.take(mut users[i])
+        for u in mine {
+            let k = u.to_u64()
+            if gone[k] { continue }
+            // x_i = (c_i + the rest of its row) / d goes into equation k
+            let spot: u64 = 0
+            for s in 0..rows[k].len() { place[rows[k][s].of.to_u64()] = s.to_u32(); if rows[k][s].of.to_u64() == i { spot = s } }
+            let f = rows[k][spot].p / d
+            ca[k] += f * ca[i]
+            cb[k] += f * cb[i]
+            for x in row {
+                let j = x.of.to_u64()
+                if j == k { own[k] -= f * x.p; continue }
+                if place[j] == NONE {
+                    place[j] = rows[k].len().to_u32()
+                    rows[k].push(Term { of: x.of, p: f * x.p })
+                    users[j].push(u)
+                    many[j] += 1
+                } else {
+                    let s = place[j].to_u64()
+                    rows[k][s].p += f * x.p
+                }
+            }
+            for x in rows[k] { place[x.of.to_u64()] = NONE }
+            let _ = rows[k].swap_remove(spot) ?? Term { of: 0, p: 0.0 }
+        }
+        rows[i] = move row
+    }
+    for o in 0..n {
+        let i = order[n - 1 - o]
+        let x = ca[i]
+        let y = cb[i]
+        for t in rows[i] {
+            x += t.p * ca[t.of.to_u64()]
+            y += t.p * cb[t.of.to_u64()]
+        }
+        ca[i] = x / own[i]
+        cb[i] = y / own[i]
+    }
+    for i in 0..n {
+        w.A[near[i]] = ca[i]
+        w.B[near[i]] = std.f64.clamp(cb[i], 0.0, 1.0)
+    }
+    true
+}
+
+/// The order in which unknowns go: the largest first, so few terms make a large number.
+fn rank(terms: u64, users: u32, i: u64) -> u64 {
+    ((4294967295 - std.num.min(terms * users.to_u64(), 4294967295)) << 32) | i
+}
+
+// ---------- said to the player ----------
+/// (chance, next node) of a use in a state, seen through the places in between. pair: `.None` for the best one.
+pub fn Maker.outcomes(m: Maker, node: u64, pair: Option<u64>) -> Vec<(f64, u64)> {
+    let out: Vec<(f64, u64)> = []
+    let r: u64 = 0
+    if pair is .Some(x) { r = x } else {
+        if m.best[node] == NONE { return out }
+        r = m.best[node].to_u64()
+    }
+    for t in m.row[r].to_u64()..m.row[r + 1].to_u64() {
+        let b = m.b[t].to_u64()
+        let p = m.chance(t)
+        if b >= m.count && b < 4 * m.count {
+            for x in m.outcomes(b, .None) { tally(mut out, x.1, p * x.0) }
+        } else { tally(mut out, b, p) }
+    }
+    out
+}
+
+fn tally(mut out: Vec<(f64, u64)>, b: u64, p: f64) {
+    for i in 0..out.len() { if out[i].1 == b { out[i].0 += p; return } }
+    out.push((p, b))
+}
+
+/// The pair that is best in a state.
+pub fn Maker.best_of(m: Maker, node: u64) -> Option<u64> {
+    if m.best[node] == NONE { .None } else { .Some(m.best[node].to_u64()) }
+}
+
+/// The number of the use that is best in a state (Python's `use` gives the use itself: `m.uses[n]`).
+pub fn Maker.use_at(m: Maker, node: u64) -> Option<u64> {
+    if m.best[node] == NONE { .None } else { .Some(m.pu[m.best[node].to_u64()].to_u64()) }
+}
+
+/// All that can be done in a state: (pair, number of the use).
+pub fn Maker.pairs_at(m: Maker, node: u64) -> Vec<(u64, u64)> {
+    [(r, m.pu[r].to_u64()) for r in m.first[node].to_u64()..m.first[node + 1].to_u64()]
+}
+
+/// How often each use happens on average.
+pub struct Visits {
+    /// (number of the use, how often)
+    pub times: Vec<(u64, f64)>
+    /// new bases, and the chance that none is needed
+    pub again: f64
+    pub own: f64
+}
+
+/// How often each use happens on average from here to the end, new bases included.
+pub fn Maker.visits(m: Maker, start: u64) -> Visits {
+    let w = Work {}
+    m.sub(m.best, mut w)
+    let one = m.run(w, start)
+    let again: f64 = 0.0
+    if one.1 > 0.000000001 && m.fresh.is_none() {       // else what comes after giving up is worked out on its own
+        let more = m.run(w, m.zero)
+        again = one.1 / std.f64.max(1.0 - more.1, 0.000000001)
+        for a in 0..m.nodes { one.0[a] += again * more.0[a] }
+    }
+    let place: Vec<u32> = Vec.filled(m.uses.len(), NONE)
+    let times: Vec<(u64, f64)> = []
+    for a in 0..m.nodes {
+        if m.best[a] == NONE || one.0[a] <= 0.0 { continue }
+        let r = m.best[a].to_u64()
+        let u = m.pu[r].to_u64()
+        if place[u] == NONE { place[u] = times.len().to_u32(); times.push((u, 0.0)) }
+        times[place[u].to_u64()].1 += one.0[a] / std.f64.max(1.0 - m.stay[r], 0.000000001)
+    }
+    Visits { times: move times, again, own: 1.0 - one.1 }
+}
+
+/// Sends one item on its way: (how often it is in each node, the chance that it is given up).
+fn Maker.run(m: Maker, w: Work, at: u64) -> (Vec<f64>, f64) {
+    let near = m.reached(w, [at])
+    let seen = Vec.filled<f64>(m.nodes, 0.0)
+    let x = Vec.filled<f64>(m.nodes, 0.0)
+    let y = Vec.filled<f64>(m.nodes, 0.0)
+    let back: f64 = 0.0
+    x[at] = 1.0
+    for _ in 0..6000 {
+        for a in near { y[a] = 0.0 }
+        y[m.again] = 0.0
+        for a in near {
+            let v = x[a]
+            if v == 0.0 { continue }
+            seen[a] += v
+            for t in w.first[a].to_u64()..w.first[a + 1].to_u64() { y[w.b[t].to_u64()] += w.p[t] * v }
+        }
+        back += y[m.again]
+        let left: f64 = 0.0
+        for a in near { left += y[a] }
+        std.mem.swap(mut x, mut y)
+        if left < 0.00001 { break }
+    }
+    (move seen, back)
+}

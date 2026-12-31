@@ -9,18 +9,18 @@ from PySide6.QtWidgets import (QAbstractItemView, QButtonGroup, QHBoxLayout, QHe
 import prices
 import reader
 
-GOLD, TEXT, DIM, UP, DOWN = "#f0c36d", "#efe6d6", "#a99f8e", "#8fc98a", "#e58a5b"
+BRIGHT, LIVE, TEXT, DIM, UP, DOWN = "#ffffff", "#e5283a", "#f1f1f3", "#9d9da6", "#8fc98a", "#ff858d"
 SHORT = {"divine": "div", "exalted": "ex", "chaos": "c"}
 RANGES = (("Session", None), ("24 hours", 86400), ("7 days", 7 * 86400), ("All", 0))
 STYLE = f"""
-QWidget {{ background: #14110f; color: {TEXT}; font-family: 'Segoe UI'; font-size: 14px; }}
+QWidget {{ background: #0c0c0e; color: {TEXT}; font-family: 'Segoe UI'; font-size: 14px; }}
 QLabel#dim {{ color: {DIM}; }}
-QPushButton {{ background: #1c1814; border: 1px solid #504430; border-radius: 4px; padding: 5px 12px; }}
-QPushButton:hover {{ border-color: {GOLD}; }}
-QPushButton:checked {{ background: #5c441c; border-color: {GOLD}; color: #fff1cf; }}
-QTableWidget {{ border: 1px solid #3a3124; gridline-color: transparent; background: #181411; }}
+QPushButton {{ background: #18181c; border: 1px solid #62161f; border-radius: 4px; padding: 5px 12px; }}
+QPushButton:hover {{ border-color: {LIVE}; }}
+QPushButton:checked {{ background: #6c121d; border-color: {LIVE}; color: #ffffff; }}
+QTableWidget {{ border: 1px solid #62161f; gridline-color: transparent; background: #111114; }}
 QTableWidget::item {{ padding: 3px 8px; }}
-QHeaderView::section {{ background: #1c1814; color: {DIM}; border: 0; padding: 5px 8px; }}
+QHeaderView::section {{ background: #18181c; color: {DIM}; border: 0; padding: 5px 8px; }}
 """
 
 
@@ -75,7 +75,7 @@ class Chart(QWidget):
         for i in range(4):
             v = low + (high - low) * i / 3
             y = spot(t0, v).y()
-            p.setPen(QPen(QColor("#2b241b"), 1))
+            p.setPen(QPen(QColor("#2c1216"), 1))
             p.drawLine(QPointF(box.left(), y), QPointF(box.right(), y))
             p.setPen(QColor(DIM))
             p.drawText(QRectF(0, y - 9, 50, 18), Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, prices.show(v))
@@ -93,8 +93,8 @@ class Chart(QWidget):
         area = QPainterPath(path)
         area.lineTo(box.bottomRight())
         area.lineTo(box.bottomLeft())
-        p.fillPath(area, QBrush(QColor(240, 195, 109, 28)))
-        p.setPen(QPen(QColor(GOLD), 2))
+        p.fillPath(area, QBrush(QColor(229, 40, 58, 34)))
+        p.setPen(QPen(QColor(LIVE), 2))
         p.drawPath(path)
         if self.at is not None and box.left() <= self.at <= box.right():
             t = t0 + (self.at - box.left()) / box.width() * (t1 - t0)
@@ -103,12 +103,12 @@ class Chart(QWidget):
             p.setPen(QPen(QColor(DIM), 1, Qt.PenStyle.DotLine))
             p.drawLine(QPointF(c.x(), box.top()), QPointF(c.x(), box.bottom()))
             p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(QColor(GOLD))
+            p.setBrush(QColor(LIVE))
             p.drawEllipse(c, 4, 4)
             text = f"{prices.show(v)} {SHORT[self.unit]} · {time.strftime('%d %b %H:%M', time.localtime(t))}"
             wide = QFontMetricsF(small).horizontalAdvance(text) + 16
             tip = QRectF(min(max(c.x() - wide / 2, box.left()), box.right() - wide), box.top(), wide, 22)
-            p.setBrush(QColor("#2a2016"))
+            p.setBrush(QColor("#1a0d10"))
             p.drawRoundedRect(tip, 4, 4)
             p.setPen(QColor(TEXT))
             p.drawText(tip, Qt.AlignmentFlag.AlignCenter, text)
@@ -245,7 +245,7 @@ class TrackerWindow(QMainWindow):
                     f"<span style='color:{color};font-size:28px;font-weight:600'>{text}</span> <span style='color:{DIM}'>{short}</span>")
 
         total, gain = tr.total(league) * rate, tr.gain(league) * rate
-        self.total.setText(big("All tracked tabs", prices.show(total) if ready else "–", GOLD))
+        self.total.setText(big("All tracked tabs", prices.show(total) if ready else "–", BRIGHT))
         since = time.strftime("%d %b %H:%M", time.localtime(d["since"])) if d["since"] else ""
         self.gain.setText(big(f"This session{', since ' + since if since else ''}", signed(gain) if ready else "–",
                               UP if gain > 0 else DOWN if gain < 0 else TEXT))
@@ -258,10 +258,10 @@ class TrackerWindow(QMainWindow):
         if abs(moved) < total / 5000:       # rounding, not a change
             moved = 0
         self.moved.setText(f"{signed(moved)} {short} in this view, price changes included" if len(line) > 1 else "")
-        fill(self.tabs, [[(tab, TEXT), (prices.show(v * rate) if ready else "–", GOLD), (ago(when, now), DIM)]
+        fill(self.tabs, [[(tab, TEXT), (prices.show(v * rate) if ready else "–", BRIGHT), (ago(when, now), DIM)]
                          for tab, v, when in tr.tabs(league)])
         fill(self.all, [[(n, TEXT), (str(c), TEXT),
-                         (prices.show(v * rate) if v is not None and ready else "no price", DIM if v is None else GOLD),
+                         (prices.show(v * rate) if v is not None and ready else "no price", DIM if v is None else BRIGHT),
                          (", ".join(tabs), DIM)] for n, c, v, tabs in tr.everything(league)])
         fill(self.items, [[(n, TEXT), (f"{c:+d}".replace("-", "−"), UP if c > 0 else DOWN),
                            (signed(v * rate) if v is not None and ready else "no price", DIM if v is None else UP if v > 0 else DOWN)]

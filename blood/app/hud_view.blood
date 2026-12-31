@@ -1,0 +1,359 @@
+/// The windows over the game, drawn. k: points for one pixel of the screen, 1 where Windows enlarges nothing.
+///
+/// `ui` mixes half-transparent colours that lie on each other in one window in linear light, where they come out brighter
+/// than in Python; over the game they look the same. So what lies on a panel has its mixed colour already.
+namespace app.hud
+
+/// The name under which `app.icons` has to know the picture of the soul core (data/core.png).
+pub const CORE_PICTURE: str = "Atziri's Soul Core"
+
+pub fn back() -> ui.Color { ui.Color.from_rgb(0x0b0b0du32, 0.933) }
+pub fn missing_blue() -> ui.Color { ui.Color.from_rgb(0x7fc4ffu32, 1.0) }
+
+pub fn Ink.color(i: Ink) -> ui.Color {
+    match i { .Bright => app.look.bright(), .Text => app.look.text(), .Dim => app.look.dim(), .Live => app.look.live(), .Warn => app.look.warn(), .Missing => missing_blue() }
+}
+
+/// The pictures a window needs, for `app.icons.give`.
+pub fn Hud.pictures(h: Hud, p: Pane) -> Vec<str> {
+    let out: Vec<str> = []
+    match p {
+        .Aside => match h.vault { .Some(v) => { for r in v.rows { if !r.name.is_empty() { out.push(r.name.clone()) } } }, .None => out.push(CORE_PICTURE.clone()) }
+        .Items => { if h.items is .Some(f) { out = f.pictures() } }
+        _ => ()
+    }
+    out
+}
+
+/// Draws one of the windows. say: turns what was clicked into a message of the program.
+pub fn draw<M>(h: Hud, p: Pane, k: f64, pics: app.icons.Shown, say: fn(Msg) -> M, mut v: ui.View<M>) {
+    match p {
+        .Stash => { if h.stash is .Some(s) { s.draw(h.under, k, mut v) } }
+        .Bar => { if h.bar is .Some(b) { b.draw(k, say, mut v) } }
+        .Stashes => { if h.button is .Some(b) { b.draw(k, say, mut v) } }
+        .Aside => match h.vault {
+            .Some(r) => r.draw(k, pics, mut v)
+            .None => { if h.core is .Some(c) { c.draw(k, pics.get(CORE_PICTURE), mut v) } }
+        }
+        .Map => { if h.map is .Some(m) { m.draw(k, mut v) } }
+        .Items => { if h.items is .Some(f) { f.draw(k, pics, mut v) } }
+    }
+}
+
+/// Letters of so many pixels.
+pub fn letters(px: f64, k: f64, bold: bool = false, align: ui.TextAlign = .Left) -> ui.Font { app.look.face((letter(px) * k).to_f32(), bold, align) }
+
+/// Opens a place in the window, which has to be a stack, for one thing to be put there; `v.end` closes it. In points.
+pub fn at<M>(mut v: ui.View<M>, name: str, ix: u64, x: f64, y: f64, w: f64, h: f64) -> ui.Group {
+    v.open_stack_at(name, ix, ui.Box { w: .Fixed((x + w).to_f32()), h: .Fixed((y + h).to_f32()), pad: ui.Insets { left: x.to_f32(), top: y.to_f32() } })
+}
+
+/// A text in the middle of a dark tag: a text itself has no ground in `ui`.
+pub fn tag<M>(mut v: ui.View<M>, name: str, ix: u64, r: eyes.Rect, words: str, ground: ui.StyleId, st: ui.StyleId) {
+    let g = at(mut v, name, ix, r.x, r.y, r.w, r.h)
+    v.col("g", ui.Box { h: .Fill, justify: .Center, style: ground }) { mut v => v.text_box("t", words, .Fill, .Hug, st) }
+    v.end(move g)
+}
+
+/// A text in the middle of a box of its own.
+priv fn words_at<M>(mut v: ui.View<M>, name: str, ix: u64, r: eyes.Rect, words: str, st: ui.StyleId) {
+    let g = at(mut v, name, ix, r.x, r.y, r.w, r.h)
+    v.text_box("t", words, .Fixed(r.w.to_f32()), .Fixed(r.h.to_f32()), st)
+    v.end(move g)
+}
+
+/// The text, or as much of it as there is room for, and "…".
+pub fn cut<M>(mut v: ui.View<M>, words: str, font: ui.Font, room: f32) -> str {
+    if v.measure_text(words, font) <= room { return "$words" }
+    let ends: Vec<u64> = [0]
+    for i in 1..=words.len() { if words.floor_char_boundary(i) == i { ends.push(i) } }
+    let low: u64 = 0
+    let high = ends.len() - 1
+    while low < high {
+        let mid = (low + high + 1) / 2
+        if v.measure_text("${words[0..ends[mid]]}…", font) <= room { low = mid } else { high = mid - 1 }
+    }
+    if low == 0 { "" } else { "${words[0..ends[low]]}…" }
+}
+
+/// The dark panel under a list, framed in red. r: how round.
+priv fn panel<M>(mut v: ui.View<M>, r: f64) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(back()), border: .Some(app.look.blood()), border_w: 1.0, radius: r.to_f32() })
+}
+
+// ---------- the stash ----------
+pub fn Stash.draw<M>(p: Stash, under: [u64], k: f64, mut v: ui.View<M>) {
+    let s = p.s * k
+    v.stack("stash", ui.Box.fill()) { mut v =>
+        // every size of letters needs a style of its own, and there are only a few
+        let styles: Vec<(f64, bool, ui.StyleId)> = []
+        let dark = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x080709u32, 0.804)), radius: (3.0 * s).to_f32() })
+        let blue = v.style(ui.Style { border: .Some(ui.Color.from_rgb(0x7fc4ffu32, 0.314)), border_w: 1.0, radius: (4.0 * s).to_f32() })
+        for l in p.labels {
+            if under.find_index({ i => i == l.slot }).is_some() { continue }
+            let (x, y, w, h) = (l.at.x * k, l.at.y * k, l.at.w * k, l.at.h * k)
+            let box = if l.missing {
+                let g = at(mut v, "miss", l.slot, x + 2.0 * s, y + 2.0 * s, w - 4.0 * s, h - 4.0 * s)
+                v.rect("f", ui.Box { h: .Fill, style: blue })
+                v.end(move g)
+                eyes.Rect { x: x + 5.0 * s, y: y + h - 25.0 * s, w: w - 10.0 * s, h: 21.0 * s }
+            } else { eyes.Rect { x: x + 3.0 * s, y: y + h - 24.0 * s, w: w - 6.0 * s, h: 21.0 * s } }
+            if l.text.is_empty() { continue }
+            // smaller letters where the number is long
+            let px = letter(19.0 * p.s)
+            while px > 8.0 && v.measure_text(l.text, app.look.face((px * k).to_f32(), true, .Center)) > (box.w - 2.0 * k).to_f32() { px -= 1.0 }
+            let st = match styles.find_index({ t => t.0 == px && t.1 == l.missing }) {
+                .Some(i) => styles[i].2
+                .None => {
+                    let made = v.style(ui.Style { font: app.look.face((px * k).to_f32(), true, .Center), color: .Some(if l.missing { missing_blue() } else { app.look.bright() }), text_trim: .Cap })
+                    styles.push((px, l.missing, made))
+                    made
+                }
+            }
+            if l.missing { words_at(mut v, "none", l.slot, box, l.text, st) } else { tag(mut v, "worth", l.slot, box, l.text, dark, st) }
+        }
+        let beside = p.panel * k + 14.0 * s
+        if p.list is .Some(t) { 
+            let g = at(mut v, "tabs", 0, beside, 150.0 * s, 330.0 * s, t.high(s))
+            t.draw(s, k, mut v)
+            v.end(move g)
+         }
+        if !p.item.is_empty() {
+            let foot = p.at.h.to_f64() * k - 20.0 * s
+            let frame = panel(mut v, 6.0 * s)
+            v.col("item", ui.Box { w: .Fixed((beside + 400.0 * s).to_f32()), h: .Fixed(foot.to_f32()), justify: .End, pad: ui.Insets { left: beside.to_f32() } }) { mut v =>
+                v.col("box", ui.Box { gap: (5.0 * s).to_f32(), pad: ui.Insets { left: (16.0 * s).to_f32(), top: (12.0 * s).to_f32(), right: (16.0 * s).to_f32(), bottom: (13.0 * s).to_f32() }, style: frame }) { mut v =>
+                    for i in 0..p.item.len() {
+                        let l = p.item[i]
+                        let st = v.style(ui.Style { font: letters(l.px * p.s, k, l.bold), color: .Some(l.ink.color()) })
+                        v.row_ix(i, ui.Box { }) { mut v => v.text_box("t", l.text, .Fill, .Hug, st) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn Tabs.draw<M>(t: Tabs, s: f64, k: f64, mut v: ui.View<M>) {
+    let frame = panel(mut v, 6.0 * s)
+    let lit = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x4e1018u32, 1.0)), radius: (4.0 * s).to_f32() })
+    let line = v.style(ui.Style { bg: .Some(app.look.tile_edge()) })
+    let scale = s / k
+    v.col("list", ui.Box { h: .Fill, style: frame, pad: ui.Insets { left: (7.0 * s).to_f32(), top: (4.0 * s).to_f32(), right: (7.0 * s).to_f32() } }) { mut v =>
+        two(mut v, "head", 0, 38.0 * s, 9.0 * s, "All stash tabs", app.shop.short(t.unit), letters(18.0 * scale, k, true), app.look.bright(), app.look.dim(), ui.StyleId.none())
+        v.spacer("gap", .Fill, .Fixed((4.0 * s).to_f32()))
+        for i in 0..t.rows.len() {
+            let r = t.rows[i]
+            let font = letters(if r.worth.is_some() { 17.0 * scale } else { 15.0 * scale }, k, r.open)
+            let (ink, worth) = if r.worth.is_some() { (app.look.text(), app.look.bright()) } else { (app.look.dim(), app.look.dim()) }
+            two(mut v, "row", i, 29.0 * s, 9.0 * s, r.tab, r.worth ?? "not opened yet", font, ink, worth, if r.open { lit } else { ui.StyleId.none() })
+        }
+        v.col("line", ui.Box { h: .Fixed((6.0 * s).to_f32()), justify: .End, pad: ui.Insets.xy((9.0 * s).to_f32(), 0.0) }) { mut v => v.rect("l", ui.Box { h: .Fixed(1.0), style: line }) }
+        two(mut v, "all", 0, 42.0 * s, 9.0 * s, "Total", "${t.total} ${app.shop.short(t.unit)}", letters(22.0 * scale, k, true), app.look.text(), app.look.bright(), ui.StyleId.none())
+    }
+}
+
+/// A line with a text at both ends.
+priv fn two<M>(mut v: ui.View<M>, name: str, ix: u64, high: f64, edge: f64, left: str, right: str, font: ui.Font, ink: ui.Color, worth: ui.Color, under: ui.StyleId) {
+    let a = v.style(ui.Style { font, color: .Some(ink) })
+    let b = v.style(ui.Style { font, color: .Some(worth) })
+    v.row_at(name, ix, ui.Box { h: .Fixed(high.to_f32()), align: .Center, pad: ui.Insets.xy(edge.to_f32(), 0.0), style: under }) { mut v =>
+        v.text_box("l", left, .Fill, .Hug, a)
+        v.text_box("r", right, .Hug, .Hug, b)
+    }
+}
+
+// ---------- the line under it ----------
+pub fn Bar.draw<M>(b: Bar, k: f64, say: fn(Msg) -> M, mut v: ui.View<M>) {
+    let s = b.s * k
+    let (w, h) = (b.at.w.to_f64() * k, b.at.h.to_f64() * k)
+    let frame = panel(mut v, 5.0 * s)
+    v.stack("bar", ui.Box { h: .Fill, style: frame }) { mut v =>
+        // right: the menu, and the three units before it
+        let x = w - 34.0 * s
+        let dots = v.style(ui.Style { font: letters(17.0 * b.s, k, false, .Center), color: .Some(app.look.text()), hover_color: .Some(app.look.bright()), hover_bg: .Some(app.look.hot()), radius: (4.0 * s).to_f32(), pad: ui.Insets.all(0.0) })
+        let g = at(mut v, "menu", 0, x + 3.0 * s, 4.0 * s, 28.0 * s, h - 8.0 * s)
+        v.button_box("b", "⋯", .Fixed((28.0 * s).to_f32()), .Fixed((h - 8.0 * s).to_f32()), dots, say(.Menu))
+        v.end(move g)
+        let names = ["Chaos", "Exalted", "Divine"]
+        for i in 0..3u64 {
+            x -= 92.0 * s
+            let unit = trade.UNITS[2 - i]
+            let on = unit == b.unit
+            let st = v.style(ui.Style {
+                font: letters(17.0 * b.s, k, on, .Center), color: .Some(if on { app.look.bright() } else { app.look.text() }), pad: ui.Insets.all(0.0)
+                bg: .Some(if on { app.look.pressed() } else { app.look.tile() }), hover_bg: .Some(if on { app.look.pressed() } else { app.look.hot() })
+                border: .Some(if on { app.look.live() } else { app.look.tile_edge() }), hover_border: .Some(app.look.live()), border_w: 1.0, radius: (4.0 * s).to_f32()
+            })
+            let g = at(mut v, "unit", i, x, 4.0 * s, 88.0 * s, h - 8.0 * s)
+            v.button_box("b", names[i], .Fixed((88.0 * s).to_f32()), .Fixed((h - 8.0 * s).to_f32()), st, say(.Unit { unit: "$unit" }))
+            v.end(move g)
+        }
+        // left: the total, and what there is to say with the room that is left
+        let small = letters(18.0 * b.s, k)
+        let large = letters(26.0 * b.s, k, true)
+        let room = x - 10.0 * s - 14.0 * s
+        let short = app.shop.short(b.unit)
+        let coin = if b.unit == "divine" { app.look.bright() } else if b.unit == "exalted" { app.look.text() } else { app.look.soft() }
+        let dim = v.style(ui.Style { font: small, color: .Some(app.look.dim()) })
+        let unit = v.style(ui.Style { font: small, color: .Some(coin) })
+        let much = v.style(ui.Style { font: large, color: .Some(app.look.bright()) })
+        let sum = v.style(ui.Style { font: large, color: .Some(if b.warn { app.look.warn() } else { app.look.bright() }) })
+        let title = if b.overall.is_some() { "This tab" } else { "Total" }
+        let used = v.measure_text(title, small).to_f64() + v.measure_text(b.total, large).to_f64() + v.measure_text(short, small).to_f64() + 31.0 * s
+        if b.overall is .Some(all) { used += v.measure_text("All tabs", small).to_f64() + v.measure_text(all, large).to_f64() + v.measure_text(short, small).to_f64() + 31.0 * s }
+        let font = letters(17.0 * b.s, k)
+        let line = cut(mut v, b.line, font, std.f64.max(0.0, room - used - 1.0).to_f32())
+        let last = v.style(ui.Style { font, color: .Some(b.ink.color()) })
+        let g = at(mut v, "words", 0, 14.0 * s, 0.0, room + 10.0 * s, h)
+        v.row("r", ui.Box { h: .Fill, align: .Center }) { mut v =>
+            part(mut v, "a", title, dim, 8.0 * s)
+            part(mut v, "b", b.total, sum, 5.0 * s)
+            part(mut v, "c", short, unit, 18.0 * s)
+            if b.overall is .Some(all) {
+                part(mut v, "d", "All tabs", dim, 8.0 * s)
+                part(mut v, "e", all, much, 5.0 * s)
+                part(mut v, "f", short, unit, 18.0 * s)
+            }
+            if !line.is_empty() { v.text_box("line", line, .Hug, .Hug, last) }
+        }
+        v.end(move g)
+    }
+}
+
+priv fn part<M>(mut v: ui.View<M>, key: str, words: str, st: ui.StyleId, gap: f64) {
+    v.text_box(key, words, .Hug, .Hug, st)
+    v.spacer("$key-", .Fixed(gap.to_f32()), .Fixed(1.0))
+}
+
+// ---------- the round button beside the X ----------
+pub fn Button.draw<M>(b: Button, k: f64, say: fn(Msg) -> M, mut v: ui.View<M>) {
+    let d = std.num.min(b.at.w, b.at.h).to_f64() * k
+    let st = v.style(ui.Style {
+        font: letters(d * 0.58 / k, k, true, .Center), color: .Some(app.look.bright()), corners: .Circle, pad: ui.Insets.all(0.0), text_trim: .Cap
+        bg: .Some(if b.on { app.look.pressed() } else { ui.Color.from_rgb(0x101013u32, 1.0) }), hover_bg: .Some(if b.on { app.look.pressed() } else { app.look.hot() })
+        border: .Some(if b.on { app.look.live() } else { app.look.blood() }), hover_border: .Some(app.look.live()), border_w: (d * 0.07).to_f32()
+    })
+    v.col("round", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v => v.button_box("b", "$", .Fixed((d * 0.95).to_f32()), .Fixed((d * 0.95).to_f32()), st, say(.Stashes)) }
+}
+
+// ---------- the soul core ----------
+priv const TURN: f64 = 6.283185307179586
+
+pub fn Core.draw<M>(c: Core, k: f64, picture: Option<ui.ImageId>, mut v: ui.View<M>) {
+    let d = c.at.w.to_f64() * k
+    let color = if c.full { app.look.good() } else { app.look.live() }
+    let under = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x0b0b0du32, 0.902)), corners: .Circle })
+    v.stack("core", ui.Box { w: .Fixed(d.to_f32()), h: .Fixed(d.to_f32()), style: under }) { mut v =>
+        v.canvas("ring", ui.Size.new(d.to_f32(), d.to_f32())) { mut g, _t =>          // one piece for each crystal, with a gap between them
+            let thick = d * 0.072
+            let piece = TURN / eyes.PER_RUN.to_f64()
+            let gap = TURN / 30.0
+            for i in 0..eyes.PER_RUN {
+                let from_ = -TURN / 4.0 + i.to_f64() * piece + gap / 2.0           // from the top, clockwise
+                let ink = if i.to_i64() < c.filled { color } else { ui.Color.from_rgb(0x2f2f31u32, 1.0) }
+                g.arc(ui.canvas.Pt.new((d / 2.0).to_f32(), (d / 2.0).to_f32()), (d / 2.0 - thick * 0.9).to_f32(), from_.to_f32(), (from_ + piece - gap).to_f32(), ui.canvas.StrokeStyle { width: thick.to_f32(), ink })
+            }
+        }
+        if picture is .Some(id) {
+            let dark = v.style(ui.Style { opacity: if c.tries > 0 { 1.0 } else { 0.12 } })
+            let g = at(mut v, "pic", 0, d * 0.13, d * 0.11, d * 0.74, d * 0.74)
+            v.image_styled("i", ui.Size.new((d * 0.74).to_f32(), (d * 0.74).to_f32()), id, dark)
+            v.end(move g)
+        }
+        // the number, with a dark edge so that it can be read on the core: `ui` has no outlines, so it lies on copies of itself
+        let font = ui.Font.aligned((d * 0.46).to_f32(), ui.FACE_BOLD, .Center)
+        let edge = v.style(ui.Style { font, color: .Some(ui.Color.from_rgb(0x060608u32, 0.922)), text_trim: .Cap })
+        let ink = v.style(ui.Style { font, color: .Some(if c.full { color } else if c.tries > 0 { app.look.bright() } else { app.look.soft() }), text_trim: .Cap })
+        let words = "${c.tries}"
+        let at = eyes.Rect { x: 0.1 * d, y: d * 0.669 - 0.25 * d, w: 0.8 * d, h: 0.5 * d }
+        for i in 0..12u64 {
+            let a = TURN * i.to_f64() / 12.0
+            words_at(mut v, "edge", i, eyes.Rect { x: at.x + std.f64.cos(a) * d * 0.042, y: at.y + std.f64.sin(a) * d * 0.042, w: at.w, h: at.h }, words, edge)
+        }
+        words_at(mut v, "runs", 0, at, words, ink)
+    }
+}
+
+// ---------- the Reliquary Vaults ----------
+pub fn Vault.draw<M>(p: Vault, k: f64, pics: app.icons.Shown, mut v: ui.View<M>) {
+    let s = p.s * k
+    let frame = panel(mut v, 6.0 * s)
+    let price = letters(20.0 * p.s, k, true)
+    let name = letters(18.0 * p.s, k, true)
+    let note = letters(14.0 * p.s, k)
+    let price_st = v.style(ui.Style { font: price, color: .Some(app.look.bright()) })
+    let name_st = v.style(ui.Style { font: name, color: .Some(app.look.text()) })
+    let note_st = v.style(ui.Style { font: note, color: .Some(app.look.dim()) })
+    v.col("vaults", ui.Box { h: .Fill, gap: (4.0 * s).to_f32() }) { mut v =>
+        for i in 0..p.rows.len() {
+            let r = p.rows[i]
+            v.row_ix(i, ui.Box { h: .Fixed((58.0 * s).to_f32()), align: .Center, style: frame, pad: ui.Insets { left: (8.0 * s).to_f32(), right: (14.0 * s).to_f32() } }) { mut v =>
+                v.col("pic", ui.Box { w: .Fixed((60.0 * s).to_f32()), h: .Fixed((50.0 * s).to_f32()) }) { mut v => if pics.get(r.name) is .Some(id) { v.image("i", ui.Size.new((50.0 * s).to_f32(), (50.0 * s).to_f32()), id) } }
+                let room = (468.0 - 82.0 - 12.0) * s - v.measure_text(r.price, price).to_f64()
+                let title = cut(mut v, if r.name.is_empty() { "Reliquary Vault" } else { r.name }, name, room.to_f32())
+                let about = cut(mut v, r.note, note, room.to_f32())
+                v.col("words", ui.Box { }) { mut v =>
+                    v.text_box("name", title, .Fill, .Hug, name_st)
+                    v.text_box("note", about, .Fill, .Hug, note_st)
+                }
+                v.text_box("price", r.price, .Hug, .Hug, price_st)
+            }
+        }
+    }
+}
+
+// ---------- the campaign map ----------
+pub fn Sheet.draw<M>(p: Sheet, k: f64, mut v: ui.View<M>) {
+    let s = p.s * k
+    let (w, h) = (p.at.w.to_f64() * k, p.at.h.to_f64() * k)
+    v.stack("map", ui.Box.fill()) { mut v =>
+        if !p.rings.is_empty() {
+            v.canvas("rings", ui.Size.new(w.to_f32(), h.to_f32())) { mut c, _t =>
+                for g in p.rings {
+                    let at = ui.canvas.Pt.new((g.x * k).to_f32(), (g.y * k).to_f32())
+                    c.arc(at, (g.r * k).to_f32(), 0.0, TURN.to_f32(), ui.canvas.StrokeStyle { width: (6.0 * s).to_f32(), ink: ui.Color.from_rgb(0x000000u32, 0.745) })
+                    c.arc(at, (g.r * k).to_f32(), 0.0, TURN.to_f32(), ui.canvas.StrokeStyle { width: (3.0 * s).to_f32(), ink: app.look.live() })
+                }
+            }
+        }
+        let big = letters(20.0 * p.s, k, true)
+        let small = letters(16.0 * p.s, k)
+        let names: f64 = 0.0
+        let rests: f64 = 0.0
+        let wide = v.measure_text(p.title, big).to_f64()
+        for r in p.rows {
+            names = std.f64.max(names, v.measure_text(r.name, small).to_f64())
+            rests = std.f64.max(rests, v.measure_text("${r.reward} · ${r.area}", small).to_f64())
+        }
+        if !p.rows.is_empty() { wide = std.f64.max(wide, names + rests + 40.0 * s) }
+        for n in p.notes { wide = std.f64.max(wide, v.measure_text(n, small).to_f64()) }
+        wide += 33.0 * s
+        let tall = (46.0 + 25.0 * (p.rows.len() + p.notes.len()).to_f64() + 8.0) * s
+        let frame = panel(mut v, 6.0 * s)
+        let title = v.style(ui.Style { font: big, color: .Some(app.look.bright()) })
+        let dim = v.style(ui.Style { font: small, color: .Some(app.look.dim()) })
+        let text = v.style(ui.Style { font: small, color: .Some(app.look.text()) })
+        let line = ui.Box { h: .Fixed((25.0 * s).to_f32()), align: .Center }
+        let g = at(mut v, "list", 0, p.corner.0 * k - wide, p.corner.1 * k, wide, tall)
+        v.col("rows", ui.Box { h: .Fill, style: frame, pad: ui.Insets { left: (16.0 * s).to_f32(), top: (10.0 * s).to_f32() } }) { mut v =>
+            v.row("title", ui.Box { h: .Fixed((34.0 * s).to_f32()), align: .Start }) { mut v => v.text_box("t", p.title, .Hug, .Hug, title) }
+            for i in 0..p.rows.len() {
+                let r = p.rows[i]
+                let (mark, ink) = sign_of(r.state)
+                let st = v.style(ui.Style { font: small, color: .Some(ink) })
+                v.row_ix(i, line) { mut v =>
+                    v.text_box("s", mark, .Fixed((24.0 * s).to_f32()), .Hug, st)
+                    v.text_box("n", r.name, .Fixed((names + 16.0 * s).to_f32()), .Hug, if r.state == "done" { dim } else { text })
+                    v.text_box("r", "${r.reward} · ${r.area}", .Hug, .Hug, dim)
+                }
+            }
+            for i in 0..p.notes.len() { v.row_at("note", i, line) { mut v => v.text_box("t", p.notes[i], .Hug, .Hug, dim) } }
+        }
+        v.end(move g)
+    }
+}
+
+priv fn sign_of(state: str) -> (str, ui.Color) {
+    match state { "open" => ("○", app.look.live()), "one" => ("?", app.look.live()), "away" => ("–", app.look.warn()), "ask" => ("·", app.look.text()), _ => ("✓", app.look.dim()) }
+}

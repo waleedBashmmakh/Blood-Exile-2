@@ -1,0 +1,6 @@
+/// What only a person at the PC can try: see trial.blood. It has to be named in `workspace.blood` ("win/trial").
+Package {
+    name: "win.trial"
+    entry: "win.trial.main"
+    deps: [Dep { name: "win", allow_ffi: true }]
+}

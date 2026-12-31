@@ -1,0 +1,604 @@
+/// The cheat sheet: its pages and the player's marks. No windows here.
+///
+/// The facts belong to one version of the game, the advice (data/guide.txt) is written by hand. A page has one
+/// or more parts, and a part is a list of blocks: a row, or several rows shown as pictures or chips. Prices are
+/// filled in when it is shown, so they are always the latest: a row only names its `item`, and `{Item}` in a
+/// text stands for the item and its price (`items_in`). `Sheet.now` (here.blood) puts together what fits the
+/// place the player is in.
+namespace book
+
+pub const TABS: [str; 6] = ["Now", "Endgame", "Mechanics", "Trials", "Craft", "Character"]
+/// The groups of what the search finds.
+pub const GROUPS: [str; 5] = ["Items", "Bosses", "Modifiers", "Mechanics", "Gems and terms"]
+/// From best to worst; also the order a click goes through.
+pub const MARKS: [str; 4] = ["good", "fine", "careful", "deadly"]
+
+/// One thing to know. A boss is a row too (`Boss` in Python): then `rows` holds what the guide says about it.
+@derive(Eq, Show)
+pub struct Row {
+    pub title: str
+    pub text: str = ""
+    /// Its price stands on the right,
+    pub item: str = ""
+    /// for this many,
+    pub times: i64 = 1
+    /// or this does.
+    pub value: str = ""
+    /// A small coloured word: deadly, careful, good, new …
+    pub tag: str = ""
+    /// A heading.
+    pub head: bool = false
+    /// Leads to this page, or "page/part".
+    pub go: str = ""
+    /// A click copies this.
+    pub copy: str = ""
+    /// A click on the tag changes it for this modifier.
+    pub mark: str = ""
+    /// Filled in for the search: "page" or "page/part",
+    pub page: str = ""
+    /// with the heading above the row.
+    pub under: str = ""
+    /// One of `GROUPS`: where it stands when the search finds it.
+    pub kind: str = "Mechanics"
+    /// A drawn sign, for what has no picture.
+    pub sign: str = ""
+    /// The picture of another item than its own.
+    pub pic: str = ""
+    /// More items, as small pictures on the right.
+    pub pics: Vec<str> = []
+    /// What it says on a chip.
+    pub short: str = ""
+    /// A boss: where it is fought; its key: where that drops.
+    pub areas: str = ""
+    /// What one try takes: ways to pay, each a list of (how many, item).
+    pub need: Vec<Vec<(i64, str)>> = []
+    /// What to look out for, in a word or two.
+    pub warn: Vec<str> = []
+    /// Stands with others in the order of their prices.
+    pub priced: bool = false
+    /// A heading: only so many rows are seen until the player wants more.
+    pub few: u64 = 0
+    /// A boss: Key, Harder version, Fight, Drops.
+    pub rows: Vec<Row> = []
+}
+
+pub fn Row.is_boss(r: Row) -> bool { !r.rows.is_empty() }
+
+/// What the guide says about a boss under this title.
+pub fn Row.part(r: Row, title: str) -> Option<view Row> {
+    for i in 0..r.rows.len() { if r.rows[i].title == title { return .Some(r.rows[i]) } }
+    .None
+}
+
+/// The items a boss drops.
+pub fn Row.drops(r: Row) -> Vec<str> { match r.part("Drops") { .Some(d) => [n.name.clone() for n in items_in(d.text)], .None => [] } }
+
+/// How a block shows its rows. Python has a class for each: Row (only one), Pics (items where the look says more
+/// than the name: pictures with prices, the dearest first), Chips, Topics (pages to go to, as large chips with
+/// pictures) and Card (all about one boss).
+@derive(Copy, Eq, Show) pub enum BlockKind { Row, Pics, Chips, Topics, Card }
+
+@derive(Eq, Show)
+pub struct Block { pub kind: BlockKind = .Row, pub rows: Vec<Row> }
+
+pub fn one(move r: Row) -> Block { Block { rows: [move r] } }
+
+pub fn heading(title: str) -> Block { one(Row { title: "$title", head: true }) }
+
+/// A part of a page; the player switches between them. A page without names for its parts has only one.
+pub struct Part {
+    pub title: str = ""
+    pub about: str = ""
+    pub areas: str = ""
+    pub blocks: Vec<Block> = []
+}
+
+pub struct Page {
+    pub id: str
+    /// Its tab. "-": it has no chip, only links and the search lead to it.
+    pub group: str
+    pub title: str
+    pub about: str = ""
+    /// The picture on its chip.
+    pub pic: str = ""
+    /// Opens by itself in areas that fit this pattern.
+    pub areas: str = ""
+    pub parts: Vec<Part> = []
+}
+
+/// Goes through all rows of the page, headings too (`Page.rows` in Python).
+pub fn Page.each(p: Page, see: |Row| -> ()) { for part in p.parts { for b in part.blocks { for r in b.rows { see(r) } } } }
+
+/// The row at this place. In two steps: the checker of 0.0.28 loses a view that goes deeper at once.
+pub fn Page.row(p: Page, part: u64, block: u64, row: u64) -> view Row from { p } { p.parts[part].row(block, row) }
+pub fn Part.row(p: Part, block: u64, row: u64) -> view Row from { p } { p.blocks[block].rows[row] }
+
+pub struct Sheet {
+    pub facts: Facts
+    /// modifier -> what the player thinks of it. After `next_mark` this is what the settings keep.
+    pub marks: Map<str, str>
+    pub pages: Map<str, Page>
+    pub order: Vec<str>
+    /// The texts for the stash's own search field, after the marks. The pages hold copies of them.
+    pub texts: Vec<Row>
+    /// Where the bosses are: their blocks in the first part of the page "bosses".
+    priv lairs: Vec<u64>
+    /// The patterns of `Page.areas` and `Part.areas`, ready to use: ("page" or "page/part", pattern),
+    priv areas: Vec<(str, Pattern)>
+    /// those of the bosses, and of what their keys drop from: (number of the boss, pattern).
+    priv fights: Vec<(u64, Pattern)>
+    priv keys: Vec<(u64, Pattern)>
+    /// Made by the first search (search.blood), dropped when a mark changes.
+    priv index: Option<Index>
+}
+
+/// Reads the facts and makes all pages. `data`: the folder with guide.txt, sheet.json.gz and
+/// bonuses.json; `marks`: what the player thinks of the modifiers, from the settings.
+pub fn Sheet.new(data: str, move marks: Map<str, str>) -> Sheet needs { std.sys.Fs } fails { std.sys.IoError, Unreadable } {
+    let path = std.path.join(data, "guide.txt")
+    let guide = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { path, kind } => { fail std.sys.IoError { path, kind } }
+        std.Malformed { at } => { fail Unreadable { file: path, why: "not UTF-8 at $at" } }
+    }
+    let s = Sheet { facts: facts(data)?, marks, pages: Map.new(), order: [], texts: search_texts(), lairs: [], areas: [], fights: [], keys: [], index: .None }
+    let more = bonuses(data)?
+    s.write_texts()
+    s.read(guide, more)?
+    s.find_bosses()?
+    s.settle()?
+    s
+}
+
+// ---------- the pages ----------
+/// What a line with ! belongs to.
+@derive(Copy) priv enum Last { Page, Part, Row }
+
+priv fn Sheet.read(mut s: Sheet, guide: str, bonuses: [Bonus]) fails { Unreadable } {
+    let open: Option<Page> = .None
+    let last = Last.Page
+    let n: u64 = 0
+    for full in guide.lines() {
+        n += 1
+        let line = std.text.trim_end(full)
+        if line.is_empty() || line.starts_with("//") { continue }
+        let rest = std.text.trim(line[1..line.len()].clone())
+        if line.starts_with("#") && !line.starts_with("## ") {
+            s.keep(move open)
+            let c = cells(rest)
+            if c.len() < 3 { fail wrong(n, "a page needs an id, a tab and a title") }
+            open = .Some(Page { id: c[0].clone(), group: c[1].clone(), title: c[2].clone(), about: cell(c, 3), pic: cell(c, 4), parts: [Part {}] })
+            last = .Page
+            continue
+        }
+        let .Some(page) = std.mem.take(mut open) else { fail wrong(n, "there is no page yet") }
+        let part = page.parts.len() - 1
+        if line.starts_with("## ") {
+            page.parts[part].blocks.push(heading(line[3..line.len()].clone()))
+            last = .Row
+        } else if line.starts_with("*") {
+            let c = cells(rest)
+            if page.parts[part].title.is_empty() { page.parts.clear() }
+            page.parts.push(Part { title: cell(c, 0), about: cell(c, 1) })
+            last = .Part
+        } else if line.starts_with("!") {
+            match last {
+                .Page => page.areas = move rest
+                .Part => page.parts[part].areas = move rest
+                .Row => {
+                    let b = page.parts[part].blocks.len() - 1
+                    page.parts[part].blocks[b].rows[0].areas = move rest
+                }
+            }
+        } else if line.starts_with("=") || line.starts_with("+") || line.starts_with("~") {
+            let name = before(rest, " ")
+            let made = made_rows(s, name, without(without(rest, name), " "), bonuses)?
+            let .Some(rows) = made else { fail wrong(n, "nothing makes \"$name\"") }
+            for r in mut rows {
+                if kind_of(name) is .Some(kind) { r.kind = move kind }
+                if r.sign.is_empty() { r.sign = sign_of(name) }
+            }
+            if name == "pool" { for b in move kinds(move rows) { page.parts[part].blocks.push(move b) } }
+            else if line.starts_with("=") { for r in move rows { page.parts[part].blocks.push(one(move r)) } }
+            else { page.parts[part].blocks.push(Block { kind: if line.starts_with("+") { .Pics } else { .Chips }, rows }) }
+        } else if line.starts_with("-") {
+            page.parts[part].blocks.push(one(read_row(rest)))
+            last = .Row
+        } else {
+            page.parts[part].blocks.push(one(Row { title: "", text: line }))
+        }
+        open = .Some(move page)
+    }
+    s.keep(move open)
+}
+
+priv fn wrong(line: u64, why: str) -> Unreadable { Unreadable { file: "guide.txt", why: "line $line: $why" } }
+
+/// The cells of a line, between the |.
+priv fn cells(line: str) -> Vec<str> { [std.text.trim(p) for p in line.split("|")] }
+
+priv fn cell(cells: [str], at: u64) -> str { if at < cells.len { cells[at].clone() } else { "" } }
+
+/// Puts a page that was read to the others.
+priv fn Sheet.keep(mut s: Sheet, move page: Option<Page>) {
+    let .Some(p) = move page else { return }
+    s.order.push(p.id.clone())
+    s.pages.insert(p.id.clone(), move p)
+}
+
+/// The group in which the search shows what a line `= name` made, if not "Mechanics".
+priv fn kind_of(name: str) -> Option<str> {
+    match name {
+        "items" | "bones" => .Some("Items")
+        "waystone" | "tablets" | "chaos" | "sekhemas" | "pool" => .Some("Modifiers")
+        "words" | "gems" | "keystones" | "atlas" | "instil" => .Some("Gems and terms")
+        _ => .None
+    }
+}
+
+priv fn sign_of(name: str) -> str {
+    match name {
+        "waystone" => "warn", "words" => "book", "gems" => "gem", "keystones" | "atlas" | "instil" => "node", "troops" => "person", "bonuses" => "plus", "penalty" => "shield"
+        _ => ""
+    }
+}
+
+/// The kinds of base as chips: those that come in several versions under the name they share.
+priv fn kinds(move rows: Vec<Row>) -> Vec<Block> {
+    let names: Vec<str> = []
+    for r in rows {
+        let name = before(r.title, " · ")
+        if !names.contains(name) { names.push(move name) }
+    }
+    let few: Vec<Row> = []
+    let more: Vec<Block> = []
+    for name in names {
+        let group: Vec<Row> = [r.clone() for r in rows if before(r.title, " · ") == name]
+        if group.len() > 2 {
+            more.push(heading(name))
+            more.push(Block { kind: .Chips, rows: group })
+            continue
+        }
+        let alone = group.len() == 1
+        for r in move group {
+            let kind = without(without(r.title, name), " · ")
+            r.short = if alone || kind.is_empty() { name.clone() } else { move kind }
+            few.push(move r)
+        }
+    }
+    let out: Vec<Block> = [Block { kind: .Chips, rows: few }]
+    for b in move more { out.push(move b) }
+    out
+}
+
+/// Each heading "name · where" on the first part of the page "bosses" becomes one boss with the rows under it; so
+/// does each row after the other headings.
+priv fn Sheet.find_bosses(mut s: Sheet) fails { Unreadable } {
+    let was: Vec<Block> = []
+    s.pages.for_each_mut { id, mut p => if id == "bosses" { was = std.mem.take(mut p.parts[0].blocks) } }
+    let out: Vec<Block> = []
+    let inside = false                          // the last one in `out` is a boss that takes the rows that come
+    for b in move was {
+        for r in move b.rows {
+            if r.head {
+                let name = before(r.title, " · ")
+                inside = name.len() < r.title.len()
+                out.push(one(if inside { Row { title: name.clone(), text: without(without(r.title, name), " · "), kind: "Bosses", sign: "skull", areas: r.areas.clone() } } else { move r }))
+            } else if inside {
+                let at = out.len() - 1
+                if out[at].rows[0].warn.is_empty() { out[at].rows[0].warn = r.warn.clone() }
+                out[at].rows[0].rows.push(move r)
+            } else {
+                let rows: Vec<Row> = []
+                if !r.need.is_empty() { rows.push(Row { title: "Key", need: r.need.clone() }) }
+                rows.push(Row { title: "Drops", text: r.text.clone() })
+                out.push(one(Row { title: r.title.clone(), text: s.place_named(r.areas)?, kind: "Bosses", sign: "skull", areas: r.areas.clone(), rows }))
+            }
+        }
+    }
+    let n: u64 = 0
+    let at: u64 = 0
+    for b in mut out {
+        at += 1
+        if !b.rows[0].is_boss() { continue }
+        s.lairs.push(at - 1)
+        let key: Option<Row> = match b.rows[0].part("Key") { .Some(k) => .Some(k.to_owned()), .None => .None }
+        if !b.rows[0].areas.is_empty() { s.fights.push((n, Pattern.new(b.rows[0].areas)?)) }
+        if key is .Some(k) {
+            if !k.areas.is_empty() { s.keys.push((n, Pattern.new(k.areas)?)) }
+            if !k.need.is_empty() { b.rows[0].pic = k.need[0][0].1.clone() }
+            b.rows[0].need = k.need.clone()
+        }
+        n += 1
+    }
+    let made: Option<Vec<Block>> = .Some(move out)
+    s.pages.for_each_mut { id, mut p => if id == "bosses" { p.parts[0].blocks = std.mem.take(mut made) ?? [] } }
+}
+
+/// The name of the first area that fits the pattern.
+priv fn Sheet.place_named(s: Sheet, areas: str) -> str fails { Unreadable } {
+    if areas.is_empty() { return "" }
+    let fit = Pattern.new(areas)?
+    let codes = s.facts.areas.keys_view()
+    for i in 0..codes.len { if fit.search(codes[i]) { return s.facts.areas.values_view()[i].name.clone() } }
+    ""
+}
+
+/// How many bosses the guide knows, and one of them, in its order (`Sheet.bosses` in Python).
+pub fn Sheet.boss_count(s: Sheet) -> u64 { s.lairs.len() }
+pub fn Sheet.boss(s: Sheet, n: u64) -> view Row from { s } {
+    let i = s.pages.keys_view().find_index({ k => k == "bosses" }) ?? 0
+    let pages = s.pages.values_view()
+    pages[i].row(0, s.lairs[n], 0)
+}
+
+/// Tells the rows where they are, and makes the patterns of the pages ready.
+priv fn Sheet.settle(mut s: Sheet) fails { Unreadable } {
+    let places: Map<str, (str, str)> = Map.new()            // of the texts, which stand on several pages: Python's are the same rows, so the last place counts
+    let areas: Vec<(str, str)> = []
+    s.pages.for_each_mut { id, mut p =>
+        if !p.areas.is_empty() { areas.push((id.clone(), p.areas.clone())) }
+        let k: u64 = 0
+        for part in mut p.parts {
+            let here = if k == 0 { id.clone() } else { "$id/${part.title}" }
+            if !part.areas.is_empty() { areas.push(("$id/${part.title}", part.areas.clone())) }
+            let title = part.title.clone()
+            let under = ""
+            for b in mut part.blocks {
+                for r in mut b.rows {
+                    if r.head { under = r.title.clone() }
+                    r.page = here.clone()
+                    r.under = if r.head { "" } else if under.is_empty() { title.clone() } else { under.clone() }
+                    if r.sign == "find" { places.insert(r.title.clone(), (here.clone(), r.under.clone())) }
+                }
+            }
+            k += 1
+        }
+    }
+    for a in areas { s.areas.push((a.0.clone(), Pattern.new(a.1)?)) }
+    for r in mut s.texts { if places.get_view(r.title) is .Some(at) { r.page = at.0.clone(); r.under = at.1.clone() } }
+    s.spread_texts()
+}
+
+/// `title | text | right side`, see the top of guide.txt.
+priv fn read_row(rest: str) -> Row {
+    let parts = cells(rest)
+    let row = Row { title: parts[0].clone(), text: cell(parts, 1).replace("\\n", "\n") }
+    for piece in cell(parts, 2).split(";") {
+        let word = std.text.trim(piece)
+        let key = before(word, "=")
+        let val = without(without(word, key), "=")
+        match key {
+            "go" => { row.go = move val }
+            "copy" => { row.copy = move val }
+            "tag" => { row.tag = move val }
+            "item" => { row.item = move val }
+            "warn" => { row.warn = [std.text.trim(w) for w in val.split(",")] }
+            "need" => { row.need = [[amount_of(x) for x in way.split("+")] for way in val.split("/")] }
+            _ => { if !word.is_empty() { row.value = move word } }
+        }
+    }
+    let found = items_in(row.title)
+    if found.len() == 1 && found[0].start == 0 && found[0].end == row.title.len() {
+        row.item = found[0].name.clone()
+        row.title = found[0].name.clone()
+    }
+    row
+}
+
+/// "5 Call of the Shadows" or only the name, for one.
+priv fn amount_of(text: str) -> (i64, str) {
+    let words = std.text.trim(text)
+    let end: u64 = 0
+    while end < words.len() && words.byte(end) >= '0' && words.byte(end) <= '9' { end += 1 }
+    (std.num.parse_i64(words[0..end].clone()) ?? 1, std.text.trim(words[end..words.len()].clone()))
+}
+
+/// `{Divine Orb}` in a text: the item, and where it starts and ends, with its braces, in bytes.
+@derive(Eq, Show)
+pub struct Named { pub name: str, pub start: u64, pub end: u64 }
+
+/// Every item a text names, in order (`ITEM.finditer`).
+pub fn items_in(text: str) -> Vec<Named> {
+    let out: Vec<Named> = []
+    let open: Option<u64> = .None
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b == '{' {
+            open = .Some(i)
+        } else if b == '}' {
+            if open is .Some(at) {
+                if i > at + 1 { out.push(Named { name: text[at + 1..i].clone(), start: at, end: i + 1 }) }
+            }
+            open = .None
+        }
+    }
+    out
+}
+
+/// The page of this name, or None. "league/Troops" is the page league too: see `part`. `pool:` and a number: the
+/// modifiers of one kind of base. A copy: look into `pages` to only read.
+pub fn Sheet.page(s: Sheet, name: str) -> Option<Page> {
+    if name.starts_with("pool:") {
+        let i = std.num.parse_u64(name[5..name.len()].clone()) ?? std.u64.MAX
+        return if i < s.facts.affixes.groups.len() { .Some(s.pool(i)) } else { .None }
+    }
+    match s.pages.get_view(before(name, "/")) { .Some(p) => .Some(p.to_owned()), .None => .None }
+}
+
+/// The number of the part that is meant by "league/Troops".
+pub fn Sheet.part(s: Sheet, name: str) -> u64 {
+    let id = before(name, "/")
+    let want = without(without(name, id), "/")
+    if want.is_empty() { return 0 }
+    if s.pages.get_view(id) is .Some(p) { for k in 0..p.parts.len() { if p.parts[k].title == want { return k } } }
+    0
+}
+
+/// The ids of the pages on a tab.
+pub fn Sheet.topics(s: Sheet, tab: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for id in s.order { if s.pages.get_view(id) is .Some(p) && p.group == tab { out.push(id.clone()) } }
+    out
+}
+
+// ---------- what the player thinks of a modifier ----------
+/// good, fine, careful or deadly. A mark in the settings that is none of these counts as no mark.
+pub fn Sheet.mark(s: Sheet, mod: str) -> str {
+    if s.marks.get_view(mod) is .Some(m) {
+        if any(MARKS, m) { return m.to_owned() }
+    }
+    danger(mod)
+}
+
+/// A click on a modifier: gives it the next mark, on every page, in `marks` and in the search texts, and returns it.
+pub fn Sheet.next_mark(mut s: Sheet, mod: str) -> str {
+    let now: str = MARKS[(place_of(s.mark(mod)) + 1) % MARKS.len()].clone()
+    s.marks.insert(mod.clone(), now.clone())
+    s.pages.for_each_mut { _, mut p =>
+        for part in mut p.parts { for b in mut part.blocks { for r in mut b.rows { if r.mark == mod { r.tag = now.clone() } } } }
+    }
+    s.write_texts()
+    s.spread_texts()
+    s.index = .None
+    now
+}
+
+/// How bad a mark is: its place in `MARKS`.
+pub fn place_of(mark: str) -> u64 {
+    for i in 0..MARKS.len() {
+        if MARKS[i] == mark { return i }
+    }
+    1
+}
+
+priv fn any(these: [str], one: str) -> bool {
+    for t in these { if t == one { return true } }
+    false
+}
+
+/// How the modifiers of a waystone feel to most characters; a click on the sheet changes one.
+priv fn danger(mod: str) -> str {
+    match mod {
+        "MapPlayerMaximumResists" | "MapMonstersElementalPenetration" | "MapMonsterCritIncrease" => "deadly"
+        "MapMonsterDamageAsChaos" | "MapMonsterSpeedIncrease" | "MapPlayerRecoveryRate" | "MapMonsterDamageAsFire" | "MapMonsterDamageAsCold" | "MapMonsterDamageAsLightning"
+            | "MapMonsterDamageIncrease" | "MapMonsterElementAilmentChance" | "MapPlayerCooldownRecovery" => "careful"
+        _ => "fine"
+    }
+}
+
+// ---------- texts for the stash's own search ----------
+/// (name, on a chip, the text or the marks it leaves out, what it is good for)
+priv fn searches() -> Vec<(str, str, str, str)> {
+    [
+        ("Waystones without deadly modifiers", "Waystones: none deadly", "deadly", "Those you marked deadly are left dark."),
+        ("Waystones without deadly or careful ones", "Waystones: only easy", "deadly careful", "Only the easy ones light up."),
+        ("Waystones you can still add to", "Waystones to finish", "\"rarity: (normal|magic)\" \"waystone\"", "Normal and Magic."),
+        ("Tier 14 to 16 Waystones", "Tier 14 to 16", "\"tier 1[4-6]\"", ""),
+        ("Tablets", "Tablets", "\"class: tablet\"", ""),
+        ("Items with an open desecrated modifier", "To reveal at the Well", "\"desecrated (prefix|suffix)\"", "Take them to the Well of Souls."),
+        ("Gear of item level 82 and up", "Item level 82+", "\"item level: 8[2-9]\"", "Good to craft on: every tier can come."),
+        ("Movement speed boots", "Fast boots", "\"[23]\\d% increased movement\"", "20% or more."),
+        ("Any chaos resistance", "Chaos resistance", "\"to chaos res\"", ""),
+        ("Fractured items", "Fractured", "\"fractured\"", ""),
+    ]
+}
+
+priv fn search_texts() -> Vec<Row> { [Row { title: x.0.clone(), text: x.3.clone(), short: x.1.clone(), sign: "find" } for x in searches()] }
+
+/// The search texts for the stash, after the player's marks.
+priv fn Sheet.write_texts(mut s: Sheet) {
+    let all = searches()
+    for i in 0..all.len() {
+        let make = all[i].2.clone()
+        let copy = if make.starts_with("\"") { move make } else { stash_search(s, make.split(" ")) }
+        s.texts[i].text = if copy.is_empty() { "No modifier is marked like that." } else if all[i].3.is_empty() { copy.clone() } else { "$copy\n${all[i].3}" }
+        s.texts[i].copy = move copy
+    }
+}
+
+/// The copies of the texts on the pages say the same.
+priv fn Sheet.spread_texts(mut s: Sheet) {
+    let texts = s.texts.clone()
+    s.pages.for_each_mut { _, mut p =>
+        for part in mut p.parts { for b in mut part.blocks { for r in mut b.rows {
+            if r.sign == "find" { for t in texts { if t.title == r.title { r = t.clone() } } }
+        } } }
+    }
+}
+
+/// Text for the game's stash search that hides waystones with modifiers marked like this. Empty if there
+/// are none; `room`: the game takes no more letters.
+pub fn stash_search(sheet: Sheet, marks: [str] = ["deadly"], room: u64 = 250) -> str {
+    let mods: Vec<(u64, str)> = [(place_of(sheet.mark(w.mod)), w.mod.clone()) for w in sheet.facts.waystone]
+    mods.sort_by { a, b => b.0.cmp(a.0) }
+    let pick: Vec<str> = []
+    let long: u64 = 3
+    for m in mods {
+        let word = search_word(m.1)
+        if !word.is_empty() && any(marks, MARKS[m.0]) && long + word.len() + 1 <= room {
+            long += word.len() + 1
+            pick.push(move word)
+        }
+    }
+    if pick.is_empty() { "" } else { "\"!${std.text.join(pick, "|")}\"" }
+}
+
+/// Words that only this modifier has on a waystone.
+priv fn search_word(mod: str) -> str {
+    match mod {
+        "MapPlayerMaximumResists" => "maximum player"
+        "MapMonstersElementalPenetration" => "penetrates"
+        "MapMonsterCritIncrease" => "critical hit chance"
+        "MapMonsterDamageAsChaos" => "extra chaos"
+        "MapMonsterSpeedIncrease" => "cast and movement"
+        "MapPlayerRecoveryRate" => "recovery rate of"
+        "MapMonsterDamageAsFire" => "extra fire"
+        "MapMonsterDamageAsCold" => "extra cold"
+        "MapMonsterDamageAsLightning" => "extra lightning"
+        "MapMonsterDamageIncrease" => "increased monster damage"
+        "MapMonsterLifeIncrease" => "more monster life"
+        "MapMonsterElementalResistances" => "monster elemental resist"
+        "MapMonsterPoisoning" => "to poison"
+        "MapMonsterBleeding" => "inflict bleeding"
+        "MapMonsterStunAilmentThreshold" => "ailment threshold"
+        "MapMonsterArmourBreak" => "break armour"
+        "MapMonsterAccuracy" => "accuracy"
+        "MapMonsterStunBuildup" => "stun buildup"
+        "MapMonsterElementAilmentChance" => "ailment application"
+        "MapSpreadBurningGround" => "ignited ground"
+        "MapSpreadChilledGround" => "chilled ground"
+        "MapSpreadShockedGround" => "shocked ground"
+        "MapPlayerFlaskChargeGain" => "flask charges"
+        "MapPlayerCooldownRecovery" => "cooldown recovery"
+        "MapMonstersBaseSelfCriticalMultiplier" => "extra damage from crit"
+        "MapMonstersCurseEffectOnSelf" => "effect of curses"
+        _ => ""
+    }
+}
+
+// ---------- prices ----------
+/// Everything with a price, the dearest first. `divine` is `Book.divine`.
+pub fn worth_rows(sheet: Sheet, divine: Map<str, f64>) -> Vec<Row> {
+    let names = divine.keys_view()
+    let prices = divine.values_view()
+    let order: Vec<u64> = [i for i in 0..names.len()]
+    order.sort_by { a, b => compare(prices[b], prices[a]) }
+    let rows: Vec<Row> = []
+    for i in order {
+        let n = names[i]
+        let text = if gone(n) { "No longer drops" }
+            else if sheet.facts.items.get_view(n) is .Some(item) { item.text.clone() }
+            else if sheet.facts.gems.contains(n) { "Lineage Support" }
+            else if n.contains("Key") { "Vault key" } else { "" }
+        rows.push(Row { title: n.clone(), text, item: n.clone(), kind: "Items", priced: true })
+    }
+    rows
+}
+
+/// Still traded, but the 1.0.0 patch notes say they can't be found any more.
+pub fn gone(item: str) -> bool {
+    match item {
+        "Omen of Chaotic Rarity" | "Omen of Chaotic Quantity" | "Omen of Chaotic Monsters" | "Omen of Chaotic Effectiveness" => true
+        _ => false
+    }
+}

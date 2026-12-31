@@ -1,0 +1,450 @@
+/// Finds the symbols on the campaign map and says which permanent bonuses are still missing (mapreader.py).
+///
+/// The game draws a symbol in full colour while its bonus can still be taken, and grey and crossed out once it is yours.
+/// The symbols always have the same size, so they are searched for as they are.
+///
+/// Its `find` is eyes.mapreader.find here, because spot.py has a function of that name too.
+namespace eyes
+
+priv const WORK: u64 = 720              // the picture is searched at this height
+priv const SCALE: f64 = 0.28            // size of a symbol there, compared with its picture in the game files
+priv const MATCH: f64 = 0.88            // how well a symbol has to match
+// the same symbols without the plus
+priv const PLAIN: [str; 6] = ["Boss", "BossDone", "RareMonster", "RareMonsterDone", "QuestionMark", "QuestionMarkDone"]
+
+/// One bonus of the campaign, as data/bonuses.json has it.
+@derive(std.Json, Eq, Show)
+pub struct Bonus {
+    pub name: str,
+    pub area: str,
+    pub reward: str,
+    pub symbol: Option<str>,        // .None: the map does not show it
+    pub zone: Option<str>,          // the name of its area in the game's log
+}
+
+/// The pictures of one kind of symbol: while the bonus is there, and once it is taken.
+@derive(std.Json, Eq, Show)
+pub struct Symbol { pub open: Vec<str>, pub done: Vec<str> }
+
+/// data/bonuses.json. Everything stands in the order of the file.
+pub struct Table {
+    pub symbols: Vec<(str, Symbol)>,
+    pub marks: Vec<(str, u64)>,             // pictures that are on the map of one act only
+    pub acts: Vec<(u64, Vec<Bonus>)>,
+    priv none: Vec<Bonus> = [],
+}
+
+/// The table of the bonuses. data: the folder with bonuses.json.
+pub fn table(data: str) -> Table needs { std.sys.Fs } fails { std.sys.IoError, BadData } {
+    let raw = std.sys.Fs.read("$data/bonuses.json")?
+    try { _table(raw)? } catch { _ => { fail BadData { what: "bonuses.json" } } }
+}
+
+priv fn _table(raw: [u8]) -> Table fails { std.json.Bad } {
+    let t = Table { symbols: [], marks: [], acts: [] }
+    let p = std.json.Pull.new(raw)
+    p.enter_object()?
+    while p.next_field_key()? is .Some(k) {
+        let part = std.text.from_utf8_lossy(k)
+        p.enter_object()?
+        while p.next_field_key()? is .Some(f) {
+            let name = std.text.from_utf8_lossy(f)
+            match part {
+                "symbols" => { t.symbols.push((name, p.decode<Symbol>()?)) }
+                "marks" => { t.marks.push((name, p.decode<u64>()?)) }
+                "acts" => { t.acts.push((std.num.parse_u64(name) ?? 0, p.decode<Vec<Bonus>>()?)) }
+                _ => p.skip_value()?
+            }
+        }
+    }
+    t
+}
+
+/// The bonuses of an act, table()["acts"][act] in Python. Empty for an act that is not there.
+pub fn Table.bonuses(t: Table, act: u64) -> [Bonus] {
+    for i in 0..t.acts.len() { if t.acts[i].0 == act { return t.acts[i].1.view_of() } }
+    t.none.view_of()
+}
+
+/// Which kind a picture belongs to, and whether it shows a bonus that is still there.
+priv fn Table.state(t: Table, name: str) -> Option<(u64, bool)> {
+    for i in 0..t.symbols.len() {
+        if t.symbols[i].1.done.contains(name) { return .Some((i, false)) }
+        if t.symbols[i].1.open.contains(name) { return .Some((i, true)) }
+    }
+    .None
+}
+
+/// One symbol on the map, in pixels of the picture. r: how far around the middle it reaches.
+@derive(Eq, Show)
+pub struct Mark { pub kind: str, pub open: bool, pub x: f64, pub y: f64, pub r: f64 }
+
+/// What the open campaign map shows. act: .None if it is not known (yet).
+@derive(Eq, Show)
+pub struct Found { pub act: Option<u64>, pub marks: Vec<Mark> }
+
+/// The pictures of the symbols, 108 x 108 with an opacity, as they lie in data/mapicons.npz.
+priv struct MapIcons { names: Vec<str>, side: u64, icons: Vec<u8> }
+
+priv fn _map_icons(raw: [u8]) -> MapIcons fails { BadData } {
+    let z = _npz(raw)?
+    let names = _texts(z.find({ a => a.name == "names" }) ?? { fail BadData { what: "mapicons.npz has no names" } })
+    let icons = _take(mut z, "icons", "|u1")?
+    if icons.shape.len() != 4 || icons.shape[0] != names.len() || icons.shape[1] != icons.shape[2] || icons.shape[3] != 4 {
+        fail BadData { what: "mapicons.npz has another shape" }
+    }
+    let side = icons.shape[1]
+    MapIcons { names, side, icons: std.mem.take(mut icons.bytes) }
+}
+
+/// A symbol at one size: its brightness less the mean, where it counts, and its corner relative to its middle.
+priv struct Sign { w: u64, h: u64, stride: u64, t: Vec<f32>, mask: Vec<f32>, n: f64, power: f64, cx: f64, cy: f64 }
+
+/// A touch of blur, so half a pixel more or less does not matter.
+@overflow(wrap)
+priv fn _soft(a: [f32], w: u64, h: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled(w * h, 0.0)
+    let to = out.view_of_mut()
+    let row: Vec<f32> = Vec.filled(w + 2, 0.0)
+    for y in 0..h {
+        let above = a[(if y == 0 { 0 } else { y - 1 }) * w..(if y == 0 { 0 } else { y - 1 }) * w + w]
+        let here = a[y * w..y * w + w]
+        let below = a[std.num.min(y + 1, h - 1) * w..std.num.min(y + 1, h - 1) * w + w]
+        for x in 0..w { row[x + 1] = above[x] + here[x] * 2.0 + below[x] }
+        row[0] = row[1]
+        row[w + 1] = row[w]
+        for x in 0..w { to[y * w + x] = (row[x] + row[x + 1] * 2.0 + row[x + 2]) / 16.0 }
+    }
+    out
+}
+
+priv fn _sign(z: MapIcons, name: str, k: f64) -> Option<Sign> {
+    let i = z.names.find_index({ n => n == name }) ?? { return .None }
+    let n = _round(136.0 * k).to_u64()
+    let bytes = z.side * z.side * 4
+    let a = _resize_rgba(z.icons.view_of()[i * bytes..(i + 1) * bytes], z.side, z.side, n, n, .Lanczos)
+    let (x0, y0, x1, y1) = (n, n, 0u64, 0u64)
+    for y in 0..n {
+        for x in 0..n {
+            if a[(y * n + x) * 4 + 3] > 128 {
+                x0 = std.num.min(x0, x)
+                y0 = std.num.min(y0, y)
+                x1 = std.num.max(x1, x + 1)
+                y1 = std.num.max(y1, y + 1)
+            }
+        }
+    }
+    if x1 == 0 { return .None }
+    let (w, h) = (x1 - x0, y1 - y0)
+    let plain: Vec<f32> = Vec.with_capacity(w * h)
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let j = (y * n + x) * 4
+            plain.push(_bright(a[j], a[j + 1], a[j + 2]))
+        }
+    }
+    let soft = _soft(plain, w, h)
+    let stride = std.num.max(_eights(w), _eights(h))
+    let (t, mask): (Vec<f32>, Vec<f32>) = (Vec.filled(stride * stride, 0.0), Vec.filled(stride * stride, 0.0))
+    let (count, sum) = (0.0f64, 0.0f64)
+    for y in 0..h {
+        for x in 0..w {
+            if a[((y + y0) * n + x + x0) * 4 + 3] > 216 {
+                mask[y * stride + x] = 1.0
+                count += 1.0
+                sum += soft[y * w + x].to_f64()
+            }
+        }
+    }
+    let power: f64 = 0.0
+    for y in 0..h {
+        for x in 0..w {
+            if mask[y * stride + x] > 0.0 {
+                let v = soft[y * w + x].to_f64() - sum / count
+                t[y * stride + x] = v.to_f32()
+                power += v * v
+            }
+        }
+    }
+    .Some(Sign { w, h, stride, t, mask, n: count, power, cx: x0.to_f64() - n.to_f64() / 2.0, cy: y0.to_f64() - n.to_f64() / 2.0 })
+}
+
+/// The picture of the game at the height it is searched at, with room for the search.
+priv struct Sheet {
+    zoom: f64,
+    w: u64, h: u64, stride: u64,
+    grid: Grid,
+    plain: Spectrum, squares: Spectrum,         // both transforms of the picture, columns too
+    t: Spectrum, mask: Spectrum,                // of the symbol; the answers come back in them, and in the third
+    third: Spectrum, spare: Spectrum,
+    sum: Pair, square: Pair, like: Pair,        // eight columns of each answer
+    a: Vec<f32>, b: Vec<f32>, c: Vec<f32>, d: Vec<f32>,
+}
+
+/// A place where a symbol may be: how well it matches, its middle, and how bright it is (1: as in the game's files).
+@derive(Copy)
+priv struct Spot { score: f64, x: f64, y: f64, strength: f64, name: u64 }
+
+priv fn _sheet(rgb: Picture) -> Sheet {
+    let zoom = rgb.height.to_f64() / WORK.to_f64()
+    let (w, h, ch) = (_round(rgb.width.to_f64() / zoom).to_u64(), WORK, rgb.order.size())
+    let small = if rgb.stride == rgb.width * ch { _resize(rgb.bytes, rgb.width, rgb.height, ch, w, h, .Lanczos, .None) } else {
+        let whole: Vec<u8> = Vec.with_capacity(rgb.width * rgb.height * ch)
+        for y in 0..rgb.height { whole.push_bytes(rgb.bytes[y * rgb.stride..y * rgb.stride + rgb.width * ch]) }
+        _resize(whole, rgb.width, rgb.height, ch, w, h, .Lanczos, .None)
+    }
+    let g = _soft(luma(Picture { width: w, height: h, stride: w * ch, order: rgb.order, bytes: small.view_of() }).data, w, h)
+    let stride = _eights(w)
+    let grid = grid_new(_smooth(w), _smooth(h))
+    let (a, b): (Vec<f32>, Vec<f32>) = (Vec.filled(stride * h, 0.0), Vec.filled(stride * h, 0.0))
+    for y in 0..h {
+        for x in 0..w {
+            let v = g[y * w + x] - MIDDLE       // as with the beacons: changes nothing but the errors
+            a[y * stride + x] = v
+            b[y * stride + x] = v * v
+        }
+    }
+    let (plain, squares) = (spectrum_new(grid), spectrum_new(grid))
+    _rows_in(mut grid, a, b, stride, h, mut plain, mut squares)
+    for k in 0..grid.blocks {
+        _column_kept(mut grid, k * grid.high * 8, 1.0, mut plain)
+        _column_kept(mut grid, k * grid.high * 8, 1.0, mut squares)
+    }
+    Sheet {
+        zoom, w, h, stride, plain, squares,
+        t: spectrum_new(grid), mask: spectrum_new(grid), third: spectrum_new(grid), spare: spectrum_new(grid),
+        sum: _pair(grid), square: _pair(grid), like: _pair(grid),
+        a, b, c: Vec.filled(stride * h, 0.0), d: Vec.filled(stride * h, 0.0), grid,
+    }
+}
+
+/// Transforms eight columns where they are, times k.
+@overflow(wrap)
+priv fn _column_kept(mut g: Grid, start: u64, k: f32, mut s: Spectrum) {
+    let first = _column(g.down, s, start, mut g.ar, mut g.ai, mut g.br, mut g.bi)
+    let much = std.simd.f32x8.splat(k)
+    for y in 0..g.h {
+        let (re, im) = if first { (_at(g.ar, y), _at(g.ai, y)) } else { (_at(g.br, y), _at(g.bi, y)) }
+        std.simd.f32x8.store_slice(re * much, mut s.re, start + y * 8)
+        std.simd.f32x8.store_slice(im * much, mut s.im, start + y * 8)
+    }
+}
+
+/// Eight columns of the picture times the same of a symbol turned round, which finds the symbol in the picture.
+@inline
+@overflow(wrap)
+priv fn _against(whole: Spectrum, look: Spectrum, start: u64, h: u64, mut to: Pair) {
+    let (ar, ai) = (whole.re.view_of()[start..start + h * 8], whole.im.view_of()[start..start + h * 8])
+    let (br, bi) = (look.re.view_of()[start..start + h * 8], look.im.view_of()[start..start + h * 8])
+    for y in 0..h {
+        let (a, b, c, d) = (_at(ar, y), _at(ai, y), _at(br, y), _at(bi, y))
+        _put(std.simd.f32x8.fma(a, c, b * d), mut to.re, y)
+        _put(std.simd.f32x8.fma(b, c, -(a * d)), mut to.im, y)
+    }
+}
+
+/// Where one symbol is, the best place first.
+@overflow(wrap)
+priv fn _match(mut p: Sheet, sign: Sign, name: u64) -> Vec<Spot> {
+    let found: Vec<Spot> = []
+    if sign.w > p.w || sign.h > p.h { return found }
+    _rows_in(mut p.grid, sign.t, sign.mask, sign.stride, sign.stride, mut p.t, mut p.mask)
+    let (tall, wide) = (p.h - sign.h + 1, p.w - sign.w + 1)         // where the symbol can lie
+    let kept = _eights(tall)
+    let unit = _unit(p.grid)
+    for k in 0..p.grid.blocks {
+        let start = k * p.grid.high * 8
+        _column_kept(mut p.grid, start, unit, mut p.t)
+        _column_kept(mut p.grid, start, unit, mut p.mask)
+        _against(p.plain, p.t, start, p.grid.h, mut p.like)
+        _against(p.plain, p.mask, start, p.grid.h, mut p.sum)
+        _against(p.squares, p.mask, start, p.grid.h, mut p.square)
+        _back(mut p.grid, p.like, start, kept, mut p.t)
+        _back(mut p.grid, p.sum, start, kept, mut p.mask)
+        _back(mut p.grid, p.square, start, kept, mut p.third)
+    }
+    _rows_out(mut p.grid, p.t, p.mask, mut p.a, mut p.b, p.stride, kept)
+    _rows_out(mut p.grid, p.third, p.spare, mut p.c, mut p.d, p.stride, kept)
+    // a: how alike, b: the sum under the symbol, c: the sum of the squares
+    let (share, least, power) = (std.simd.f32x8.splat((1.0 / sign.n).to_f32()), std.simd.f32x8.splat((sign.n * 36.0).to_f32()), std.simd.f32x8.splat(sign.power.to_f32()))
+    let i: u64 = 0
+    while i < p.stride * kept {
+        let sum = std.simd.f32x8.load_slice(p.b, i)
+        let spread = std.simd.f32x8.max(std.simd.f32x8.load_slice(p.c, i) - sum * sum * share, least)
+        std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(p.a, i) / std.simd.f32x8.sqrt(power * spread), mut p.d, i)
+        i += 8
+    }
+    for y in 0..tall {
+        for x in wide..p.stride { p.d[y * p.stride + x] = -1.0 }
+    }
+    while found.len() < 60 {
+        let (score, x, y) = _peak(p.d, p.stride, tall)
+        if score.to_f64() < MATCH { break }
+        found.push(Spot { score: score.to_f64(), x: x.to_f64() - sign.cx, y: y.to_f64() - sign.cy, strength: p.a[y * p.stride + x].to_f64() / sign.power, name })
+        _blot(mut p.d, p.stride, tall, x, y, 9)
+    }
+    found
+}
+
+/// Of symbols on the same spot only the best stays.
+priv fn _best(hits: [Spot], names: [str]) -> Vec<Spot> {
+    let sorted = hits.to_vec()
+    sorted.sort_by { (a: Spot, b: Spot) -> Ordering => _later(b, a, names) }
+    let kept: Vec<Spot> = []
+    for h in sorted {
+        if kept.all({ o => (h.x - o.x) * (h.x - o.x) + (h.y - o.y) * (h.y - o.y) > 100.0 }) { kept.push(h) }
+    }
+    kept
+}
+
+/// How Python orders two of them: by score, place, strength and name.
+priv fn _later(a: Spot, b: Spot, names: [str]) -> Ordering {
+    for (x, y) in [(a.score, b.score), (a.x, b.x), (a.y, b.y), (a.strength, b.strength)] {
+        if x < y { return .Less }
+        if x > y { return .Greater }
+    }
+    if a.name >= names.len() || b.name >= names.len() { return .Equal }
+    names[a.name].cmp(names[b.name])
+}
+
+priv fn _total(hits: [Spot]) -> f64 {
+    let sum: f64 = 0.0
+    for h in _best(hits, []) { sum += h.score }
+    sum
+}
+
+/// rgb: the whole game picture. .None if it is not the campaign map, or when stop() says so. early gets the same before
+/// the act is known, which takes longest. What the search needs is made for it and given back after it: the map is
+/// opened seldom, and 40 MB would lie idle.
+pub fn eyes.mapreader.find(e: Eyes, rgb: Picture, stop: () -> bool, early: (Found) -> ()) -> Option<Found> {
+    if rgb.height < 100 || rgb.width < rgb.height / 4 { return .None }      // no window of a game
+    let z = _map_icons(e.symbols) catch { _ => { return .None } }           // Eyes.load() has read it once already
+    let p = _sheet(rgb)
+    // is this the map at all? it always shows some plain skulls or question marks
+    let k: f64 = 0.0
+    let hits: Vec<Spot> = []
+    for size in [SCALE, SCALE * 0.96, SCALE * 1.04] {
+        let got: Vec<Spot> = []
+        for n in ["Boss", "RareMonster", "BossDone"] {
+            if _sign(z, n, size) is .Some(sign) { for h in _match(mut p, sign, 0) { got.push(h) } }
+        }
+        if _total(got) > _total(hits) {
+            k = size
+            hits = got
+        }
+        if stop() { return .None }
+        if _best(hits, []).len() >= 3 { break }
+    }
+    if _best(hits, []).len() < 3 { return .None }
+    hits.clear()
+    // the plain ones, then those with a bonus
+    let names: Vec<str> = [n.clone() for n in PLAIN]
+    for i in 0..e.table.symbols.len() {
+        for n in e.table.symbols[i].1.open { names.push(n.clone()) }
+        for n in e.table.symbols[i].1.done { names.push(n.clone()) }
+    }
+    for i in 0..names.len() {
+        // the plus is small, so a symbol with one hardly beats the same symbol without
+        let extra = match e.table.state(names[i]) {
+            .None => 0.0,
+            .Some((_, still)) => if still { 0.035 } else { 0.02 },
+        }
+        if _sign(z, names[i], k) is .Some(sign) {
+            for h in _match(mut p, sign, i) { hits.push(Spot { score: h.score + extra, ..h }) }
+        }
+        if stop() { return .None }
+    }
+    let best = _best(hits, names)
+    let marks: Vec<Mark> = []
+    for h in best {
+        if e.table.state(names[h.name]) is .Some((kind, still)) {
+            marks.push(Mark { kind: e.table.symbols[kind].0.clone(), open: still && h.strength > 0.75, x: h.x * p.zoom, y: h.y * p.zoom, r: 17.0 * p.zoom })
+        }
+    }
+    marks.sort_by { (a: Mark, b: Mark) -> Ordering => _order(a.y, b.y, 0, 0, a.x, b.x) }
+    early(Found { act: .None, marks: marks.clone() })
+    let act: Option<u64> = .None
+    let sure: f64 = 0.0
+    for i in 0..e.table.marks.len() {
+        let name = e.table.marks[i].0
+        let top: f64 = 0.0
+        if e.table.state(name).is_some() {
+            for h in best { if names[h.name] == name { top = std.f64.max(top, h.score) } }
+        } else if sure > 0.0 {
+            continue
+        } else if _sign(z, name, k) is .Some(sign) {
+            for h in _match(mut p, sign, 0) { top = std.f64.max(top, h.score) }
+        }
+        if top > sure {
+            act = .Some(e.table.marks[i].1)
+            sure = top
+        }
+        if stop() { return .None }
+    }
+    .Some(Found { act, marks })
+}
+
+/// One line beside the map. state: "open" still to take, "done", "one" one of several that look alike, "away" not on the
+/// map yet, "ask" the map does not show it.
+@derive(Eq, Show)
+pub struct Row { pub state: str, pub name: str, pub area: str, pub reward: str }
+
+/// What to write beside the map.
+@derive(Eq, Show)
+pub struct Summary { pub title: str, pub rows: Vec<Row>, pub note: str }
+
+/// What to write beside the map. known: what the game's log settles, {name: "done", "open" or "away"}.
+pub fn summary(t: Table, got: Found, known: Map<str, str>) -> Summary {
+    let left = got.marks.count({ m => m.open })
+    let act = got.act ?? 0
+    if act == 0 {
+        return Summary { title: if left != 1 { "$left bonuses to take" } else { "1 bonus to take" }, rows: [], note: "Point at a circled symbol to see what it is" }
+    }
+    let rows: Vec<Row> = []
+    let note = ""
+    let bonuses = t.bonuses(act)
+    let kinds: Vec<Option<str>> = []
+    for b in bonuses { if !kinds.any({ k => k == b.symbol }) { kinds.push(b.symbol.clone()) } }
+    for kind in kinds {
+        let group: Vec<u64> = []
+        for i in 0..bonuses.len() { if bonuses[i].symbol == kind { group.push(i) } }
+        let settled: Vec<str> = [known.get(bonuses[i].name) ?? "" for i in group]           // "": the log does not tell
+        let states: Vec<str> = []
+        if kind is .Some(symbol) {
+            let open = got.marks.count({ m => m.kind == symbol && m.open }).to_i64()
+            let taken = got.marks.count({ m => m.kind == symbol && !m.open }).to_i64()
+            if group.len() > 1 && settled.any({ s => s != "" }) {
+                let still = open - settled.count({ s => s == "open" }).to_i64()
+                let done = taken - settled.count({ s => s == "done" }).to_i64()
+                let rest = settled.count({ s => s == "" }).to_i64()
+                let guess = if still >= rest { "open" } else if done >= rest { "done" } else { "one" }
+                for s in settled { states.push(if s != "" { s.clone() } else { guess.clone() }) }
+                if states.any({ s => s == "one" }) { note = "Bosses marked ? look alike: ${std.num.max(still, 0)} of them to take" }
+            } else {
+                let away = group.len().to_i64() - open - taken
+                let several: Vec<i64> = [open, taken, away]
+                let alone = several.count({ n => n != 0 }) == 1
+                let one = if open > 0 { "open" } else if taken > 0 { "done" } else { "away" }
+                for _ in group { states.push(if alone || group.len() == 1 { one.clone() } else { "one" }) }
+                if states.any({ s => s == "one" }) {
+                    let parts: Vec<str> = []
+                    if open > 0 { parts.push("$open to take") }
+                    if taken > 0 { parts.push("$taken done") }
+                    if away > 0 { parts.push("$away not on the map yet") }
+                    note = "Bosses that look alike: ${std.text.join(parts, ", ")}"
+                }
+            }
+        } else {
+            for s in settled { states.push(if s != "" { s.clone() } else { "ask" }) }
+        }
+        for i in 0..group.len() {
+            let b = bonuses[group[i]]
+            rows.push(Row { state: states[i].clone(), name: b.name.clone(), area: b.area.clone(), reward: b.reward.clone() })
+        }
+    }
+    let sorted: Vec<Row> = []
+    for state in ["open", "one", "away", "ask", "done"] {
+        for r in rows { if r.state == state { sorted.push(r.clone()) } }
+    }
+    Summary { title: "Act $act: $left to take on this map", rows: sorted, note }
+}

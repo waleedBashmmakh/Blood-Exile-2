@@ -1,0 +1,54 @@
+/// Just enough of the zip format for `uniques.zip` and an update: plain and deflated files, checked sums, no zip64.
+namespace trade
+
+/// What we were given is not what it should be. why: the sentence for the log.
+@derive(Eq, Show)
+pub struct Wrong { pub why: str }
+
+/// A file in the archive.
+priv struct Packed { name: str, method: u32, sum: u32, packed: u64, size: u64, at: u64 }
+
+priv fn le(d: [u8], at: u64, bytes: u64) -> u64 fails { Wrong } {
+    if at + bytes > d.len { fail Wrong { why: "the archive is cut off" } }
+    let out: u64 = 0
+    for i in 0..bytes { out = out | (d[at + i].to_u64() << (8 * i).to_u32()) }
+    out
+}
+
+priv fn files_in(d: [u8]) -> Vec<Packed> fails { Wrong } {
+    if d.len < 22 { fail Wrong { why: "no archive" } }
+    let end = d.len - 22
+    while le(d, end, 4)? != 0x0605_4b50 {
+        if end == 0 || d.len - end > 65_557 { fail Wrong { why: "no archive" } }
+        end -= 1
+    }
+    let out: Vec<Packed> = []
+    let at = le(d, end + 16, 4)?
+    for _ in 0..le(d, end + 10, 2)? {
+        if le(d, at, 4)? != 0x0201_4b50 { fail Wrong { why: "the archive is broken" } }
+        let long = le(d, at + 28, 2)?
+        if at + 46 + long > d.len { fail Wrong { why: "the archive is cut off" } }
+        let name = std.text.from_utf8_slice(d[at + 46..at + 46 + long]) catch { std.Malformed { .. } => fail Wrong { why: "the archive holds a bad name" } }
+        out.push(Packed { name, method: le(d, at + 10, 2)?.to_u32(), sum: le(d, at + 16, 4)?.to_u32(), packed: le(d, at + 20, 4)?, size: le(d, at + 24, 4)?, at: le(d, at + 42, 4)? })
+        at += 46 + long + le(d, at + 30, 2)? + le(d, at + 32, 2)?
+    }
+    out
+}
+
+/// The content of a file.
+priv fn unpacked(d: [u8], f: Packed) -> Vec<u8> fails { Wrong } {
+    if le(d, f.at, 4)? != 0x0403_4b50 { fail Wrong { why: "the archive is broken" } }
+    let from = f.at + 30 + le(d, f.at + 26, 2)? + le(d, f.at + 28, 2)?
+    if from + f.packed > d.len { fail Wrong { why: "the archive is cut off" } }
+    let raw = d[from..from + f.packed]
+    let out = if f.method == 0 { raw.to_vec() } else if f.method == 8 {
+        std.compress.deflate.inflate_raw(raw, f.size) catch { _ => fail Wrong { why: "the archive is broken" } }
+    } else { fail Wrong { why: "the archive is packed in a way we do not know" } }
+    if out.len() != f.size || std.hash.crc32(out) != f.sum { fail Wrong { why: "the archive is damaged" } }
+    out
+}
+
+priv fn file_in(d: [u8], name: str) -> Vec<u8> fails { Wrong } {
+    for f in files_in(d)? { if f.name == name { return unpacked(d, f)? } }
+    fail Wrong { why: "no $name in the archive" }
+}

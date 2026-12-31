@@ -1,0 +1,85 @@
+/// The page's address, its files, and what it may do.
+namespace temple
+
+pub const SCHEME_NAME: str = "temple"
+/// The same address as in the Python version, so the page finds what it saved there.
+pub const HOME: str = "temple://solver/"
+pub const ADDRESS: str = "temple://solver/index.html"
+priv const SHOT: str = "__shot.png"
+/// The page talks to nobody but its own files, whatever is written in it.
+priv const POLICY: str = "default-src 'self' blob: data:; script-src 'self' blob:; style-src 'self' 'unsafe-inline'; object-src 'none'; frame-src 'none'; form-action 'none'; base-uri 'none'"
+
+/// The kinds of files the page may have.
+pub fn type_of(path: str) -> Option<str> {
+    for t in [(".mjs", "text/javascript"), (".js", "text/javascript"), (".html", "text/html"), (".css", "text/css"), (".svg", "image/svg+xml"), (".webp", "image/webp"), (".png", "image/png")] {
+        if path.ends_with(t.0) { return .Some(t.1.clone()) }
+    }
+    .None
+}
+
+/// The file an address means, as a path inside the page's folder, or None if it is not one of ours. The names of the
+/// page's files are plain, so everything that could lead elsewhere is refused instead of being worked out: `..`, `%`,
+/// a drive, a backslash.
+pub fn path_of(uri: str) -> Option<str> {
+    if !uri.starts_with(HOME) { return .None }
+    let end = HOME.len()
+    while end < uri.len() && uri.byte(end) != '?' && uri.byte(end) != '#' { end += 1 }
+    let path = uri[HOME.len()..end].clone()
+    if path.is_empty() { return .Some("index.html") }
+    let last: u8 = '/'
+    for c in std.bytes.of_str(path) {
+        let plain = c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_' || c == '.' || c == '/'
+        // no empty name and none that begins with a dot
+        if !plain || last == '/' && (c == '/' || c == '.') { return .None }
+        last = c
+    }
+    if last == '/' || last == '.' { .None } else { .Some(move path) }
+}
+
+/// Where the page may go: its own scheme, and what it makes itself.
+pub fn is_ours(uri: str) -> bool { uri.starts_with("temple:") || uri.starts_with("blob:") || uri.starts_with("data:") }
+
+/// Runs before the bridge: its lines come to us instead of the console, and the ways out that no request filter sees
+/// are taken away. The bridge itself stays as it is for the Python version.
+priv const DOOR: str = r#"(() => {
+  for (const n of ['RTCPeerConnection', 'webkitRTCPeerConnection', 'RTCDataChannel', 'WebTransport', 'WebSocket', 'EventSource']) delete window[n]
+  const post = window.chrome?.webview?.postMessage.bind(window.chrome.webview), log = console.log.bind(console), mark = 'POE2OVERLAY '
+  if (post) console.log = (...a) => (typeof a[0] === 'string' && a[0].startsWith(mark) ? post(a[0].slice(mark.length)) : log(...a))
+})()"#
+
+/// The scripts that run before the page's own ones.
+priv fn scripts(bridge: str, skin: str) -> Vec<str> {
+    let css = std.json.encode<str>(skin)
+    [DOOR.clone(), bridge.clone(), "document.addEventListener('DOMContentLoaded',()=>document.head.append(Object.assign(document.createElement('style'),{textContent:$css})))"]
+}
+
+/// The picture as a file the page can read: from below, blue first, rows filled up to four bytes.
+pub fn bitmap(rgb: [u8], w: u64, h: u64) -> Vec<u8> requires w > 0 && h > 0 && rgb.len() == w * h * 3 {
+    let row = (w * 3 + 3) / 4 * 4
+    let size = 54 + row * h
+    let out: Vec<u8> = Vec.with_capacity<u8>(size)
+    out.push(66)
+    out.push(77)
+    out.push_u32_le(size.to_u32())
+    out.push_u32_le(0)
+    out.push_u32_le(54)
+    out.push_u32_le(40)
+    out.push_u32_le(w.to_u32())
+    out.push_u32_le(h.to_u32())
+    out.push_u16_le(1)
+    out.push_u16_le(24)
+    for _ in 0..6 { out.push_u32_le(0) }
+    out.resize_u8(size, 0)
+    for y in 0..h {
+        let from = rgb[(h - 1 - y) * w * 3..(h - y) * w * 3]
+        let to = out.items.slice_mut(54 + y * row, 54 + y * row + w * 3)
+        let i: u64 = 0
+        while i < from.len() {
+            to[i] = from[i + 2]
+            to[i + 1] = from[i + 1]
+            to[i + 2] = from[i]
+            i += 3
+        }
+    }
+    out
+}

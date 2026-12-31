@@ -1,0 +1,117 @@
+namespace win
+
+/// A bitmap that stands for the screen. Every point has its own colour.
+priv fn world(w: i64, h: i64) -> Canvas needs { Os } {
+    let c = Canvas {}
+    assert fit_canvas(mut c, w, h)
+    let row: Vec<u8> = []
+    for y in 0..h {
+        row.clear()
+        for x in 0..w {
+            let (r, g, b) = colour(x, y)
+            row.push(b)
+            row.push(g)
+            row.push(r)
+            row.push(77)        // what Windows leaves here is anybody's guess
+        }
+        let n = row.len()
+        Os.copy_in(c.bits + (y * w * 4).to_u64(), row, n)
+    }
+    c
+}
+
+priv fn colour(x: i64, y: i64) -> (u8, u8, u8) { ((x % 256).to_u8(), (y % 256).to_u8(), (x / 256 * 16 + y / 256).to_u8()) }
+
+priv fn is_part(p: Picture, x: i64, y: i64, w: i64, h: i64) -> bool {
+    if p.w.to_i64() != w || p.h.to_i64() != h || p.rgb.len().to_i64() != w * h * 3 { return false }
+    for row in 0..h {
+        for col in 0..w {
+            let at = ((row * w + col) * 3).to_u64()
+            if (p.rgb[at], p.rgb[at + 1], p.rgb[at + 2]) != colour(x + col, y + row) { return false }
+        }
+    }
+    true
+}
+
+test "a part of the screen, point for point" {
+    provide { Windows } {
+        let sky = world(800, 600)
+        let stage = std.hot.box_new<Stage>(Stage { picture: sky.dc })
+        provide { Play(stage) } {
+            let s = Screen.open(false)
+            let p = Picture {}
+            for n in 1..41 {        // every way the end of a row can fall
+                let w = n.to_i64()
+                assert s.grab(250 + w, 3 * w, w, 7, mut p)
+                assert is_part(p, 250 + w, 3 * w, w, 7)
+            }
+            assert s.grab(0, 0, 800, 600, mut p) && is_part(p, 0, 0, 800, 600)
+            assert s.grab(799, 599, 1, 1, mut p) && is_part(p, 799, 599, 1, 1)
+            assert !s.grab(0, 0, 0, 5, mut p) && !s.grab(0, 0, 5, -1, mut p)
+            assert s.peek(10.5, 11.5, 5.5, 4.4, mut p) && is_part(p, 10, 12, 6, 4)       // Python's round()
+            assert s.window(7, mut p) && is_part(p, 0, 0, 800, 600)
+            s.rest()
+            assert s.grab(5, 6, 7, 8, mut p) && is_part(p, 5, 6, 7, 8)
+            let open: i64 = 0
+            for c in said(stage) { if c == "screen" { open += 1 } else if c == "leave" { open -= 1 } }
+            assert open == 0            // each drawing context goes back
+            s.close()
+        }
+        std.hot.box_drop<Stage>(stage)
+        drop_canvas(sky)
+    }
+}
+
+test "shared: one picture of the game alone serves several looks" {
+    provide { Windows } {
+        let sky = world(800, 600)
+        let stage = std.hot.box_new<Stage>(Stage { picture: sky.dc })
+        provide { Play(stage) } {
+            let s = Screen.open(true)
+            let p = Picture {}
+            assert s.grab(110, 70, 30, 40, mut p) && is_part(p, 10, 20, 30, 40)
+            assert s.grab(100, 50, 800, 600, mut p) && is_part(p, 0, 0, 800, 600)
+            assert !s.grab(0, 0, 30, 30, mut p)
+            assert said(stage) == ["print 7"]
+            Os.sleep(160)
+            assert s.grab(110, 70, 30, 40, mut p)
+            assert said(stage) == ["print 7"]           // that moment is over
+            assert s.peek(20.0, 30.0, 9.0, 9.0, mut p) && is_part(p, 20, 30, 9, 9)
+            assert said(stage) == ["screen", "leave"]    // a peek sees what the player sees
+            std.hot.with_box_mut<Stage, ()>(stage) { mut t => t.front = 0 }
+            assert !s.grab(110, 70, 30, 40, mut p)
+            s.close()
+        }
+        std.hot.box_drop<Stage>(stage)
+        drop_canvas(sky)
+    }
+}
+
+test "copies leave nothing behind in Windows" {
+    provide { Windows } {
+        let sky = world(800, 600)
+        let stage = std.hot.box_new<Stage>(Stage { picture: sky.dc })
+        let before = Os.gui_objects(Os.this_process(), 0)
+        provide { Play(stage) } {
+            for round in 0..40 {
+                let s = Screen.open(round % 2 == 0)
+                let p = Picture {}
+                for n in 1..12 {
+                    let i = n.to_i64()
+                    let _ = s.grab(100 + i, 50 + i, i * 50, i * 40, mut p)
+                }
+                if round % 3 == 0 { s.rest() }
+                s.close()
+            }
+        }
+        // other tests in this process draw too, so not to the last one; a leak would be hundreds
+        assert Os.gui_objects(Os.this_process(), 0) < before + 40
+        std.hot.box_drop<Stage>(stage)
+        drop_canvas(sky)
+    }
+}
+
+test "round as Python does" {
+    let cases: Vec<(f64, i64)> = [(0.5, 0), (1.5, 2), (2.5, 2), (-0.5, 0), (-1.5, -2), (-2.5, -2), (2.4999, 2), (2.5001, 3), (-7.6, -8), (1439.5, 1440), (3.0, 3)]
+    for c in cases { std.test.assert_eq("${c.0}", whole(c.0), c.1) }
+}

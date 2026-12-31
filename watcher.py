@@ -142,9 +142,12 @@ class ConsoleSight:
 class Watcher(QThread):
     game = Signal(object)       # game rectangle, or None when the game is not in front
     stash = Signal(object)      # StashReader state, or None
+    stash_open = Signal(bool)   # any stash tab, also those that are not read
     console = Signal(object)    # (rgb picture, rect) of a Temple Console that changed and settled
     console_open = Signal(bool)
-    crystals = Signal(int, int) # Energised Crystals left, and how many can be kept
+    crystals = Signal(int, int, object)     # Energised Crystals in stock, how many can be kept, and whether a run is paid (None: not to be seen)
+    crystal_won = Signal()      # a Vaal Beacon gave one
+    panel = Signal(bool)        # one that fills the screen, such as the world map
     vault = Signal(str)         # the unique named in the open box of a Reliquary Vault, "" if unreadable
     campaign = Signal(object)   # mapreader.find() of the open campaign map, or None
 
@@ -153,6 +156,7 @@ class Watcher(QThread):
         self.running = True
         self.want_console = True
         self.want_map = True
+        self.beacons = None     # set from outside in maps: the crystals.Beacons that looks for new ones
         self.eye, self.uniques = None, []
         self.fresh = False      # set from outside: forget what was seen and read the console anew
         self.again = False      # set from outside: look at the console once more
@@ -173,8 +177,9 @@ class Watcher(QThread):
 
     def _watch(self):
         stash, rect, last_stash, was_open = StashReader(), None, None, False
+        any_stash, missed, covered = False, 0, False
         guild, glance, peek = False, ConsoleSight(), ConsoleSight(0.4)
-        counter, counted = crystals.Counter(), 0.0
+        counter, counted = crystals.Console(), 0.0
         sight = MapSight()
         while self.running:
             began = time.perf_counter()
@@ -191,6 +196,9 @@ class Watcher(QThread):
                 if was_open:
                     was_open = False
                     self.console_open.emit(False)
+                if any_stash:
+                    any_stash = False
+                    self.stash_open.emit(False)
                 glance, peek = ConsoleSight(), ConsoleSight(0.4)
                 time.sleep(0.5)
                 continue
@@ -215,11 +223,16 @@ class Watcher(QThread):
             if state != last_stash:
                 last_stash = state
                 self.stash.emit(state)
+            seen = bool(state is not None or own or guild)
+            missed = 0 if seen else missed + 1          # the title can flicker: gone is what is missed twice
+            if seen != any_stash and (seen or missed > 1):
+                any_stash = seen
+                self.stash_open.emit(seen)
 
             is_open = state is None and self._title("temple", "Temple Console", rect, s, 0.2 if was_open else 0.35)
             if is_open != was_open:
                 was_open = is_open
-                counter, counted = crystals.Counter(), 0.0
+                counter, counted = crystals.Console(), 0.0
                 self.console_open.emit(is_open)
                 glance, peek = ConsoleSight(), ConsoleSight(0.4)
             if is_open and self.want_console:
@@ -231,7 +244,7 @@ class Watcher(QThread):
                         # the picture's top is not needed; an empty stand-in saves the work
                         low = np.zeros((gh, gw), np.float32)
                         low[int(gh * .9):] = luma(rgb[int(gh * .9):])
-                        news = counter.look(crystals.read(low))
+                        news = counter.look(crystals.read(low), crystals.paid(rgb))
                         if news:
                             self.crystals.emit(*news)
                     small = luma(rgb[int(gh * .06):int(gh * .80):8, ::8])
@@ -246,19 +259,37 @@ class Watcher(QThread):
                 sight = self._map_gone(sight)
             else:
                 self._look_for_map(sight, rect)
+            hides = is_open or state is None and self._panel(rect, s)
+            if hides != covered:
+                covered = hides
+                self.panel.emit(hides)
+            beacons = self.beacons
+            if beacons and state is None and not hides:
+                for _ in range(beacons.look(lambda x, y, w, h: screen.grab(gx + x, gy + y, w, h), gw, gh, time.monotonic())):
+                    self.crystal_won.emit()
             # a calm pace: about 4 looks a second with a panel open, 2 otherwise
             pause = 0.22 if state or is_open else 0.45
             time.sleep(max(0.05, pause - (time.perf_counter() - began)))
 
-    def _read_vault(self, rgb):
+    def _can_read(self):
         if self.eye is None:
             try:
                 self.eye = uniques.Eye()
-                self.uniques = list(uniques.names())
             except Exception as e:      # an old Windows without the text reader: do without
                 print("text reader:", e, file=sys.stderr)
                 self.eye = False
-        if self.eye:
+        return bool(self.eye)
+
+    @staticmethod
+    def _panel(rect, s):
+        gx, gy, gw, _ = rect
+        x, y, w, h = crystals.panel_box(gw, s)
+        a = screen.grab(gx + x, gy + y, w, h)
+        return a is not None and crystals.panel_open(luma(a), s)
+
+    def _read_vault(self, rgb):
+        if self._can_read():
+            self.uniques = self.uniques or list(uniques.names())
             h = rgb.shape[0]
             lines = self.eye.read(luma(rgb[int(h * .04):int(h * .86)]))
             name = uniques.find(lines, self.uniques, h)

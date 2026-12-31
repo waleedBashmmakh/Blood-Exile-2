@@ -1,0 +1,558 @@
+namespace items.re
+
+// Python's `re`, as much of it as the Python files use, with the same answers: `\w \d \s \b` know all of Unicode, `$` also
+// stands before a last line end, and without case `İ ı ſ K` are i, i, s and k. Patterns can be taken over as they are:
+// groups, `(?: )`, `(?= )`, `(?! )`, `(?<= )` and `(?<! )` with one character, sets, `* + ? {m,n}` and their lazy forms.
+// Not here: back references, names, and all but `sub`'s `\1`. A pattern that is wrong stops the program: they are constants.
+
+@derive(Copy)
+priv enum Op {
+    Char(u32)
+    Any
+    Set(u64)
+    Save(u64)
+    Split { first: i64, second: i64 }
+    Jump(i64)
+    Edge(bool)
+    Start
+    Stop
+    Look { ahead: bool, wanted: bool, next: i64 }
+    Done
+}
+
+@derive(Copy)
+priv struct Run { low: u32, high: u32 }
+
+/// A set of characters: `[^\w' ]`.
+priv struct Set { wanted: bool, word: bool, not_word: bool, space: bool, not_space: bool, digit: bool, not_digit: bool, runs: Vec<Run> }
+
+/// A pattern, made ready.
+pub struct Re {
+    priv ops: Vec<Op>
+    priv sets: Vec<Set>
+    priv groups: u64
+    priv fold: bool
+    priv lines: bool
+}
+
+/// Where the whole and each group stands in the text, in bytes.
+pub struct Match { priv spans: Vec<Option<(u64, u64)>> }
+
+/// Where the match begins.
+pub fn Match.from(m: Match) -> u64 {
+    if m.spans[0] is .Some(s) { s.0 } else { 0 }
+}
+
+/// Where the match ends.
+pub fn Match.to(m: Match) -> u64 {
+    if m.spans[0] is .Some(s) { s.1 } else { 0 }
+}
+
+pub fn Match.has(m: Match, group: u64) -> bool { m.spans[group] is .Some(_) }
+
+/// The text of a group, 0 is the whole; empty when the group is not there. `text` is what was searched.
+pub fn Match.text(m: Match, text: str, group: u64) -> view str from { text } {
+    if m.spans[group] is .Some(s) { text[s.0..s.1] } else { text[0..0] }
+}
+
+// ---------- making a pattern ready ----------
+priv struct Maker { chars: Vec<u32>, at: u64, sets: Vec<Set>, groups: u64, fold: bool }
+
+/// flags: any of `i` (`re.I`) and `m` (`re.M`).
+pub fn Re.new(pattern: str, flags: str) -> Re {
+    let chars: Vec<u32> = []
+    for c in pattern.chars() {
+        let x: u32 = c
+        chars.push(x)
+    }
+    let m = Maker { chars, at: 0, sets: [], groups: 1, fold: flags.contains("i") }
+    let ops = either(mut m)
+    assert m.at == m.chars.len()
+    ops.push(.Done)
+    let Maker { sets, groups, fold, .. } = move m
+    Re { ops, sets, groups, fold, lines: flags.contains("m") }
+}
+
+priv fn Maker.peek(m: Maker, c: u32) -> bool { m.at < m.chars.len() && m.chars[m.at] == c }
+
+priv fn Maker.take(mut m: Maker, word: str) -> bool {
+    let i = m.at
+    for c in word.chars() {
+        let want: u32 = c
+        if i >= m.chars.len() || m.chars[i] != want { return false }
+        i += 1
+    }
+    m.at = i
+    true
+}
+
+/// `a|b|c`
+priv fn either(mut m: Maker) -> Vec<Op> {
+    let out = row(mut m)
+    while m.peek('|') {
+        m.at += 1
+        let other = row(mut m)
+        let both: Vec<Op> = [.Split { first: 1, second: out.len().to_i64() + 2 }]
+        both.append_copy(out)
+        both.push(.Jump(other.len().to_i64() + 1))
+        both.append_copy(other)
+        out = move both
+    }
+    out
+}
+
+/// What stands one after another, each with its `* + ? {m,n}`.
+priv fn row(mut m: Maker) -> Vec<Op> {
+    let out: Vec<Op> = []
+    while m.at < m.chars.len() && !m.peek('|') && !m.peek(')') {
+        let one = atom(mut m)
+        let least: u64 = 1
+        let most: Option<u64> = .Some(1)
+        if m.take("*") { least = 0; most = .None }
+        else if m.take("+") { most = .None }
+        else if m.take("?") { least = 0 }
+        else if m.peek('{') && m.at + 1 < m.chars.len() && is_ascii_digit(m.chars[m.at + 1]) {
+            m.at += 1
+            least = whole(mut m)
+            most = .Some(least)
+            if m.take(",") { most = if m.peek('}') { .None } else { .Some(whole(mut m)) } }
+            assert m.take("}")
+        } else {
+            out.append_copy(one)
+            continue
+        }
+        let lazy = m.take("?")
+        let n = one.len().to_i64()
+        for _ in 0..least { out.append_copy(one) }
+        if most is .Some(high) {
+            // each further one may be left out, and all after it with it
+            let left = (high - least).to_i64()
+            while left > 0 {
+                out.push(split(lazy, left * (n + 1)))
+                out.append_copy(one)
+                left -= 1
+            }
+        } else {
+            out.push(split(lazy, n + 2))
+            out.append_copy(one)
+            out.push(.Jump(- n - 1))
+        }
+    }
+    out
+}
+
+/// Goes on, or `past` steps further; a lazy one the other way round.
+priv fn split(lazy: bool, past: i64) -> Op {
+    if lazy { .Split { first: past, second: 1 } } else { .Split { first: 1, second: past } }
+}
+
+priv fn whole(mut m: Maker) -> u64 {
+    let n: u64 = 0
+    while m.at < m.chars.len() && is_ascii_digit(m.chars[m.at]) {
+        n = n * 10 + (m.chars[m.at] - '0').to_u64()
+        m.at += 1
+    }
+    n
+}
+
+priv fn is_ascii_digit(c: u32) -> bool { c >= '0' && c <= '9' }
+
+priv fn atom(mut m: Maker) -> Vec<Op> {
+    if m.take("(") {
+        let look: Option<(bool, bool)> = if m.take("?=") { .Some((true, true)) } else if m.take("?!") { .Some((true, false)) }
+            else if m.take("?<=") { .Some((false, true)) } else if m.take("?<!") { .Some((false, false)) } else { .None }
+        if look is .Some(l) {
+            let inside = either(mut m)
+            assert m.take(")")
+            let out: Vec<Op> = [.Look { ahead: l.0, wanted: l.1, next: inside.len().to_i64() + 2 }]
+            out.append_copy(inside)
+            out.push(.Done)
+            return out
+        }
+        if m.take("?:") {
+            let inside = either(mut m)
+            assert m.take(")")
+            return inside
+        }
+        let n = m.groups
+        m.groups += 1
+        let out: Vec<Op> = [.Save(2 * n)]
+        out.append_copy(either(mut m))
+        out.push(.Save(2 * n + 1))
+        assert m.take(")")
+        return out
+    }
+    let c = m.chars[m.at]
+    m.at += 1
+    if c == '.' { return [.Any] }
+    if c == '^' { return [.Start] }
+    if c == '$' { return [.Stop] }
+    if c == '[' { return [set(mut m)] }
+    if c == '\\' {
+        let e = m.chars[m.at]
+        m.at += 1
+        if e == 'b' { return [.Edge(true)] }
+        if e == 'B' { return [.Edge(false)] }
+        let s = empty_set()
+        if class(mut s, e) {
+            m.sets.push(move s)
+            return [.Set(m.sets.len() - 1)]
+        }
+        return [.Char(plain(e, m.fold))]
+    }
+    [.Char(if m.fold { fold(c) } else { c })]
+}
+
+priv fn empty_set() -> Set {
+    Set { wanted: true, word: false, not_word: false, space: false, not_space: false, digit: false, not_digit: false, runs: [] }
+}
+
+/// Puts `\w` and its like into a set.
+priv fn class(mut s: Set, e: u32) -> bool {
+    if e == 'w' { s.word = true } else if e == 'W' { s.not_word = true } else if e == 's' { s.space = true } else if e == 'S' { s.not_space = true }
+    else if e == 'd' { s.digit = true } else if e == 'D' { s.not_digit = true } else { return false }
+    true
+}
+
+/// The character an escape stands for.
+priv fn plain(e: u32, folded: bool) -> u32 {
+    if e == 'n' { return '\n' }
+    if e == 't' { return '\t' }
+    if e == 'r' { return '\r' }
+    // other letters mean something in Python that is not done here
+    assert !(e >= 'a' && e <= 'z' || e >= 'A' && e <= 'Z' || is_ascii_digit(e))
+    if folded { fold(e) } else { e }
+}
+
+/// `[...]`, after the bracket.
+priv fn set(mut m: Maker) -> Op {
+    let s = empty_set()
+    if m.take("^") { s.wanted = false }
+    let first = true
+    while first || !m.peek(']') {
+        first = false
+        let c = m.chars[m.at]
+        m.at += 1
+        if c == '\\' {
+            c = m.chars[m.at]
+            m.at += 1
+            if class(mut s, c) { continue }
+            c = plain(c, false)
+        }
+        let to = c
+        if m.peek('-') && m.at + 1 < m.chars.len() && m.chars[m.at + 1] != ']' {
+            m.at += 1
+            to = m.chars[m.at]
+            m.at += 1
+            if to == '\\' {
+                to = plain(m.chars[m.at], false)
+                m.at += 1
+            }
+        }
+        s.runs.push(Run { low: c, high: to })
+        // without case the text comes folded, so capitals have to stand as small ones
+        if m.fold && c >= 'A' && to <= 'Z' && c <= to { s.runs.push(Run { low: c + 32, high: to + 32 }) }
+    }
+    m.at += 1
+    m.sets.push(move s)
+    .Set(m.sets.len() - 1)
+}
+
+// ---------- characters as Python sees them ----------
+/// `\s`, and what `strip` takes away
+pub fn is_space(c: u32) -> bool {
+    if c < 128 { return c >= 9 && c <= 13 || c >= 28 && c <= 32 }
+    c == 0x85 || c == 0xa0 || c == 0x1680 || c >= 0x2000 && c <= 0x200a || c == 0x2028 || c == 0x2029 || c == 0x202f || c == 0x205f || c == 0x3000
+}
+
+/// `\w`
+pub fn is_word(c: u32) -> bool {
+    if c < 128 { return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' }
+    let low: u64 = 0
+    let high = LETTERS.len() / 2
+    while low < high {
+        let mid = (low + high) / 2
+        if c > LETTERS[2 * mid + 1] { low = mid + 1 } else { high = mid }
+    }
+    low < LETTERS.len() / 2 && c >= LETTERS[2 * low]
+}
+
+/// The zeros of all the scripts Python counts in (`\d`); each has its ten digits after it.
+priv const ZEROS: [u32; 76] = [0x660, 0x6f0, 0x7c0, 0x966, 0x9e6, 0xa66, 0xae6, 0xb66, 0xbe6, 0xc66, 0xce6, 0xd66, 0xde6, 0xe50, 0xed0, 0xf20,
+    0x1040, 0x1090, 0x17e0, 0x1810, 0x1946, 0x19d0, 0x1a80, 0x1a90, 0x1b50, 0x1bb0, 0x1c40, 0x1c50, 0xa620, 0xa8d0, 0xa900, 0xa9d0,
+    0xa9f0, 0xaa50, 0xabf0, 0xff10, 0x104a0, 0x10d30, 0x10d40, 0x11066, 0x110f0, 0x11136, 0x111d0, 0x112f0, 0x11450, 0x114d0, 0x11650,
+    0x116c0, 0x116d0, 0x116da, 0x11730, 0x118e0, 0x11950, 0x11bf0, 0x11c50, 0x11d50, 0x11da0, 0x11f50, 0x16130, 0x16a60, 0x16ac0, 0x16b50,
+    0x16d70, 0x1ccf0, 0x1d7ce, 0x1d7d8, 0x1d7e2, 0x1d7ec, 0x1d7f6, 0x1e140, 0x1e2f0, 0x1e4f0, 0x1e5f1, 0x1e950, 0x1fbf0, 0x110000]
+
+/// The digit a character stands for (`\d`), or `.None`.
+pub fn digit(c: u32) -> Option<u32> {
+    if c < 128 { return if c >= '0' && c <= '9' { .Some(c - '0') } else { .None } }
+    for z in ZEROS {
+        if c < z { return .None }
+        if c < z + 10 { return .Some(c - z) }
+    }
+    .None
+}
+
+/// A letter without its case, as far as it can be one of the letters in our patterns.
+priv fn fold(c: u32) -> u32 {
+    if c >= 'A' && c <= 'Z' { return c + 32 }
+    if c < 128 { return c }
+    if c == 0x130 || c == 0x131 { return 'i' }
+    if c == 0x17f { return 's' }
+    if c == 0x212a { return 'k' }
+    c
+}
+
+/// Python's `strip()`.
+pub fn strip(s: str) -> view str {
+    let from: u64 = 0
+    while from < s.len() {
+        let c = at(s, from)
+        if !is_space(c.0) { break }
+        from = c.1
+    }
+    let to = s.len()
+    while to > from {
+        let b = before(s, to)
+        if !is_space(b.0) { break }
+        to = b.1
+    }
+    s[from..to]
+}
+
+/// Python's `strip(chars)`.
+pub fn strip_of(s: str, chars: str) -> view str {
+    let from: u64 = 0
+    while from < s.len() {
+        let c = at(s, from)
+        if !holds_char(chars, c.0) { break }
+        from = c.1
+    }
+    let to = s.len()
+    while to > from {
+        let b = before(s, to)
+        if !holds_char(chars, b.0) { break }
+        to = b.1
+    }
+    s[from..to]
+}
+
+priv fn holds_char(chars: str, c: u32) -> bool {
+    for x in chars.chars() {
+        let y: u32 = x
+        if y == c { return true }
+    }
+    false
+}
+
+/// Python's `lower()`, but for a Greek Σ at the end of a word.
+pub fn lower(s: str) -> str {
+    let low = std.text.lower(s)
+    if s.contains("\u{130}") { return std.text.lower(s.replace("\u{130}", "i\u{307}")) }
+    low
+}
+
+/// The character at a byte, and where the next one begins.
+pub fn at(s: str, i: u64) -> (u32, u64) {
+    let b = s.byte(i)
+    if b < 128 { return (b.to_u32(), i + 1) }
+    let d = std.text.decode_char(s, i)
+    let c: u32 = d.c
+    (c, i + d.len)
+}
+
+/// The character that ends at a byte, and where it begins.
+pub fn before(s: str, i: u64) -> (u32, u64) {
+    let j = i - 1
+    while s.byte(j) & 0xc0 == 0x80 { j -= 1 }
+    (at(s, j).0, j)
+}
+
+// ---------- looking for it ----------
+/// What to go back to: another way from here, or what a group was before.
+@derive(Copy)
+priv enum Back {
+    Try { op: u64, at: u64 }
+    Was { slot: u64, at: Option<u64> }
+}
+
+priv const ANYWHERE: u64 = 18_446_744_073_709_551_615
+
+/// Runs from an op at a place in the text. until: where it has to end. Returns the end; the groups are in `slots`.
+priv fn Re.run(r: Re, text: str, op: u64, from: u64, until: u64, mut slots: Vec<Option<u64>>) -> Option<u64> {
+    let back: Vec<Back> = []
+    let pc = op
+    let i = from
+    loop {
+        let ok = match r.ops[pc] {
+            .Char(want) => {
+                if i < text.len() {
+                    let c = at(text, i)
+                    i = c.1
+                    (if r.fold { fold(c.0) } else { c.0 }) == want
+                } else { false }
+            }
+            .Any => {
+                if i < text.len() {
+                    let c = at(text, i)
+                    i = c.1
+                    c.0 != '\n'
+                } else { false }
+            }
+            .Set(n) => {
+                if i < text.len() {
+                    let c = at(text, i)
+                    i = c.1
+                    in_set(r.sets[n], c.0, r.fold)
+                } else { false }
+            }
+            .Save(slot) => {
+                back.push(.Was { slot, at: slots[slot] })
+                slots[slot] = .Some(i)
+                true
+            }
+            .Split { first, second } => {
+                back.push(.Try { op: step(pc, second), at: i })
+                pc = step(pc, first)
+                continue
+            }
+            .Jump(n) => {
+                pc = step(pc, n)
+                continue
+            }
+            .Edge(wanted) => {
+                let left = i > 0 && is_word(before(text, i).0)
+                let right = i < text.len() && is_word(at(text, i).0)
+                (left != right) == wanted
+            }
+            .Start => i == 0 || r.lines && text.byte(i - 1) == '\n'
+            .Stop => i == text.len() || text.byte(i) == '\n' && (r.lines || i + 1 == text.len())
+            .Look { ahead, wanted, next } => {
+                let none: Vec<Option<u64>> = []
+                let seen = if ahead { r.run(text, pc + 1, i, ANYWHERE, mut none) is .Some(_) }
+                    else if i == 0 { false }
+                    else { r.run(text, pc + 1, before(text, i).1, i, mut none) is .Some(_) }
+                if seen == wanted {
+                    pc = step(pc, next)
+                    continue
+                }
+                false
+            }
+            .Done => {
+                if until == ANYWHERE || i == until { return .Some(i) }
+                false
+            }
+        }
+        if ok {
+            pc += 1
+            continue
+        }
+        // back to the last place where there was another way
+        let found = false
+        while !found {
+            if back.is_empty() { return .None }
+            match back[back.len() - 1] {
+                .Try { op: other, at: there } => {
+                    pc = other
+                    i = there
+                    found = true
+                }
+                .Was { slot, at: there } => { slots[slot] = there }
+            }
+            back.truncate(back.len() - 1)
+        }
+    }
+}
+
+priv fn step(pc: u64, by: i64) -> u64 { (pc.to_i64() + by).to_u64() }
+
+priv fn in_set(s: Set, plain: u32, folded: bool) -> bool {
+    let c = if folded { fold(plain) } else { plain }
+    for r in s.runs {
+        if c >= r.low && c <= r.high { return s.wanted }
+    }
+    let there = s.word && is_word(plain) || s.not_word && !is_word(plain) || s.space && is_space(plain) || s.not_space && !is_space(plain)
+        || s.digit && digit(plain) is .Some(_) || s.not_digit && digit(plain) is .None
+    there == s.wanted
+}
+
+priv fn Re.try_at(r: Re, text: str, from: u64, until: u64) -> Option<Match> {
+    let slots: Vec<Option<u64>> = Vec.filled(2 * r.groups, .None)
+    let .Some(end) = r.run(text, 0, from, until, mut slots) else { return .None }
+    let spans: Vec<Option<(u64, u64)>> = [.Some((from, end))]
+    for g in 1..r.groups {
+        spans.push(match (slots[2 * g], slots[2 * g + 1]) { (.Some(a), .Some(b)) => .Some((a, b)), _ => .None })
+    }
+    .Some(Match { spans })
+}
+
+/// `re.match`: at the beginning of the text.
+pub fn Re.begins(r: Re, text: str) -> Option<Match> { r.try_at(text, 0, ANYWHERE) }
+
+/// `re.fullmatch`
+pub fn Re.full(r: Re, text: str) -> Option<Match> { r.try_at(text, 0, text.len()) }
+
+/// `re.search`
+pub fn Re.search(r: Re, text: str) -> Option<Match> { r.search_from(text, 0) }
+
+/// `re.search` that starts at a byte, still seeing what stands before it.
+pub fn Re.search_from(r: Re, text: str, from: u64) -> Option<Match> {
+    let i = from
+    loop {
+        if r.try_at(text, i, ANYWHERE) is .Some(m) { return .Some(m) }
+        if i >= text.len() { return .None }
+        i = at(text, i).1
+    }
+}
+
+/// Whether it is anywhere in the text.
+pub fn Re.has(r: Re, text: str) -> bool { r.search(text) is .Some(_) }
+
+/// `re.finditer`, for patterns that never match nothing.
+pub fn Re.all(r: Re, text: str) -> Vec<Match> {
+    let out: Vec<Match> = []
+    let i: u64 = 0
+    while i < text.len() {
+        let .Some(m) = r.search_from(text, i) else { return out }
+        assert m.to() > m.from()
+        i = m.to()
+        out.push(move m)
+    }
+    out
+}
+
+/// `re.sub`, for patterns that never match nothing. with: `\1` is the first group.
+pub fn Re.sub(r: Re, text: str, with: str) -> str {
+    let out = ""
+    let done: u64 = 0
+    for m in r.all(text) {
+        out.push(text[done..m.from()])
+        let i: u64 = 0
+        while i < with.len() {
+            if with.byte(i) == '\\' {
+                out.push(m.text(text, (with.byte(i + 1) - '0').to_u64()))
+                i += 2
+            } else {
+                let next = at(with, i).1
+                out.push(with[i..next])
+                i = next
+            }
+        }
+        done = m.to()
+    }
+    out.push(text[done..])
+    out
+}
+
+/// `re.split`, for patterns without groups that never match nothing.
+pub fn Re.split(r: Re, text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let done: u64 = 0
+    for m in r.all(text) {
+        out.push(text[done..m.from()].clone())
+        done = m.to()
+    }
+    out.push(text[done..].clone())
+    out
+}

@@ -1,0 +1,190 @@
+/// How many tries at the temple there are (crystals.py).
+///
+/// The Temple Console tells it: the counter under its large button is the stock of Energised Crystals, and the button
+/// itself tells whether a run is paid for already. Six crystals are paid when the old temple is closed, not when the new
+/// one is entered.
+namespace eyes
+
+pub const PER_RUN: u64 = 6
+// where the counter is and how large its digits are, in parts of the picture's height: left and right of the middle
+priv const COUNTER: (f64, f64, f64, f64) = (-0.035, 0.075, 0.950, 0.01635)
+priv const SURE: f64 = 0.82         // all digits together
+priv const MAYBE: f64 = 0.78        // and each of them
+
+/// The counter of the console as the player reads it: 12/60.
+@derive(Copy, Eq, Show)
+pub struct Count { pub crystals: u64, pub limit: u64 }
+
+/// g: brightness of the whole game. The counter, or .None if none shows.
+pub fn Eyes.read(mut e: Eyes, g: Luma) -> Option<Count> {
+    let (w, h) = (g.width.to_i64(), g.height.to_i64())
+    _read(mut e, Window { left: 0, top: 0, stride: g.width, width: w, height: h, data: g.data.clone() })
+}
+
+/// The same from a picture of the whole game, looking only at the piece where the counter is.
+pub fn Eyes.read_counter(mut e: Eyes, rgb: Picture) -> Option<Count> {
+    let (w, h) = (rgb.width.to_f64(), rgb.height.to_f64())
+    let (left, right) = (_round(w / 2.0 + COUNTER.0 * h), _round(w / 2.0 + COUNTER.1 * h))
+    let px = _round_to(COUNTER.3 * h, 100.0)
+    let (margin, middle) = ((px * 2.0).to_i64() + 8, _round(COUNTER.2 * h))
+    let (x0, y0) = (std.num.max(0, left - margin), std.num.max(0, middle - margin))
+    let piece = luma(rgb.part(x0, y0, right + margin, middle + 2 * margin))
+    _read(mut e, Window { left: x0, top: y0, stride: piece.width, width: rgb.width.to_i64(), height: rgb.height.to_i64(), data: std.mem.take(mut piece.data) })
+}
+
+priv fn _read(mut e: Eyes, g: Window) -> Option<Count> {
+    let (w, h) = (g.width.to_f64(), g.height.to_f64())
+    if _too_small(h / UNITS) { return .None }
+    let px = _round_to(COUNTER.3 * h, 100.0)
+    let i = _bank(mut e, px)
+    let b = e.banks[i]
+    let (top, around) = (_round(COUNTER.2 * h), _round(h / 480.0))
+    let found: Vec<Hit> = []
+    for x in _round(w / 2.0 + COUNTER.0 * h).._round(w / 2.0 + COUNTER.1 * h) {
+        if _best_at(b, g, x.to_f64(), top.to_f64(), (0, 0), (-around, around)) is .Some(hit) {
+            if hit.score >= MAYBE { found.push(hit) }
+        }
+    }
+    // the clearest digit wins its place
+    found.sort_by { (a: Hit, b: Hit) -> Ordering => _order(b.score, a.score, b.digit, a.digit, b.x, a.x) }
+    let row: Vec<Hit> = []
+    for hit in found {
+        // the game sets what follows a 1 closer than anything else
+        let free = row.all({ o =>
+            let first = if hit.x < o.x { hit.digit } else { o.digit }
+            (hit.x - o.x).abs() > (if first == 1 { 0.24 } else { 0.36 }) * px
+        })
+        if free { row.push(hit) }
+    }
+    row.sort_by { (a: Hit, b: Hit) -> Ordering => _order(a.x, b.x, 0, 0, 0.0, 0.0) }
+    if row.len() == 0 { return .None }
+    // digits of one number stand close together; the stroke between the two numbers leaves a gap
+    let parts: Vec<Vec<u64>> = [[]]
+    let sure: f64 = 0.0
+    for i in 0..row.len() {
+        if i > 0 {
+            let gap = row[i].x - row[i - 1].x - b.advs[row[i - 1].digit]
+            if gap > 0.9 * px { return .None }
+            if gap > 0.12 * px { parts.push([]) }
+        }
+        let last = parts.len() - 1
+        parts[last].push(row[i].digit)
+        sure += row[i].score
+    }
+    if sure / row.len().to_f64() < SURE { return .None }
+    if parts.len() == 1 {               // a 1 before the stroke can close the gap: what are the two numbers?
+        let ways: Vec<Count> = []
+        for k in [1u64, 2] {
+            let n = std.num.min(k, parts[0].len())
+            if _fitting(parts[0].view_of()[0..n], parts[0].view_of()[n..]) is .Some(c) { ways.push(c) }
+        }
+        return if ways.len() == 1 { .Some(ways[0]) } else { .None }
+    }
+    if parts.len() == 2 { _fitting(parts[0], parts[1]) } else { .None }
+}
+
+/// Which comes first: by a number, then by a digit, then by another number.
+priv fn _order(a: f64, b: f64, c: u64, d: u64, x: f64, y: f64) -> Ordering {
+    if a < b { return .Less }
+    if a > b { return .Greater }
+    if c != d { return c.cmp(d) }
+    if x < y { .Less } else if x > y { .Greater } else { .Equal }
+}
+
+/// Both numbers of the counter, if they can be: 7 of 60, not 07 and not 61 of 60.
+priv fn _fitting(count: [u64], limit: [u64]) -> Option<Count> {
+    for p in [count, limit] {
+        if p.len() < 1 || p.len() > 2 || p.len() == 2 && p[0] == 0 { return .None }
+    }
+    let (c, l) = (_as_number(count), _as_number(limit))
+    if l % PER_RUN == 0 && c <= l && l <= 60 && l != 0 { .Some(Count { crystals: c, limit: l }) } else { .None }
+}
+
+priv fn _as_number(digits: [u64]) -> u64 {
+    let n: u64 = 0
+    for d in digits { n = n * 10 + d }
+    n
+}
+
+/// rgb: picture of the whole game with the console open. Whether a run is paid for and waits: true while the large button
+/// says Place a Room, or Run Temple in orange; false when it is grey or red (that run was used, or there is none); .None
+/// when something covers it.
+pub fn paid(rgb: Picture) -> Option<bool> {
+    let (h, mid) = (rgb.height.to_f64(), rgb.width.to_f64() / 2.0)
+    let s = scale_for(rgb.height)
+    // the strip above the words
+    let strip = rgb.part(_round(mid - 170.0 * s), _round(h - 168.0 * s), _round(mid + 170.0 * s), _round(h - 154.0 * s))
+    let (r, g, b) = _middle_colour(strip)
+    if r - b > 40.0 && g - b > 14.0 { return .Some(true) }
+    if r - b > 14.0 && g - b < 6.0 { return .Some(false) }
+    let words = rgb.part(0, _round(h - 148.0 * s), rgb.width.to_i64(), _round(h - 123.0 * s))
+    let (near, golden, beside, wider) = (0u64, 0u64, 0u64, 0u64)
+    for x in 0..words.width {
+        let off = (x.to_f64() - mid).abs() / s
+        let (inner, outer) = (off < 105.0, off > 113.0 && off < 130.0)
+        if !inner && !outer { continue }
+        for y in 0..words.height {
+            let (red, _, blue) = words.at(x, y)
+            let gold = red > 130 && red.to_i64() - blue.to_i64() > 50
+            if inner {
+                near += 1
+                if gold { golden += 1 }
+            } else {
+                beside += 1
+                if gold { wider += 1 }
+            }
+        }
+    }
+    if near == 0 || golden.to_f64() / near.to_f64() < 0.12 || r > 60.0 { return .None }
+    .Some(beside > 0 && wider.to_f64() / beside.to_f64() > 0.12)        // Place a Room is wider than Run Temple
+}
+
+/// The median of each colour.
+priv fn _middle_colour(p: Picture) -> (f64, f64, f64) {
+    let many: [u32; 768] = [0; 768]
+    for y in 0..p.height {
+        for x in 0..p.width {
+            let (r, g, b) = p.at(x, y)
+            many[r.to_u64()] += 1
+            many[256 + g.to_u64()] += 1
+            many[512 + b.to_u64()] += 1
+        }
+    }
+    let n = (p.width * p.height).to_u32()
+    (_middle(many, 0, n), _middle(many, 256, n), _middle(many, 512, n))
+}
+
+/// The median of n bytes: from[start + v] tells how often v is there.
+@inline
+priv fn _middle(from_: [u32], start: u64, n: u32) -> f64 {
+    if n == 0 { return std.f64.NAN }
+    let (seen, low, high): (u32, u64, u64) = (0, 256, 256)
+    for v in 0..256 {
+        seen += from_[start + v]
+        if low == 256 && seen > (n - 1) / 2 { low = v }
+        if seen > n / 2 {
+            high = v
+            break
+        }
+    }
+    (low + high).to_f64() / 2.0
+}
+
+/// What the console says: the counter, and whether a run is paid (.None: not to be seen).
+@derive(Copy, Eq, Show)
+pub struct Stock { pub crystals: u64, pub limit: u64, pub paid: Option<bool> }
+
+/// Follows the console while it is open; what it says counts when it was read twice in a row.
+pub struct Console { pub now: Option<Stock> = .None, pub maybe: Option<Stock> = .None }
+
+pub fn Console.new() -> Console { Console {} }
+
+/// counter: what read() returned, is_paid: what paid() returned. What the console says when that is news, else .None.
+pub fn Console.look(mut c: Console, counter: Option<Count>, is_paid: Option<bool>) -> Option<Stock> {
+    let got: Option<Stock> = if counter is .Some(n) { .Some(Stock { crystals: n.crystals, limit: n.limit, paid: is_paid }) } else { .None }
+    let news = got.is_some() && got == c.maybe && got != c.now
+    c.maybe = got
+    if !news { return .None }
+    c.now = got
+    got
+}

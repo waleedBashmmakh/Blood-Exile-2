@@ -1,0 +1,126 @@
+/// A desktop made for tests: nothing here touches the real one, where somebody plays.
+namespace win
+
+/// What the stand-in says, and what it was asked to do.
+priv struct Stage {
+    front: u64 = 7
+    class: str = "POEWindowClass"
+    title: str = "Path of Exile 2"
+    place: Option<Rect> = .Some(Rect { x: 100, y: 50, w: 800, h: 600 })
+    mouse: Option<(i64, i64)> = .None
+    down: Vec<i32> = []
+    /// The picture that stands for the screen and for the inside of every window.
+    picture: u64 = 0
+    said: Vec<str> = []
+}
+
+priv layer Play(stage: u64): Desktop needs { Os } {
+    fn stack() -> Vec<Layer> { [] }
+    fn foreground() -> u64 { now(stage).front }
+    fn class_of(_hwnd: u64) -> str { now(stage).class }
+    fn title_of(_hwnd: u64) -> str { now(stage).title }
+    fn client(_hwnd: u64) -> Option<Rect> { now(stage).place }
+    fn pointer() -> Option<(i64, i64)> { now(stage).mouse }
+    fn down(key: i32) -> bool { now(stage).down.contains(key) }
+    fn press(keys: [Press]) -> u32 {
+        for k in keys { note(stage, "${k.kind}:${k.vk}:${k.scan}:${k.flags}") }
+        keys.len().to_u32()
+    }
+    fn claim_key(hwnd: u64, id: i32, mods: u32, key: u32) { note(stage, "claim $hwnd $id $mods $key") }
+    fn free_key(hwnd: u64, id: i32) { note(stage, "free $hwnd $id") }
+    fn affinity(hwnd: u64, kind: u32) -> bool { note(stage, "affinity $hwnd $kind"); true }
+    fn screen() -> u64 { note(stage, "screen"); now(stage).picture }
+    fn leave_screen(_dc: u64) { note(stage, "leave") }
+    fn print(hwnd: u64, dc: u64) -> bool {
+        note(stage, "print $hwnd")
+        let from = now(stage).picture
+        Os.blit(dc, 0, 0, 800, 600, from, 0, 0, 0x00CC0020) != 0
+    }
+}
+
+priv fn now(stage: u64) -> Stage { std.hot.with_box<Stage, Stage>(stage) { s => s.clone() } }
+
+priv fn note(stage: u64, what: str) { std.hot.with_box_mut<Stage, ()>(stage) { mut s => s.said.push(what.clone()) } }
+
+/// What was asked since the last time.
+priv fn said(stage: u64) -> Vec<str> { std.hot.with_box_mut<Stage, Vec<str>>(stage) { mut s => std.mem.take(mut s.said) } }
+
+test "the game window as screen.py finds it" {
+    let game = Rect { x: 100, y: 50, w: 800, h: 600 }
+    let cases: Vec<(u64, str, str, i64, bool)> = [
+        (7, "POEWindowClass", "Path of Exile 2", 600, true),
+        (0, "POEWindowClass", "Path of Exile 2", 600, false),
+        (7, "POEWindowClass", "Path of Exile", 600, false),
+        (7, "Notepad", "Path of Exile 2", 600, false),
+        (7, "POEWindowClass", "Path of Exile 2", 599, false),       // still starting, or minimised
+    ]
+    for c in cases {
+        let stage = std.hot.box_new<Stage>(Stage { front: c.0, class: c.1.clone(), title: c.2.clone(), place: .Some(Rect { h: c.3, ..game }) })
+        provide { Windows } { provide { Play(stage) } { assert game_rect() == (if c.4 { Option.Some(game) } else { .None }) } }
+        std.hot.box_drop<Stage>(stage)
+    }
+}
+
+test "mouse, keys and the one copy" {
+    let stage = std.hot.box_new<Stage>(Stage { down: [0x12, 0x45] })
+    provide { Windows } { provide { Play(stage) } {
+        assert cursor() == (-1i64, -1i64)
+        std.hot.with_box_mut<Stage, ()>(stage) { mut s => s.mouse = .Some((-1200i64, 40i64)) }
+        assert cursor() == (-1200i64, 40i64)
+        assert held([0x12, 0x45]) && !held([0x12, 0x43]) && held([])
+        assert copy_item()
+        assert said(stage) == ["1:17:29:0", "1:67:46:0", "1:67:46:2", "1:17:29:2"]
+        assert hide_from_capture(9, false) && hide_from_capture(9, true)
+        assert said(stage) == ["affinity 9 17", "affinity 9 0"]
+    } }
+    std.hot.box_drop<Stage>(stage)
+}
+
+test "shortcuts are claimed and given back as in Python" {
+    let stage = std.hot.box_new<Stage>(Stage {})
+    provide { Windows } { provide { Play(stage) } {
+        let k = HotKeys { hwnd: 5, sheet: true }
+        k.ask(true)                 // the game is not in front: nothing is taken
+        k.craft(true)
+        k.pick(.Some("F5"))
+        assert said(stage).is_empty()
+        k.claim(true)
+        let all = said(stage)
+        assert all.len() == 11 && all[0] == "claim 5 9 16384 116"       // F5 alone
+        assert all[1] == "claim 5 1 16387 85" && all[10] == "claim 5 11 16387 80"
+        k.claim(true)
+        assert said(stage) == []
+        k.ask(true)
+        k.ask(true)
+        assert said(stage) == ["claim 5 12 16385 69"]
+        k.craft(true)
+        assert said(stage) == ["claim 5 13 16385 67"]
+        k.ask(false)
+        assert said(stage) == ["free 5 12"]
+        k.pick(.None)               // everything goes back, then the Ctrl+Alt keys alone come again
+        let again = said(stage)
+        assert again[0] == "free 5 13" && again[1] == "free 5 9" && again.len() == 22 && again[12] == "claim 5 1 16387 85"
+        k.claim(false)
+        assert !k.on && !k.asking && !k.crafting
+        assert said(stage).len() == 11
+        k.pick(.Some("F5"))
+        k.with_sheet(false)         // no cheat sheet: G, F and the single key are left to others
+        assert said(stage).is_empty()
+        k.claim(true)
+        let few = said(stage)
+        assert few.len() == 8 && !few.contains("claim 5 7 16387 71") && !few.contains("claim 5 8 16387 70") && !few.contains("claim 5 9 16384 116")
+        k.with_sheet(true)
+        assert said(stage).len() == 9 + 11 && k.on
+        k.claim(false)
+    } }
+    std.hot.box_drop<Stage>(stage)
+}
+
+test "words and keys of the shortcuts" {
+    let words: Vec<str> = []
+    for id in 1..14 { words.push(HotKeys.what(id) ?? "-") }
+    assert words == ["unit", "labels", "planner", "tracker", "missing", "refresh", "sheet", "find", "sheet", "adviser", "prices", "ask", "craft"]
+    assert HotKeys.what(0).is_none() && HotKeys.what(14).is_none()
+    assert function_key(.Some("F1")) == .Some(0x70) && function_key(.Some("F11")) == .Some(0x7A)
+    for wrong in ["F12", "F0", "F", "", "G5", "Fx"] { assert function_key(.Some(wrong.clone())).is_none() }
+}

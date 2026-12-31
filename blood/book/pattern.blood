@@ -1,0 +1,322 @@
+/// The few patterns that data/guide.txt uses to pick areas and items: letters, `.`, `\w`, `\d`, `\s`,
+/// `[a-z]`, `^`, `$`, `|`, `* + ?`, groups, and "not followed by" `(?!…)`. They mean what they mean in
+/// Python; anything else is refused when the sheet is loaded, so a mistake in the guide shows at once.
+/// (The `regex` package can do this too, but it is a download and needs a lock file for the workspace.)
+namespace book
+
+priv enum Piece {
+    Letter { c: u32 }
+    Any
+    OneOf { set: u64 }
+    Start
+    End
+    Both { parts: Vec<Piece> }
+    Either { parts: Vec<Piece> }
+    Again { part: Box<Piece>, least: u64, many: bool }
+    Ahead { part: Box<Piece>, wanted: bool }
+}
+
+@derive(Copy)
+priv enum Step {
+    Letter { c: u32 }
+    Any
+    OneOf { set: u64 }
+    Start
+    End
+    Fork { a: u64, b: u64 }
+    Jump { to: u64 }
+    /// What follows up to `to` has to fit here (or not), without moving on.
+    Ahead { wanted: bool, to: u64 }
+    Done
+}
+
+@derive(Copy)
+priv enum Kind { Word, Digit, Space, Span { from: u32, to: u32 } }
+
+priv struct OneOf {
+    not: bool
+    kinds: Vec<(Kind, bool)>
+}
+
+pub struct Pattern {
+    priv steps: Vec<Step>
+    priv sets: Vec<OneOf>
+}
+
+priv struct Reader {
+    text: Vec<u32>
+    at: u64
+    sets: Vec<OneOf>
+}
+
+pub fn Pattern.new(text: str) -> Pattern fails { Unreadable } {
+    let r = Reader { text: [], at: 0, sets: [] }
+    for c in text.chars() {
+        let n: u32 = c
+        r.text.push(n)
+    }
+    let part = r.either() catch { e => { fail Unreadable { file: "guide.txt", why: "${e.why} in the pattern $text" } } }
+    if r.at < r.text.len() { fail Unreadable { file: "guide.txt", why: "a ) too many in the pattern $text" } }
+    let steps: Vec<Step> = []
+    write(mut steps, part)
+    steps.push(.Done)
+    let Reader { sets, .. } = move r
+    Pattern { steps, sets }
+}
+
+/// Whether the pattern fits anywhere in the text (`re.search`).
+pub fn Pattern.search(p: Pattern, text: str) -> bool {
+    let at: u64 = 0
+    while at <= text.len() {
+        if p.fits(text, 0, at) { return true }
+        if at == text.len() { return false }
+        at += std.text.decode_char(text, at).len
+    }
+    false
+}
+
+priv fn Pattern.fits(p: Pattern, text: str, first: u64, from: u64) -> bool {
+    let step = first
+    let at = from
+    while true {
+        match p.steps[step] {
+            .Done => { return true }
+            .Start => { if at != 0 { return false } }
+            .End => {
+                let last = at == text.len() || (at + 1 == text.len() && text.byte(at) == '\n')
+                if !last { return false }
+            }
+            .Jump { to } => {
+                step = to
+                continue
+            }
+            .Fork { a, b } => {
+                if p.fits(text, a, at) { return true }
+                step = b
+                continue
+            }
+            .Ahead { wanted, to } => {
+                if p.fits(text, step + 1, at) != wanted { return false }
+                step = to
+                continue
+            }
+            .Letter { c } => {
+                if at == text.len() { return false }
+                let d = std.text.decode_char(text, at)
+                let n: u32 = d.c
+                if n != c { return false }
+                at += d.len
+            }
+            .Any => {
+                if at == text.len() || text.byte(at) == '\n' { return false }
+                at += std.text.decode_char(text, at).len
+            }
+            .OneOf { set } => {
+                if at == text.len() { return false }
+                let d = std.text.decode_char(text, at)
+                if !p.sets[set].has(d.c) { return false }
+                at += d.len
+            }
+        }
+        step += 1
+    }
+    false
+}
+
+priv fn OneOf.has(s: OneOf, c: std.text.Char) -> bool {
+    let n: u32 = c
+    for k in s.kinds {
+        let inside = match k.0 {
+            .Word => is_word(c)
+            .Digit => n >= 48 && n <= 57
+            .Space => std.text.is_whitespace(c)
+            .Span { from, to } => n >= from && n <= to
+        }
+        if inside != k.1 { return !s.not }
+    }
+    s.not
+}
+
+/// `\w`: a letter, a digit or `_`.
+priv fn is_word(c: std.text.Char) -> bool {
+    let n: u32 = c
+    n == 95 || std.text.is_alphanumeric(c)
+}
+
+// ---------- reading a pattern ----------
+priv fn bad(why: str) -> Unreadable { Unreadable { file: "", why: why.clone() } }
+
+priv fn Reader.next_is(r: Reader, c: u32) -> bool { r.at < r.text.len() && r.text[r.at] == c }
+
+priv fn Reader.take(mut r: Reader) -> u32 fails { Unreadable } {
+    if r.at >= r.text.len() { fail bad("something is missing at the end") }
+    r.at += 1
+    r.text[r.at - 1]
+}
+
+priv fn Reader.either(mut r: Reader) -> Piece fails { Unreadable } {
+    let ways: Vec<Piece> = []
+    ways.push(r.both()?)
+    while r.next_is('|') {
+        r.at += 1
+        ways.push(r.both()?)
+    }
+    Piece.Either { parts: ways }
+}
+
+priv fn Reader.both(mut r: Reader) -> Piece fails { Unreadable } {
+    let parts: Vec<Piece> = []
+    while r.at < r.text.len() && !r.next_is('|') && !r.next_is(')') {
+        let part = r.one()?
+        if r.next_is('*') || r.next_is('+') || r.next_is('?') {
+            let sign = r.take()?
+            if part.may_be_empty() { fail bad("something that may be empty, again and again") }
+            part = Piece.Again { part: Box.new(move part), least: if sign == '+' { 1 } else { 0 }, many: sign != '?' }
+            if r.next_is('*') || r.next_is('+') || r.next_is('?') { fail bad("two signs for how often") }
+        }
+        parts.push(move part)
+    }
+    Piece.Both { parts }
+}
+
+priv fn Reader.one(mut r: Reader) -> Piece fails { Unreadable } {
+    let c = r.take()?
+    if c == '.' { return Piece.Any }
+    if c == '^' { return Piece.Start }
+    if c == '$' { return Piece.End }
+    if c == '*' || c == '+' || c == '?' || c == '{' { fail bad("an unknown sign") }
+    if c == '(' {
+        let ahead: Option<bool> = .None
+        if r.next_is('?') {
+            r.at += 1
+            let sign = r.take()?
+            if sign == '!' { ahead = .Some(false) } else if sign == '=' { ahead = .Some(true) } else if sign != ':' { fail bad("an unknown group") }
+        }
+        let inside = r.either()?
+        if !r.next_is(')') { fail bad("a ) is missing") }
+        r.at += 1
+        if ahead is .Some(wanted) { return Piece.Ahead { part: Box.new(move inside), wanted } }
+        return inside
+    }
+    if c == '[' {
+        let set = r.set()?
+        r.sets.push(move set)
+        return Piece.OneOf { set: r.sets.len() - 1 }
+    }
+    if c == '\\' {
+        let e = r.take()?
+        if class_of(e) is .Some(kind) {
+            r.sets.push(OneOf { not: false, kinds: [kind] })
+            return Piece.OneOf { set: r.sets.len() - 1 }
+        }
+        if is_letter_or_digit(e) { fail bad("an unknown sign after a backslash") }
+        return Piece.Letter { c: e }
+    }
+    Piece.Letter { c }
+}
+
+priv fn Reader.set(mut r: Reader) -> OneOf fails { Unreadable } {
+    let set = OneOf { not: false, kinds: [] }
+    if r.next_is('^') {
+        r.at += 1
+        set.not = true
+    }
+    let first = true
+    while first || !r.next_is(']') {
+        first = false
+        let from = r.take()?
+        if from == '\\' {
+            from = r.take()?
+            if class_of(from) is .Some(kind) {
+                set.kinds.push(kind)
+                continue
+            }
+            if is_letter_or_digit(from) { fail bad("an unknown sign after a backslash") }
+        }
+        let to = from
+        if r.next_is('-') && r.at + 1 < r.text.len() && r.text[r.at + 1] != ']' {
+            r.at += 1
+            to = r.take()?
+            if to == '\\' || to < from { fail bad("an unknown range") }
+        }
+        set.kinds.push((Kind.Span { from, to }, false))
+    }
+    r.at += 1
+    set
+}
+
+priv fn Piece.may_be_empty(part: Piece) -> bool {
+    match part {
+        .Letter { .. } | .Any | .OneOf { .. } => false
+        .Start | .End | .Ahead { .. } => true
+        .Both { parts } => {
+            for p in parts { if !p.may_be_empty() { return false } }
+            true
+        }
+        .Either { parts } => {
+            for p in parts { if p.may_be_empty() { return true } }
+            false
+        }
+        .Again { part, least, .. } => least == 0 || part.view().may_be_empty()
+    }
+}
+
+/// The kind of sign that `\w` and the like stand for; true: all others.
+priv fn class_of(c: u32) -> Option<(Kind, bool)> {
+    if c == 'w' { return .Some((Kind.Word, false)) }
+    if c == 'W' { return .Some((Kind.Word, true)) }
+    if c == 'd' { return .Some((Kind.Digit, false)) }
+    if c == 'D' { return .Some((Kind.Digit, true)) }
+    if c == 's' { return .Some((Kind.Space, false)) }
+    if c == 'S' { return .Some((Kind.Space, true)) }
+    .None
+}
+
+priv fn is_letter_or_digit(c: u32) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+}
+
+/// The steps for a part. A fork tries `a` first.
+priv fn write(mut steps: Vec<Step>, part: Piece) {
+    match part {
+        .Letter { c } => steps.push(.Letter { c })
+        .Any => steps.push(.Any)
+        .OneOf { set } => steps.push(.OneOf { set })
+        .Start => steps.push(.Start)
+        .End => steps.push(.End)
+        .Both { parts } => {
+            for p in parts { write(mut steps, p) }
+        }
+        .Either { parts } => {
+            let ends: Vec<u64> = []
+            for i in 0..parts.len() {
+                if i + 1 == parts.len() {
+                    write(mut steps, parts[i])
+                } else {
+                    let fork = steps.len()
+                    steps.push(.Done)
+                    write(mut steps, parts[i])
+                    ends.push(steps.len())
+                    steps.push(.Done)
+                    steps[fork] = .Fork { a: fork + 1, b: steps.len() }
+                }
+            }
+            for e in ends { steps[e] = .Jump { to: steps.len() } }
+        }
+        .Again { part, least, many } => {
+            for _ in 0..least { write(mut steps, part.view()) }
+            let fork = steps.len()
+            steps.push(.Done)
+            write(mut steps, part.view())
+            if many { steps.push(.Jump { to: fork }) }
+            steps[fork] = .Fork { a: fork + 1, b: steps.len() }
+        }
+        .Ahead { part, wanted } => {
+            let look = steps.len()
+            steps.push(.Done)
+            write(mut steps, part.view())
+            steps.push(.Done)
+            steps[look] = .Ahead { wanted, to: steps.len() }
+        }
+    }
+}

@@ -1,0 +1,236 @@
+namespace items
+
+pub const ELEMENTS: [str; 3] = ["Fire", "Cold", "Lightning"]
+
+/// One modifier of a base. Numbers that take part in sums are `i64`; ids are `u64`.
+pub struct Mod {
+    pub id: u64
+    pub name: str
+    pub side: str
+    pub level: i64
+    /// Sorted, each once (Python: a frozenset).
+    pub family: Vec<str>
+    pub parts: Vec<Part>
+    /// roll, essence, abyss, blood
+    pub source: str = "roll"
+    pub weight: f64 = 0.0
+    pub lord: i64 = -1
+    /// 1 is the best; 0 for those that never roll
+    pub tier: i64 = 0
+    pub vial: str = ""
+}
+
+/// One modifier in all its strengths.
+pub struct Ladder {
+    pub key: str
+    pub side: str
+    pub texts: Vec<str>
+    /// those that can roll, the best first
+    pub mods: Vec<Mod> = []
+    /// from Essences, bones and Bloodvials
+    pub special: Vec<Mod> = []
+}
+
+/// A modifier an Essence can give, and how often.
+pub struct Gift { pub mod: Mod, pub p: f64 }
+
+/// An Essence and what it can give on this base. `swap`: it takes a modifier away first.
+pub struct Essence { pub name: str, pub swap: bool, pub out: Vec<Gift> }
+
+/// Where a modifier stands in a pool: the place of its ladder, and its place in `mods` or `special`.
+@derive(Copy, Eq, Show)
+pub struct Place { pub ladder: u64, pub special: bool, pub at: u64 }
+
+/// What a base can have.
+pub struct Pool {
+    pub base: str
+    pub group: u64
+    pub cls: str
+    pub tags: Vec<str>
+    /// how many of the odds are measured, in percent
+    pub sure: i64
+    /// prefixes, and as many suffixes, on a rare
+    pub most: i64
+    /// by `Ladder.key`, in the order of the facts
+    pub ladders: Map<str, Ladder>
+    /// by `Mod.id`; read one with `pool.at(place)`
+    pub mods: Map<u64, Place>
+    pub essences: Vec<Essence>
+    pub abyss: Vec<Mod>
+    pub blood: Vec<Mod>
+    /// the key of a sentence -> the modifiers it can belong to; read one with `pool.at(place)`
+    pub lines: Map<str, Vec<Place>>
+}
+
+/// What players want most, in this order.
+pub const POPULAR: [str; 29] = ["+# to maximum Life", "#% increased Movement Speed", "+#% to Fire Resistance", "+#% to Cold Resistance", "+#% to Lightning Resistance", "+#% to Chaos Resistance", "+# to Spirit",
+    "#% increased Physical Damage", "Adds # to # Physical Damage", "#% increased Attack Speed", "#% increased Critical Hit Chance", "+#% to Critical Damage Bonus", "#% increased Spell Damage", "#% more Spell Damage",
+    "+# to Level of all Spell Skills", "+# to Level of all Minion Skills", "+# to Level of all Melee Skills", "+# to Level of all Projectile Skills", "#% increased Cast Speed", "+# to maximum Energy Shield",
+    "#% increased Energy Shield", "#% increased Evasion Rating", "#% increased Armour", "#% increased Rarity of Items found", "+#% to all Elemental Resistances", "+# to maximum Mana", "+# to Strength", "+# to Dexterity", "+# to Intelligence"]
+
+/// The middle of the highest numbers, to compare strengths.
+pub fn Mod.top(m: Mod) -> f64 {
+    let highs: Vec<f64> = []
+    for p in m.parts {
+        for r in p.ranges { highs.push(range_top(r)) }
+    }
+    if highs.is_empty() { 0.0 } else { py_sum(highs) / highs.len().to_f64() }
+}
+
+priv fn range_top(r: Range) -> f64 { std.num.max(std.f64.abs(r.low), std.f64.abs(r.high)) }
+priv fn range_bottom(r: Range) -> f64 { std.num.min(std.f64.abs(r.low), std.f64.abs(r.high)) }
+
+/// Whether these numbers can be on this modifier.
+pub fn Mod.holds(m: Mod, values: [f64]) -> bool { hold(m.parts, values) }
+
+priv fn hold(parts: [Part], values: [f64]) -> bool {
+    let n: u64 = 0
+    for p in parts {
+        for r in p.ranges {
+            if n >= values.len() { return false }
+            let v = std.f64.abs(values[n])
+            if !(range_bottom(r) - 0.51 <= v && v <= range_top(r) + 0.51) { return false }
+            n += 1
+        }
+    }
+    n == values.len()
+}
+
+pub fn Ladder.text(l: Ladder) -> str { std.text.join(l.texts, " / ") }
+
+/// The best that can roll at this item level.
+pub fn Ladder.best(l: Ladder, ilvl: i64) -> Option<view Mod> {
+    for i in 0..l.mods.len() {
+        if l.mods[i].level <= ilvl { return .Some(l.mods[i]) }
+    }
+    .None
+}
+
+/// The key of a ladder: its side and its sentences.
+priv fn ladder_key(side: str, keys: [str]) -> str {
+    let k = side[..1].clone()
+    for one in keys {
+        k.push("|")
+        k.push(one)
+    }
+    k
+}
+
+priv fn keys_of(parts: [Part]) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in parts { out.push(key(p.text)) }
+    out
+}
+
+/// Fills a pool. The ladders are sorted at the end, so until then a modifier is known by its ladder and its id.
+priv struct Maker { ladders: Map<str, Ladder>, keys: Vec<Vec<str>>, mods: Map<u64, Place> }
+
+priv fn Maker.add(mut mk: Maker, facts: Facts, id: u64, source: str, weight: f64, lord: i64, vial: str) -> Place {
+    if mk.mods.lookup(id) is .Some(old) && !old.special { return old }
+    let f = facts.affixes.mods[id]
+    let family: Vec<str> = f.family.split(".")
+    family.sort()
+    let m = Mod { id, name: f.name.clone(), side: f.side.clone(), level: f.level, family: once(family), parts: f.parts.clone(), source: source.clone(), weight, lord, vial: vial.clone() }
+    let keys = keys_of(f.parts)
+    let k = ladder_key(f.side, keys)
+    let n = mk.ladders.index_of_opt(k) ?? {
+        let texts: Vec<str> = []
+        for p in f.parts { texts.push(p.text.clone()) }
+        mk.keys.push(move keys)
+        mk.ladders.put(k.clone(), Ladder { key: k.clone(), side: f.side.clone(), texts })
+    }
+    let special = source != "roll"
+    let all = mk.ladders.values_view_mut()
+    let at = if special { all[n].special.len() } else { all[n].mods.len() }
+    if special { all[n].special.push(move m) } else { all[n].mods.push(move m) }
+    let place = Place { ladder: n, special, at }
+    mk.mods.insert(id, place)
+    place
+}
+
+/// A sorted list with each word once.
+priv fn once(words: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in words {
+        if out.is_empty() || out[out.len() - 1] != w { out.push(w.clone()) }
+    }
+    out
+}
+
+/// `NotFound`: we do not know this base (Python: a KeyError).
+pub fn Pool.new(facts: Facts, base: str) -> Pool fails { NotFound } {
+    let group = facts.affixes.bases.get_str(base)?.group
+    let g = facts.affixes.groups[group]
+    let odds = facts.craft.groups[group]
+    let mk = Maker { ladders: Map.new(), keys: [], mods: Map.new() }
+    for i in 0..std.num.min(g.mods.len(), odds.w.len()) { let _ = mk.add(facts, g.mods[i], "roll", odds.w[i], -1, "") }
+    // what they give has its place first, and is looked up when every modifier knows its tier
+    let gifts: Vec<Vec<(u64, Place)>> = []
+    for e in odds.ess {
+        let row: Vec<(u64, Place)> = []
+        for c in e.out { row.push((c.id, mk.add(facts, c.id, "essence", 0.0, -1, ""))) }
+        gifts.push(move row)
+    }
+    let deep: Vec<(u64, Place)> = []
+    for d in odds.des { deep.push((d.id, mk.add(facts, d.id, "abyss", 0.0, d.lord, ""))) }
+    let vials: Vec<(u64, Place)> = []
+    for v in odds.blood { vials.push((v.id, mk.add(facts, v.id, "blood", 0.0, -1, v.vial))) }
+
+    let Maker { ladders, keys, mods } = move mk
+    let all = ladders.values_view_mut()
+    for lad in mut all {
+        lad.mods.sort_by { a, b => if a.level != b.level { b.level.cmp(a.level) } else { largest_first(a.top(), b.top()) } }
+        let tier: i64 = 0
+        for m in mut lad.mods {
+            tier += 1
+            m.tier = tier
+        }
+    }
+    let lines: Map<str, Vec<Place>> = Map.new()
+    let n: u64 = 0
+    for lad in ladders.values_view() {
+        for i in 0..lad.mods.len() {
+            mods.insert(lad.mods[i].id, Place { ladder: n, special: false, at: i })
+            for k in keys[n] { lines.push_entry(k.clone(), Place { ladder: n, special: false, at: i }) }
+        }
+        for i in 0..lad.special.len() {
+            for k in keys[n] { lines.push_entry(k.clone(), Place { ladder: n, special: true, at: i }) }
+        }
+        n += 1
+    }
+    let pool = Pool { base: base.clone(), group, cls: g.cls.clone(), tags: g.tags.clone(), sure: odds.sure, most: if g.cls == "Jewels" { 2 } else { 3 },
+        ladders, mods, essences: [], abyss: [], blood: [], lines }
+    for i in 0..gifts.len() {
+        let out: Vec<Gift> = []
+        for j in 0..gifts[i].len() { out.push(Gift { mod: pool.copy_of(gifts[i][j].0, gifts[i][j].1), p: odds.ess[i].out[j].p }) }
+        pool.essences.push(Essence { name: odds.ess[i].name.clone(), swap: odds.ess[i].swap, out })
+    }
+    for d in deep { pool.abyss.push(pool.copy_of(d.0, d.1)) }
+    for v in vials { pool.blood.push(pool.copy_of(v.0, v.1)) }
+    pool
+}
+
+/// The modifier that `Maker.add` named, after the sorting. What can roll moved; the special ones stayed.
+priv fn Pool.copy_of(p: Pool, id: u64, place: Place) -> Mod {
+    if place.special { return p.at(place).to_owned() }
+    p.at(p.mods.lookup(id) ?? place).to_owned()
+}
+
+/// The modifier at a place.
+pub fn Pool.at(p: Pool, place: Place) -> view Mod {
+    let l = p.ladders.values_view()[place.ladder]
+    if place.special { return l.special[place.at] }
+    l.mods[place.at]
+}
+
+/// The ladder at a place.
+pub fn Pool.ladder_at(p: Pool, place: Place) -> view Ladder {
+    let all = p.ladders.values_view()
+    all[place.ladder]
+}
+
+/// The ladder a modifier belongs to, `.None` when it is from another pool and this one lacks it (Python: a KeyError).
+pub fn Pool.ladder(p: Pool, m: Mod) -> Option<view Ladder> { p.ladders.get_view_str(ladder_key(m.side, keys_of(m.parts))) }
+
+/// element: one of `ELEMENTS`, or `Chaos`.
+pub fn Pool.resistance(p: Pool, element: str) -> Option<view Ladder> { p.ladders.get_view_str("s|${key("+#% to $element Resistance")}") }

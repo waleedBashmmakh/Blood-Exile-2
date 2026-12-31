@@ -1,0 +1,158 @@
+/// The questions to Windows about the game window, the mouse and the keys, and the one thing we ever send.
+///
+/// No handle to the game process is opened, no memory is read and nothing is injected. One thing is ever sent, and only
+/// when the player presses Alt+E or Alt+C: the game's own Ctrl+C, so that it copies the item under the mouse.
+namespace win
+
+/// Title and class of the game's window.
+pub const GAME: (str, str) = ("Path of Exile 2", "POEWindowClass")
+
+/// A place on the screen in pixels: its corner and its size.
+@derive(Copy, Eq, Show)
+pub struct Rect { pub x: i64, pub y: i64, pub w: i64, pub h: i64 }
+
+/// A window among the others.
+@derive(Copy, Eq, Show)
+pub struct Layer {
+    pub hwnd: u64
+    pub area: Rect
+    /// it always lies on top, or lets clicks through: an overlay
+    pub overlay: bool = false
+    pub ours: bool = false
+}
+
+/// A window over so much of the game hides it; a price window of another overlay is smaller.
+pub const COVERS: f64 = 0.3
+
+/// The part of Windows that a test must not touch on a PC somebody plays on. Tests bring a stand-in.
+pub shareable service Desktop default Desktop.Live {
+    /// The window in front, 0 if there is none.
+    fn foreground() -> u64
+    fn class_of(hwnd: u64) -> str
+    fn title_of(hwnd: u64) -> str
+    /// The inside of a window, on the screen.
+    fn client(hwnd: u64) -> Option<Rect>
+    /// All windows that can be seen, from the front to the back.
+    fn stack() -> Vec<Layer>
+    fn pointer() -> Option<(i64, i64)>
+    fn down(key: i32) -> bool
+    fn press(keys: [Press]) -> u32
+    fn claim_key(hwnd: u64, id: i32, mods: u32, key: u32)
+    fn free_key(hwnd: u64, id: i32)
+    fn affinity(hwnd: u64, kind: u32) -> bool
+    /// The drawing context of the whole screen, and giving it back.
+    fn screen() -> u64
+    fn leave_screen(dc: u64)
+    /// Lets a window draw its inside into `dc`, whatever lies over it.
+    fn print(hwnd: u64, dc: u64) -> bool
+}
+
+pub layer Desktop.Live: Desktop needs { Os } {
+    fn foreground() -> u64 { Os.foreground() }
+    fn class_of(hwnd: u64) -> str {
+        let name: [u16; 80] = [0; 80]
+        let _ = Os.class_name(hwnd, mut name, 80)
+        narrow(name)
+    }
+    fn title_of(hwnd: u64) -> str {
+        let title: [u16; 80] = [0; 80]
+        let _ = Os.window_text(hwnd, mut title, 80)
+        narrow(title)
+    }
+    fn client(hwnd: u64) -> Option<Rect> {
+        let r = Box4 {}
+        let p = Point {}
+        if Os.client_rect(hwnd, mut r) == 0 || Os.client_to_screen(hwnd, mut p) == 0 { return .None }
+        .Some(Rect { x: p.x.to_i64(), y: p.y.to_i64(), w: r.right.to_i64(), h: r.bottom.to_i64() })
+    }
+    fn stack() -> Vec<Layer> {
+        let out: Vec<Layer> = []
+        let ours = Os.process_id()
+        let h = Os.top_window(0)
+        for _ in 0..2000u64 {
+            if h == 0 { break }
+            if Os.shown(h) != 0 && Os.iconic(h) == 0 {
+                let r = Box4 {}
+                let cloaked: u32 = 0
+                let _ = Os.dwm_get(h, 14, mut cloaked, 4)
+                if cloaked == 0 && Os.outer_rect(h, mut r) != 0 && r.right > r.left && r.bottom > r.top {
+                    let pid: u32 = 0
+                    let _ = Os.window_process(h, mut pid)
+                    out.push(Layer { hwnd: h, area: Rect { x: r.left.to_i64(), y: r.top.to_i64(), w: (r.right - r.left).to_i64(), h: (r.bottom - r.top).to_i64() }, overlay: Os.window_word(h, -20) & 0x28 != 0, ours: pid == ours })
+                }
+            }
+            h = Os.beside(h, 2)
+        }
+        out
+    }
+    fn pointer() -> Option<(i64, i64)> {
+        let p = Point {}
+        if Os.cursor_pos(mut p) == 0 { .None } else { .Some((p.x.to_i64(), p.y.to_i64())) }
+    }
+    fn down(key: i32) -> bool { Os.key_state(key) < 0 }
+    fn press(keys: [Press]) -> u32 { Os.send_input(keys.len().to_u32(), keys, 40) }
+    fn claim_key(hwnd: u64, id: i32, mods: u32, key: u32) { let _ = Os.register_hotkey(hwnd, id, mods, key) }
+    fn free_key(hwnd: u64, id: i32) { let _ = Os.unregister_hotkey(hwnd, id) }
+    fn affinity(hwnd: u64, kind: u32) -> bool { Os.set_affinity(hwnd, kind) != 0 }
+    fn screen() -> u64 { Os.get_dc(0) }
+    fn leave_screen(dc: u64) { let _ = Os.release_dc(0, dc) }
+    fn print(hwnd: u64, dc: u64) -> bool { Os.print_window(hwnd, dc, 3) != 0 }
+}
+
+/// Place of the game picture while the game is the active window, else none.
+pub fn game_rect() -> Option<Rect> needs { Desktop } {
+    let hwnd = Desktop.foreground()
+    // the class first: asking one of our own windows for its title would wait for the thread it belongs to
+    if hwnd == 0 || Desktop.class_of(hwnd) != GAME.1 || Desktop.title_of(hwnd) != GAME.0 { return .None }
+    match Desktop.client(hwnd) {
+        .Some(r) if r.h >= 600 => .Some(r)
+        _ => .None
+    }
+}
+
+/// Whether the game can still be seen although something else has the keyboard: another overlay, such as PoE Overlay II,
+/// or a program on the other screen. Only a window that really covers it counts, not the small ones that lie on it.
+pub fn game_seen() -> bool needs { Desktop } {
+    let front = Desktop.stack()
+    let game: Option<Layer> = .None
+    for l in front { if Desktop.class_of(l.hwnd) == GAME.1 && Desktop.title_of(l.hwnd) == GAME.0 { game = .Some(l); break } }
+    let .Some(g) = game else { return false }
+    let room = std.num.max<i64>(1, g.area.w * g.area.h).to_f64()
+    for l in front {
+        if l.hwnd == g.hwnd { return true }
+        if l.overlay || l.ours { continue }
+        let wide = std.num.min<i64>(g.area.x + g.area.w, l.area.x + l.area.w) - std.num.max<i64>(g.area.x, l.area.x)
+        let tall = std.num.min<i64>(g.area.y + g.area.h, l.area.y + l.area.h) - std.num.max<i64>(g.area.y, l.area.y)
+        if wide > 0 && tall > 0 && (wide * tall).to_f64() > COVERS * room { return false }
+    }
+    false
+}
+
+/// Where the mouse is, (-1, -1) if Windows does not say.
+pub fn cursor() -> (i64, i64) needs { Desktop } { Desktop.pointer() ?? (-1, -1) }
+
+/// Whether these keys are down right now.
+pub fn held(keys: [i32]) -> bool needs { Desktop } {
+    for key in keys {
+        if !Desktop.down(key) { return false }
+    }
+    true
+}
+
+/// Presses Ctrl+C once, for the game in front. The keys the player holds stay as they are.
+pub fn copy_item() -> bool needs { Desktop } {
+    let keys: [Press; 4] = [        // Ctrl down, C down, C up, Ctrl up
+        Press { vk: 0x11, scan: 0x1D },
+        Press { vk: 0x43, scan: 0x2E },
+        Press { vk: 0x43, scan: 0x2E, flags: 2 },
+        Press { vk: 0x11, scan: 0x1D, flags: 2 },
+    ]
+    Desktop.press(keys) == 4
+}
+
+/// Keeps one of our windows out of the pictures we take, and out of every screen share,
+/// unless the player wants them to be seen there (`shared`).
+/// Windows of `ui` do the same with `WindowSpec.screen_share_private`.
+pub fn hide_from_capture(hwnd: u64, shared: bool) -> bool needs { Desktop } {
+    Desktop.affinity(hwnd, if shared { 0 } else { 0x11 })
+}

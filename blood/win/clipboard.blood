@@ -1,0 +1,105 @@
+/// The clipboard: reading text and pictures, writing text. `Event.Copied` tells when there is something new.
+namespace win
+
+/// The text in the clipboard, "" if there is none. Lines end with a plain line feed.
+pub fn Desk.clipboard_text(d: Desk) -> str needs { Os } {
+    if Os.has_format(13) == 0 || !d.open_clipboard() { return "" }
+    let text = text_of_global(Os.clipboard_data(13))
+    let _ = Os.close_clipboard()
+    text
+}
+
+/// Whether there is a picture in the clipboard.
+pub fn has_clipboard_picture() -> bool needs { Os } { Os.has_format(8) != 0 }
+
+/// The picture in the clipboard. False: there is none, or none that can be read.
+pub fn Desk.clipboard_picture(d: Desk, mut into: Picture) -> bool needs { Os } {
+    if !has_clipboard_picture() || !d.open_clipboard() { return false }
+    let ok = picture_of_global(Os.clipboard_data(8), mut into)
+    let _ = Os.close_clipboard()
+    ok
+}
+
+/// Puts text into the clipboard.
+pub fn Desk.set_clipboard_text(d: Desk, text: str) -> bool needs { Os } {
+    if !d.open_clipboard() { return false }
+    let _ = Os.empty_clipboard()
+    let h = global_of_text(text)
+    let ok = h != 0 && Os.set_clipboard_data(13, h) != 0
+    if !ok && h != 0 { let _ = Os.global_free(h) }      // otherwise it belongs to Windows now
+    let _ = Os.close_clipboard()
+    ok
+}
+
+/// Only one program can have the clipboard open, and after a copy several want to: try for a moment.
+priv fn Desk.open_clipboard(d: Desk) -> bool needs { Os } {
+    for _ in 0..10 {
+        if Os.open_clipboard(d.hwnd) != 0 { return true }
+        Os.sleep(5)
+    }
+    false
+}
+
+priv fn text_of_global(h: u64) -> str needs { Os } {
+    let from = if h == 0 { 0 } else { Os.global_lock(h) }
+    if from == 0 { return "" }
+    let units: Vec<u16> = Vec.filled<u16>(Os.global_size(h) / 2, 0)
+    let bytes = units.len() * 2
+    Os.copy_units_out(mut units, from, bytes)
+    let _ = Os.global_unlock(h)
+    narrow(units).replace("\r\n", "\n")
+}
+
+/// The text in a piece of memory that the clipboard can take, with line ends as Windows wants them.
+priv fn global_of_text(text: str) -> u64 needs { Os } {
+    let units = wide(text.replace("\r\n", "\n").replace("\n", "\r\n"))
+    let h = Os.global_alloc(2, units.len() * 2)
+    let to = if h == 0 { 0 } else { Os.global_lock(h) }
+    if to == 0 { return 0 }
+    Os.copy_units_in(to, units, units.len() * 2)
+    let _ = Os.global_unlock(h)
+    h
+}
+
+/// A picture as the clipboard has it (a BITMAPINFO and its points). Windows itself turns all its kinds into ours.
+priv fn picture_of_global(h: u64, mut into: Picture) -> bool needs { Os } {
+    let from = if h == 0 { 0 } else { Os.global_lock(h) }
+    if from == 0 { return false }
+    let ok = false
+    if dib_shape(from, Os.global_size(h)) is .Some((w, tall, points)) {
+        let c = Canvas {}
+        if fit_canvas(mut c, w, tall) && Os.draw_dib(c.dc, 0, 0, w.to_u32(), tall.to_u32(), 0, 0, 0, tall.to_u32(), from + points, from, 0) != 0 {
+            read_canvas(mut c, w, tall, mut into)
+            ok = true
+        }
+        drop_canvas(c)
+    }
+    let _ = Os.global_unlock(h)
+    ok
+}
+
+/// Width, height and where the points begin. None if this is no picture, or if it would end behind its memory:
+/// another program wrote it, so nothing in it is taken for granted.
+priv fn dib_shape(from: u64, size: u64) -> Option<(i64, i64, u64)> needs { Os } {
+    if size < 40 { return .None }
+    let head: [u8; 40] = [0; 40]
+    Os.copy_out(mut head, from, 40)
+    let long = std.bytes.load_u32_le(head, 0).to_u64()
+    let w = std.bytes.load_u32_le(head, 4).to_i32().to_i64()
+    let h = std.bytes.load_u32_le(head, 8).to_i32().to_i64()
+    let bits = (std.bytes.load_u32_le(head, 12) >> 16).to_u64()
+    let comp = std.bytes.load_u32_le(head, 16)
+    let image = std.bytes.load_u32_le(head, 20).to_u64()
+    let used = std.bytes.load_u32_le(head, 32).to_u64()
+    let tall = if h < 0 { -h } else { h }
+    if long < 40 || long > size || w <= 0 || tall == 0 || w > 32767 || tall > 32767 || used > 256 { return .None }
+    let masks: u64 = if long == 40 && comp == 3 { 12 } else if long == 40 && comp == 6 { 16 } else { 0 }
+    let colours: u64 = if used == 0 && bits <= 8 { 1u64 << bits } else { used }
+    let start = long + masks + colours * 4
+    let need = match comp {
+        0 | 3 | 6 => (w.to_u64() * bits + 31) / 32 * 4 * tall.to_u64()
+        1 | 2 => if image == 0 { return .None } else { image }
+        _ => return .None
+    }
+    if bits == 0 || start + need > size { .None } else { .Some((w, tall, start)) }
+}

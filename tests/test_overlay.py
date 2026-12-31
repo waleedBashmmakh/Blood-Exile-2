@@ -23,6 +23,7 @@ import history
 import mapreader
 import prices
 import uniques
+import watcher
 import reader
 import screen
 import tracker
@@ -394,8 +395,8 @@ class UnderTheTip(unittest.TestCase):
         self.slots = [{"name": f"{x},{y}", "x": x * 100, "y": y * 100, "w": 78, "h": 78} for y in range(10) for x in range(3)]
         self.clear = [True] * 30
 
-    def look(self, i, now, clear=None, hover=None):
-        st = {"tab": "T", "slots": self.slots, "origin": (0, 0), "scale": 1.0, "clear": clear or self.clear, "hover": hover}
+    def look(self, i, now, clear=None, hover=None, empty=()):
+        st = {"tab": "T", "items": {n: ("x", 1) for n in range(30) if n not in empty}, "slots": self.slots, "origin": (0, 0), "scale": 1.0, "clear": clear or self.clear, "hover": hover}
         x, y = (self.slots[i]["x"] + 5, self.slots[i]["y"] + 5) if i is not None else (5000, 5000)
         return self.tip.look(st, x, y, now)
 
@@ -410,6 +411,16 @@ class UnderTheTip(unittest.TestCase):
         self.assertEqual({i // 3 for i in self.look(25, 2.45, odd, 25)}, {6, 7})
         self.assertEqual(self.look(None, 2.5, covered, 25), self.look(25, 2.6, covered, 25))
         self.assertEqual(self.look(None, 3.2), frozenset())
+
+    def test_an_empty_slot_hides_nothing(self):
+        for t in range(6):                                       # the mouse rests on it: the game opens no box
+            self.assertEqual(self.look(25, 5 + t / 10, None, 25, {25}), frozenset())
+        self.assertEqual(self.look(22, 6.0, None, None, {25}), self.look(22, 6.05, None, None, {25}))
+        self.assertTrue(self.look(22, 6.1, None, None, {25}))    # an item next to it still makes room for its box
+        covered = [i != 19 for i in range(30)]                   # something does lie over a number: that one goes
+        for t in range(3):
+            got = self.look(25, 7 + t / 10, covered, 25, {25})
+        self.assertEqual(got, frozenset({19}))
 
 
 class LeagueItems(unittest.TestCase):
@@ -474,8 +485,8 @@ class ScreenShare(unittest.TestCase):
 
 
 class Crystals(unittest.TestCase):
-    def draw(self, text, h):
-        """The counter in the game's own digits on a dark picture."""
+    def draw(self, text, h, after_one=0.0):
+        """The counter in the game's own digits on a dark picture. after_one: how much closer the next one stands to a 1."""
         z, px = reader._glyphs(), crystals.SIZE * h * 8
         k, x = px / float(z["size"]), (h * .06) * 8 - len(text) * px / 5
         strip = Image.new("L", (round(h * .12) * 8, round(px * 1.6)))
@@ -487,7 +498,7 @@ class Crystals(unittest.TestCase):
             big = Image.fromarray(z["digits"][int(c)])
             big = big.resize((round(big.width * k), round(big.height * k)), Image.LANCZOS)
             strip.paste(big, (round(x), 0), big)
-            x += z["advances"][int(c)] * k
+            x += z["advances"][int(c)] * k - (after_one * px if c == "1" else 0)
         strip = strip.resize((strip.width // 8, strip.height // 8), Image.BOX)
         page = Image.new("L", (h * 16 // 9, h), 22)
         page.paste(200, (page.width // 2 - round(h * .04), round(crystals.TOP * h)), strip)
@@ -501,13 +512,92 @@ class Crystals(unittest.TestCase):
         self.assertIsNone(crystals.read(np.full((1440, 2560), 30, np.float32)))
         self.assertIsNone(crystals.read(self.draw("61/60", 1440)))
 
-    def test_follows_the_counter(self):
-        c = crystals.Counter()
-        looks = [(24, 60), (24, 60), (24, 60), None, (24, 60), None, None, None, None, (19, 60), (19, 60)]
-        self.assertEqual([c.look(x) for x in looks],
-                         [None, (24, 60), None, None, None, None, None, (18, 60), None, None, (19, 60)])
-        c = crystals.Counter()
-        self.assertEqual([c.look(x) for x in [(4, 60), (4, 60), None, None, None, None]], [None, (4, 60), None, None, None, None])
+    def test_a_one_stands_close(self):
+        """12/60 must never become 2/60 or 1/60."""
+        for tight in (0.08, 0.14):
+            for count in range(0, 61):
+                got = crystals.read(self.draw(f"{count}/60", 1440, tight))
+                self.assertIn(got, ((count, 60), None) if count % 10 == 1 else ((count, 60),), tight)
+
+    def button(self, colour, wide, h=1440, tip=False):
+        """The console's large button. wide: half the width of its golden words in units; tip: a tooltip lies over it."""
+        s, rgb = h / 1600, np.full((h, h * 16 // 9, 3), 14, np.uint8)
+        mid = rgb.shape[1] // 2
+        rgb[round(h - 172 * s):round(h - 95 * s), round(mid - 220 * s):round(mid + 220 * s)] = colour
+        for x in range(round(-wide * s), round(wide * s), 6):
+            rgb[round(h - 145 * s):round(h - 126 * s), mid + x:mid + x + 3] = (235, 180, 120)
+        if tip:
+            rgb[round(h - 200 * s):, mid - 400:] = 10
+        return rgb
+
+    def test_whether_a_run_is_paid(self):
+        grey, orange, red = (24, 20, 17), (66, 34, 10), (46, 11, 11)
+        for h in (1080, 1440, 2160):
+            for colour, wide, want in ((grey, 131, True), (orange, 110, True), (grey, 110, False), (red, 120, False), ((30, 8, 8), 120, False), (grey, 0, None)):
+                self.assertIs(crystals.paid(self.button(colour, wide, h)), want, (h, colour, wide))
+        self.assertIsNone(crystals.paid(self.button(grey, 131, tip=True)))
+
+    def test_what_counts_is_read_twice(self):
+        c = crystals.Console()
+        looks = [((9, 60), True), ((9, 60), True), ((9, 60), True), (None, None), ((9, 60), False), ((9, 60), False), ((3, 60), None), ((3, 60), True), ((3, 60), True)]
+        self.assertEqual([c.look(*x) for x in looks], [None, (9, 60, True), None, None, None, (9, 60, False), None, None, (3, 60, True)])
+
+
+class VaalBeacon(unittest.TestCase):
+    """The beacons on the game's own map, which tells of a crystal by turning the golden triangle grey."""
+
+    def screen(self, h, marks, seed=1):
+        """marks: [(which map, has its crystal, how far from the player to the right and down, in units)]"""
+        s, w = h / 1600, h * 16 // 9
+        rgb = np.clip(np.random.default_rng(seed).normal(40, 9, (h // 8, w // 8, 3)), 0, 255).astype(np.uint8)
+        page = Image.fromarray(rgb).resize((w, h), Image.BICUBIC)
+        for where, full, dx, dy in marks:
+            x, y = (w - 211 * s, 210 * s) if where == "corner" else (w / 2, 775.6 * s)
+            size = round(crystals.ICON * s)
+            icon = Image.fromarray(crystals._marks()[0][0 if full else 1]).resize((size, size), Image.BOX)
+            page.paste(icon, (round(x + dx * s - size / 2), round(y + dy * s - size / 2)), icon)
+        return np.asarray(page)
+
+    def play(self, frames, h=1440, pace=0.45, b=None):
+        b, won = b or crystals.Beacons(), 0
+        for k, marks in enumerate(frames):
+            page = self.screen(h, marks, k)
+            won += b.look(lambda x, y, w, t: page[y:y + t, x:x + w], page.shape[1], h, 100 + k * pace)
+        return won
+
+    def test_a_crystal_is_counted_once(self):
+        for h in (1080, 1440, 2160):
+            for where, k in (("corner", 1), ("whole", 1.8)):
+                there = [[(where, True, d * k, 10)] for d in (75, 50, 20, 14)]
+                self.assertEqual(self.play(there + [[(where, False, d * k, 12)] for d in (14, 5, -30, -60, -30, 10)], h), 1, (h, where))
+
+    def test_what_is_no_crystal(self):
+        near, far = [("corner", True, 30, 5)], [("corner", True, 190, 5)]
+        self.assertEqual(self.play([near] * 4 + [[]] * 6), 0)                               # passed by
+        self.assertEqual(self.play([[("corner", False, 20, 0)]] * 6), 0)                    # back at one that was used
+        self.assertEqual(self.play([far] * 4 + [[("corner", False, 20, 0)]] * 4), 0)        # another one, far off
+        self.assertEqual(self.play([near] * 3 + [[]] * 24 + [[("corner", False, 20, 0)]] * 4), 0)       # long ago
+        self.assertEqual(self.play([[("corner", True, -60, 0)]] * 3 + [[("corner", False, 70, 0)]] * 3, pace=0.2), 0)       # jumped: not the same
+
+    def test_two_beacons_and_both_maps(self):
+        one = [[("corner", True, 20, 0)]] * 3 + [[("corner", False, 22, 0)]] * 3
+        self.assertEqual(self.play(one + one), 2)
+        self.assertEqual(self.play([[("corner", True, 20, 0)]] * 3 + [[("whole", False, 60, 0)]] * 3), 1)       # switched to the large map in between
+        both = [("corner", False, -50, 0)]
+        self.assertEqual(self.play([both + [("corner", True, 20, 0)]] * 3 + [both + [("corner", False, 20, 0)]] * 3), 1)
+
+    def test_a_panel_over_the_screen(self):
+        ends = crystals._marks()[1]
+        for w, h in ((1280, 720), (1920, 1080), (2560, 1440), (3440, 1440), (3840, 2160)):
+            s = h / 1600
+            k, (x, y, wide, tall) = s / .9, crystals.panel_box(w, s)
+            page = Image.fromarray(np.random.default_rng(3).normal(60, 20, (h // 6, w // 6)).clip(0, 255).astype(np.uint8)).resize((w, h))
+            def seen():
+                return crystals.panel_open(np.asarray(page, np.float32)[y:y + tall, x:x + wide], s)
+            self.assertFalse(seen(), (w, h))
+            for e, at in zip(ends, (-185, 110)):
+                page.paste(Image.fromarray(e.astype(np.uint8)).resize((round(75 * k), round(56 * k)), Image.BICUBIC), (round(w / 2 + at * k), round(8 * k)))
+            self.assertTrue(seen(), (w, h))
 
 
 class ReliquaryVault(unittest.TestCase):

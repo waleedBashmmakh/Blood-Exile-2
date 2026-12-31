@@ -1,0 +1,42 @@
+namespace trade
+
+priv fn box_of(v: std.json.Value) -> Vec<(str, f64, f64, f64, f64)> fails { NotFound } {
+    let out: Vec<(str, f64, f64, f64, f64)> = []
+    for i in 0..v.len() {
+        let l = nth(v, i)?
+        out.push((s_at(l, 0)?.to_owned(), n_at(l, 1)?, n_at(l, 2)?, n_at(l, 3)?, n_at(l, 4)?))
+    }
+    out
+}
+
+test "the vault's box is read as in Python" {
+    provide { std.sys.Host } {
+        let c = case_file("vault.json")?
+        let (known, small): (Vec<str>, Vec<str>) = ([], [])
+        for n in list(c, "known") { known.push((n.as_str_view() ?? "").to_owned()) }
+        for n in list(c, "small") { small.push((n.as_str_view() ?? "").to_owned()) }
+        for r in list(c, "found") {
+            let lines = box_of(nth(r, 0)?)?
+            let few = nth(r, 1)?.as_bool() ?? false
+            let got = find(lines, if few { small } else { known }, 1440.0)
+            let want = nth(r, 2)?.as_str()
+            std.r#test.assert_msg(got == want, "${lines[lines.len() - 1].0}: found ${got ?? "no box"}, wanted ${want ?? "no box"}")
+            std.r#test.assert_eq("what the box says", text_of(lines), s_at(r, 3)?)
+        }
+        for r in list(c, "plain") { std.r#test.assert_eq("letter ${s_at(r, 0)?}", plain_name("a${s_at(r, 0)?}b"), s_at(r, 1)?) }
+    }
+}
+
+test "names and pictures of the uniques" {
+    provide { std.sys.Host } {
+        let c = case_file("vault.json")?
+        let known = names("../data")?
+        assert known.len() > 500
+        std.r#test.assert_eq("names", known.len(), under(c, "known")?.len())
+        for n in list(c, "known") { assert known.contains(n.as_str_view() ?? "") }
+        let webp = picture("../data", word(c, "picture"))? ?? fail NotFound {}
+        assert std.enc.hex_str(std.crypto.sha256(webp)) == word(c, "picture_sha")
+        assert (picture("../data", "Mageblood")? ?? fail NotFound {}).view_of()[8..12] == std.bytes.of_str("WEBP")
+        assert picture("../data", "No Such Unique")?.is_none()
+    }
+}

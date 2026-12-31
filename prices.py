@@ -30,6 +30,7 @@ class Book:
     rates: dict = field(default_factory=dict)      # unit -> how many make one divine
     images: dict = field(default_factory=dict)
     trend: dict = field(default_factory=dict)      # item name -> change in 7 days, in percent
+    more: dict = field(default_factory=dict)       # item name -> [kind of page, name there, traded yesterday in divines]
 
     def price(self, name, unit):
         d = self.divine.get(name)
@@ -52,11 +53,11 @@ def leagues():
 def fetch(league):
     path = "economy/exchange/current/overview"
     # Currency carries the exchange rates, so it has to work; the others may be missing.
-    pages = [_get(path, league=league, type="Currency")]
+    pages = [_get(path, league=league, type="Currency") | {"kind": "Currency"}]
 
     def rest(kind):
         try:
-            return _get(path, league=league, type=kind)
+            return _get(path, league=league, type=kind) | {"kind": kind}
         except (requests.RequestException, ValueError):
             return None
 
@@ -80,8 +81,49 @@ def parse(league, pages):
                 book.divine[item["name"]] = line["primaryValue"] * div
                 book.images[item["name"]] = item.get("image")
                 book.trend[item["name"]] = (line.get("sparkline") or {}).get("totalChange")
+                if item.get("detailsId"):
+                    book.more[item["name"]] = [page.get("kind") or item.get("category"), item["detailsId"], (line.get("volumePrimaryValue") or 0) * div]
     book.divine["Divine Orb"] = 1.0
     return book
+
+
+def history(league, kind, name, rates):
+    """How the price of an exchange item moved: (unit, [(day, price, traded in divines)]), the oldest day first."""
+    d = _get("economy/exchange/current/details", league=league, type=kind, id=name)
+    pairs = {p["id"]: p for p in d["pairs"] if p.get("history")}
+    if not pairs:
+        return "", []
+    # in Divine Orbs when it is worth one, else in Exalted Orbs
+    unit = next((u for u in ("divine", "exalted", "chaos") if u in pairs), None)
+    if "exalted" in pairs and unit == "divine" and pairs["divine"]["history"][0]["rate"] < .9:
+        unit = "exalted"
+    if unit is None:
+        return "", []
+    days = [(h["timestamp"][:10], h["rate"], h.get("volumePrimaryValue") or 0) for h in pairs[unit]["history"] if h.get("rate")]
+    if unit == "divine" and days and max(r for _, r, _ in days) < .9:
+        unit, days = "exalted", [(t, r * rates["exalted"], v) for t, r, v in days]
+    return unit, sorted(days)
+
+
+def drawings(images, folder):
+    """name -> picture of these items. images: name -> address at poe.ninja. Each is fetched once and kept in a folder."""
+    folder.mkdir(parents=True, exist_ok=True)
+
+    def one(pair):
+        name, address = pair
+        kept = folder / (re.sub(r"\W+", "-", name.lower()) + ".webp")
+        try:
+            if not kept.exists():
+                if not address.startswith("https://assets.poe.ninja/"):
+                    return None
+                r = requests.get(address, headers=HEADERS, timeout=15, allow_redirects=False)
+                r.raise_for_status()
+                kept.write_bytes(r.content)
+            return name, kept.read_bytes()
+        except (requests.RequestException, OSError):
+            return None
+    with ThreadPoolExecutor(4) as pool:
+        return dict(p for p in pool.map(one, images.items()) if p)
 
 
 def unique_pages(league):
@@ -131,13 +173,13 @@ def unique_facts(pages):
 
 def save(book, path: Path):
     path.write_text(json.dumps({"league": book.league, "when": book.when, "divine": book.divine,
-                                "rates": book.rates, "trend": book.trend}), encoding="utf-8")
+                                "rates": book.rates, "trend": book.trend, "more": book.more, "images": book.images}), encoding="utf-8")
 
 
 def load(path: Path, league):
     try:
         d = json.loads(path.read_text(encoding="utf-8"))
-        return Book(d["league"], d["when"], d["divine"], d["rates"], trend=d.get("trend", {})) if d["league"] == league else None
+        return Book(d["league"], d["when"], d["divine"], d["rates"], trend=d.get("trend", {}), more=d.get("more", {}), images=d.get("images", {})) if d["league"] == league else None
     except (OSError, ValueError, KeyError):
         return None
 

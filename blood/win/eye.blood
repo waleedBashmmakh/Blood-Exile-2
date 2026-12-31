@@ -1,0 +1,238 @@
+/// Windows' text reader. It works offline and keeps nothing.
+///
+/// It belongs to the newer part of Windows, whose objects are tables of functions. Calling those by their address is
+/// something Blood allows only in a function that C could call too. So the work is done in three such functions, and
+/// `Os` calls them like any other; the rest of the program needs no special rights.
+namespace win
+
+/// One line of text, and the box around it.
+@derive(Eq, Show, std.Json)
+pub struct Line { pub text: str, pub left: f64, pub top: f64, pub right: f64, pub bottom: f64, pub words: Vec<Word> }
+
+@derive(Eq, Show, std.Json)
+pub struct Word { pub text: str, pub x: f64, pub y: f64, pub w: f64, pub h: f64 }
+
+pub linear struct Eye { priv engine: u64 }
+
+/// The reader for English, else for the player's own language. Costs a few milliseconds: keep it for the next picture.
+pub fn Eye.open() -> Eye needs { Os } { Eye { engine: Os.eye_open() } }
+
+/// Whether Windows has a text reader. Without one `read` finds nothing.
+pub fn Eye.ready(e: Eye) -> bool { e.engine != 0 }
+
+pub fn Eye.close(move e: Eye) needs { Os } {
+    let Eye { engine } = move e
+    Os.eye_close(engine)
+}
+
+/// The lines in a grey picture of `w * h` points. Takes 15 to 30 milliseconds, so not on the main thread.
+/// Python cuts off what is behind the point when its grey has fractions; do the same to read the same.
+pub fn Eye.read(e: Eye, grey: [u8], w: u64, h: u64) -> Vec<Line> needs { Os } fails { Failed } {
+    if e.engine == 0 { return [] }
+    if w == 0 || h == 0 || grey.len() != w * h || w > 10000 || h > 10000 { fail Failed { code: 0x80070057 } }
+    let wrong: u32 = 0
+    let lines = Os.eye_read(e.engine, grey, w.to_u32(), h.to_u32(), mut wrong)
+    if lines == 0 { fail Failed { code: wrong } }
+    std.hot.box_into_inner<Vec<Line>>(lines)
+}
+
+// ---------- the objects of Windows ----------
+/// Windows.Foundation.Rect
+@repr(C) @derive(Copy)
+priv struct FloatRect { x: f32 = 0.0, y: f32 = 0.0, w: f32 = 0.0, h: f32 = 0.0 }
+
+/// Calls a function of an object by its address. All answer with 0 if it went well.
+priv shareable extern service Com {
+    @indirect fn leave(f: u64, this: u64) -> u32
+    @indirect fn query(f: u64, this: u64, @ptr iid: [u8], mut out: u64) -> u32
+    @indirect fn get(f: u64, this: u64, mut out: u64) -> u32
+    @indirect fn get_number(f: u64, this: u64, mut out: u32) -> u32
+    @indirect fn get_rect(f: u64, this: u64, mut out: FloatRect) -> u32
+    @indirect fn item(f: u64, this: u64, i: u32, mut out: u64) -> u32
+    @indirect fn give(f: u64, this: u64, thing: u64, mut out: u64) -> u32
+    @indirect fn ask(f: u64, this: u64, thing: u64, mut out: u8) -> u32
+    @indirect fn from_bytes(f: u64, this: u64, n: u32, bytes: u64, mut out: u64) -> u32
+    @indirect fn bitmap(f: u64, this: u64, buffer: u64, format: i32, w: i32, h: i32, mut out: u64) -> u32
+}
+
+@derive(Copy)
+priv struct Trouble { code: u32 }
+
+// the names Windows gives these interfaces, as they lie in memory
+const ENGINE_STATICS: [u8; 16] = [0x5A, 0xA8, 0xFF, 0x5B, 0x84, 0x33, 0x40, 0x35, 0x99, 0x40, 0x69, 0x91, 0x20, 0xD4, 0x28, 0xA8]
+const LANGUAGE_FACTORY: [u8; 16] = [0xAC, 0x52, 0x02, 0x9B, 0x27, 0x0C, 0xF8, 0x44, 0xB7, 0x92, 0x97, 0x93, 0xFB, 0x66, 0xC6, 0x3E]
+const BITMAP_STATICS: [u8; 16] = [0xDB, 0x85, 0x03, 0xDF, 0x2F, 0x67, 0x9D, 0x4A, 0x80, 0x6E, 0xC2, 0x44, 0x2F, 0x34, 0x3E, 0x86]
+const BUFFER_STATICS: [u8; 16] = [0x22, 0x7E, 0x0B, 0x32, 0xB0, 0x3C, 0xDF, 0x4C, 0x86, 0x63, 0x1D, 0x28, 0x91, 0x00, 0x65, 0xEB]
+const ASYNC_INFO: [u8; 16] = [0x36, 0, 0, 0, 0, 0, 0, 0, 0xC0, 0, 0, 0, 0, 0, 0, 0x46]
+const GRAY8: i32 = 62
+
+@export("win_eye_open")
+pub fn eye_open() -> u64 {
+    provide { std.Unsafe } {
+        provide { Os, Com } { try { find_engine()? } catch { Trouble { .. } => 0 } }
+    }
+}
+
+@export("win_eye_close")
+pub fn eye_close(engine: u64) {
+    provide { std.Unsafe } { provide { Os, Com } { leave(engine) } }
+}
+
+/// The lines in a box of `std.hot`, or 0 and what went wrong.
+@export("win_eye_read")
+pub fn eye_read(engine: u64, grey: std.ffi.Ptr<u8>, w: u32, h: u32, mut wrong: u32) -> u64 {
+    provide { std.Unsafe } {
+        provide { Os, Com } {
+            try { std.hot.box_new<Vec<Line>>(read_lines(engine, grey.raw(), w, h)?) } catch { Trouble { code } => { wrong = code; 0 } }
+        }
+    }
+}
+
+priv fn find_engine() -> u64 needs { Os, Com } fails { Trouble } {
+    // makes these objects usable on every thread, also on one that nobody prepared for them
+    let cookie: u64 = 0
+    fine(Os.com_for_all_threads(mut cookie))?
+    let engines = factory("Windows.Media.Ocr.OcrEngine", ENGINE_STATICS)?
+    defer leave(engines)
+    let languages = factory("Windows.Globalization.Language", LANGUAGE_FACTORY)?
+    defer leave(languages)
+    let engine: u64 = 0
+    for tag in ["en-US", "en-GB"] {
+        let name = make_string(tag)?
+        defer { let _ = Os.free_string(name) }
+        let language: u64 = 0
+        fine(Com.give(method(languages, 6), languages, name, mut language))?
+        defer leave(language)
+        let known: u8 = 0
+        fine(Com.ask(method(engines, 8), engines, language, mut known))?
+        if known != 0 {
+            fine(Com.give(method(engines, 9), engines, language, mut engine))?
+            break
+        }
+    }
+    if engine == 0 { fine(Com.get(method(engines, 10), engines, mut engine))? }
+    engine
+}
+
+priv fn read_lines(engine: u64, grey: u64, w: u32, h: u32) -> Vec<Line> needs { Os, Com } fails { Trouble } {
+    let buffers = factory("Windows.Security.Cryptography.CryptographicBuffer", BUFFER_STATICS)?
+    defer leave(buffers)
+    let buffer: u64 = 0
+    fine(Com.from_bytes(method(buffers, 9), buffers, w * h, grey, mut buffer))?
+    defer leave(buffer)
+    let bitmaps = factory("Windows.Graphics.Imaging.SoftwareBitmap", BITMAP_STATICS)?
+    defer leave(bitmaps)
+    let bitmap: u64 = 0
+    fine(Com.bitmap(method(bitmaps, 9), bitmaps, buffer, GRAY8, w.to_i32(), h.to_i32(), mut bitmap))?
+    defer leave(bitmap)
+
+    let job: u64 = 0
+    fine(Com.give(method(engine, 6), engine, bitmap, mut job))?
+    defer leave(job)
+    let info: u64 = 0
+    fine(Com.query(method(job, 0), job, ASYNC_INFO, mut info))?
+    defer leave(info)
+    let state: u32 = 0
+    // the reader works on a thread of Windows; looking every few milliseconds is cheaper than it sounds and needs no callback
+    while state == 0 {
+        fine(Com.get_number(method(info, 7), info, mut state))?
+        if state == 0 { Os.sleep(2) }
+    }
+    if state != 1 {
+        let code: u32 = 0
+        let _ = Com.get_number(method(info, 8), info, mut code)
+        fail Trouble { code: if code == 0 { 0x80004005 } else { code } }
+    }
+    let result: u64 = 0
+    fine(Com.get(method(job, 8), job, mut result))?
+    defer leave(result)
+    let lines: u64 = 0
+    fine(Com.get(method(result, 6), result, mut lines))?
+    defer leave(lines)
+    let out: Vec<Line> = []
+    for i in 0..size(lines)? {
+        let line: u64 = 0
+        fine(Com.item(method(lines, 6), lines, i, mut line))?
+        defer leave(line)
+        out.push(read_line(line)?)
+    }
+    out
+}
+
+priv fn read_line(line: u64) -> Line needs { Os, Com } fails { Trouble } {
+    let words: u64 = 0
+    fine(Com.get(method(line, 6), line, mut words))?
+    defer leave(words)
+    let out = Line { text: text_of(line)?, left: 0.0, top: 0.0, right: 0.0, bottom: 0.0, words: [] }
+    for i in 0..size(words)? {
+        let word: u64 = 0
+        fine(Com.item(method(words, 6), words, i, mut word))?
+        defer leave(word)
+        let r = FloatRect {}
+        fine(Com.get_rect(method(word, 6), word, mut r))?
+        let x = r.x.to_f64()
+        let y = r.y.to_f64()
+        let w = r.w.to_f64()
+        let h = r.h.to_f64()
+        let first = i == 0
+        if first || x < out.left { out.left = x }
+        if first || y < out.top { out.top = y }
+        if first || x + w > out.right { out.right = x + w }
+        if first || y + h > out.bottom { out.bottom = y + h }
+        out.words.push(Word { text: text_of(word)?, x, y, w, h })
+    }
+    out
+}
+
+/// The text of a line or a word: both have it in the same place.
+priv fn text_of(thing: u64) -> str needs { Os, Com } fails { Trouble } {
+    let s: u64 = 0
+    fine(Com.get(method(thing, 7), thing, mut s))?
+    let n: u32 = 0
+    let from = Os.string_units(s, mut n)
+    let units: Vec<u16> = Vec.filled<u16>(n.to_u64(), 0)
+    if n > 0 { Os.copy_units_out(mut units, from, n.to_u64() * 2) }
+    let _ = Os.free_string(s)
+    std.utf16.utf16_to_utf8_lossy(units)
+}
+
+/// How many things a list of Windows has.
+priv fn size(list: u64) -> u32 needs { Os, Com } fails { Trouble } {
+    let n: u32 = 0
+    fine(Com.get_number(method(list, 7), list, mut n))?
+    n
+}
+
+/// The object that makes others of this class.
+priv fn factory(class: str, iid: [u8]) -> u64 needs { Os } fails { Trouble } {
+    let name = make_string(class)?
+    let out: u64 = 0
+    let answer = Os.ro_factory(name, iid, mut out)
+    let _ = Os.free_string(name)
+    fine(answer)?
+    out
+}
+
+priv fn make_string(s: str) -> u64 needs { Os } fails { Trouble } {
+    let units = wide(s)
+    let out: u64 = 0
+    fine(Os.make_string(units, (units.len() - 1).to_u32(), mut out))?
+    out
+}
+
+/// The address of function number `slot` of an object: the object begins with the address of its table.
+priv fn method(this: u64, slot: u64) -> u64 needs { Os } {
+    let table: u64 = 0
+    Os.word_at(mut table, this, 8)
+    let f: u64 = 0
+    Os.word_at(mut f, table + slot * 8, 8)
+    f
+}
+
+priv fn leave(this: u64) needs { Os, Com } {
+    if this != 0 { let _ = Com.leave(method(this, 2), this) }
+}
+
+priv fn fine(answer: u32) fails { Trouble } {
+    if answer >= 0x80000000 { fail Trouble { code: answer } }
+}

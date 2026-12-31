@@ -1,0 +1,169 @@
+/// tracker.json: {"leagues": {name: {"tabs", "base", "since", "points"}}}, as Python's `json` writes it.
+namespace book
+
+priv fn read_leagues(raw: [u8]) -> Map<str, League> fails { std.json.Bad } {
+    let p = std.json.Pull.new(raw)
+    let out: Option<Map<str, League>> = .None
+    p.enter_object()?
+    while p.next_field_key()? is .Some(k) {
+        if std.text.from_utf8_lossy(k) != "leagues" {
+            p.skip_value()?
+            continue
+        }
+        let all: Map<str, League> = Map.new()
+        p.enter_object()?
+        while key(mut p)? is .Some(name) { all.insert(name.clone(), read_league(mut p)?) }
+        out = .Some(move all)
+    }
+    if !p.at_end() { fail lacking(p, "the end of the file") }
+    let .Some(all) = move out else { fail lacking(p, "leagues") }
+    all
+}
+
+priv fn lacking(p: std.json.Pull, what: str) -> std.json.Bad {
+    std.json.Bad { at: p.offset(), expected: what.clone(), found: std.json.Token.Missing }
+}
+
+/// The next name in an object, with its escapes read.
+priv fn key(mut p: std.json.Pull) -> Option<str> fails { std.json.Bad } {
+    let scratch = std.bytes.Bytes.new()
+    if p.next_field_key_bytes(mut scratch)? is .Some(k) { return .Some(std.text.from_utf8_lossy(k)) }
+    .None
+}
+
+priv fn read_league(mut p: std.json.Pull) -> League fails { std.json.Bad } {
+    let d = League {}
+    let there: u64 = 0
+    p.enter_object()?
+    while key(mut p)? is .Some(k) {
+        there += 1
+        match k {
+            "tabs" => {
+                p.enter_object()?
+                while key(mut p)? is .Some(tab) { d.tabs.insert(tab.clone(), read_tab(mut p)?) }
+            }
+            "base" => {
+                p.enter_object()?
+                while key(mut p)? is .Some(tab) { d.base.insert(tab.clone(), amounts(mut p)?) }
+            }
+            "since" => { if p.peek_kind()? is .Null { p.read_null()? } else { d.since = .Some(p.read_f64()?) } }
+            "points" => {
+                p.enter_array()?
+                while row(mut p)? {
+                    let when = real(mut p)?
+                    let values: Map<str, f64> = Map.new()
+                    next(mut p)?
+                    p.enter_object()?
+                    while key(mut p)? is .Some(tab) { values.insert(tab.clone(), p.read_f64()?) }
+                    d.points.push(Point { when, values, exalted: real(mut p)?, chaos: real(mut p)? })
+                    rest(mut p)?
+                }
+            }
+            _ => {
+                there -= 1
+                p.skip_value()?
+            }
+        }
+    }
+    if there < 4 { fail lacking(p, "tabs, base, since and points") }
+    d
+}
+
+priv fn read_tab(mut p: std.json.Pull) -> Tab fails { std.json.Bad } {
+    let items: Option<Map<str, i64>> = .None
+    let when: Option<f64> = .None
+    p.enter_object()?
+    while key(mut p)? is .Some(k) {
+        match k {
+            "items" => { items = .Some(amounts(mut p)?) }
+            "when" => { when = .Some(p.read_f64()?) }
+            _ => p.skip_value()?
+        }
+    }
+    let .Some(held) = move items else { fail lacking(p, "items") }
+    let .Some(seen) = when else { fail lacking(p, "when") }
+    Tab { items: held, when: seen }
+}
+
+priv fn amounts(mut p: std.json.Pull) -> Map<str, i64> fails { std.json.Bad } {
+    let out: Map<str, i64> = Map.new()
+    p.enter_object()?
+    while key(mut p)? is .Some(name) { out.insert(name.clone(), p.read_i64()?) }
+    out
+}
+
+priv fn write_leagues(leagues: Map<str, League>) -> std.bytes.Bytes {
+    let o = std.bytes.Bytes.new()
+    o.push_str("{\"leagues\":{")
+    let many = false
+    leagues.for_each { name, d =>
+        name_in(mut o, mut many, name)
+        o.push_str("{\"tabs\":{")
+        let more = false
+        d.tabs.for_each { tab, t =>
+            name_in(mut o, mut more, tab)
+            o.push_str("{\"items\":")
+            put_amounts(mut o, t.items)
+            o.push_str(",\"when\":${float(t.when)}}")
+        }
+        o.push_str("},\"base\":{")
+        more = false
+        d.base.for_each { tab, held =>
+            name_in(mut o, mut more, tab)
+            put_amounts(mut o, held)
+        }
+        o.push_str("},\"since\":${if d.since is .Some(s) { float(s) } else { "null" }},\"points\":[")
+        more = false
+        for p in d.points {
+            if more { o.push_str(",") }
+            more = true
+            o.push_str("[${p.when.to_i64()},{")
+            let inner = false
+            p.values.for_each { tab, v =>
+                name_in(mut o, mut inner, tab)
+                o.push_str(if v == 0.0 { "0" } else { float(v) })       // Python's sum of nothing is a whole number
+            }
+            o.push_str("},${float(p.exalted)},${float(p.chaos)}]")
+        }
+        o.push_str("]}")
+    }
+    o.push_str("}}")
+    o
+}
+
+priv fn name_in(mut o: std.bytes.Bytes, mut more: bool, name: str) {
+    if more { o.push_str(",") }
+    more = true
+    std.json.push_str_with(mut o, name, std.json.PutStrOptions { escape_del: true, escape_non_ascii: true })
+    o.push_str(":")
+}
+
+priv fn put_amounts(mut o: std.bytes.Bytes, held: Map<str, i64>) {
+    o.push_str("{")
+    let more = false
+    held.for_each { name, count =>
+        name_in(mut o, mut more, name)
+        o.push_i64(count)
+    }
+    o.push_str("}")
+}
+
+/// `repr(x)` of Python: the shortest text that reads back as this number.
+priv fn float(x: f64) -> str {
+    let out = ""
+    out.push_f64_shortest(x)
+    let e = out.find("e") ?? out.len()
+    if e < out.len() {                                          // 1e16 there is 1e+16, 1e-7 is 1e-07
+        let power = out[e + 1..out.len()].clone()
+        let size = without(without(power, "-"), "+")
+        return "${out[0..e].clone()}e${if x.abs() < 1.0 { "-" } else { "+" }}${if size.len() < 2 { "0" } else { "" }}$size"
+    }
+    if x == 0.0 || x.abs() >= 0.0001 { return out }
+    // 0.000012 there is 1.2e-05
+    let point = out.find(".") ?? 0
+    let from = point + 1
+    while from < out.len() && out.byte(from) == '0' { from += 1 }
+    let first = out[from..from + 1].clone()
+    let more = out[from + 1..out.len()].clone()
+    "${if x < 0.0 { "-" } else { "" }}$first${if more.is_empty() { "" } else { "." }}${more}e-0${from - point}"
+}

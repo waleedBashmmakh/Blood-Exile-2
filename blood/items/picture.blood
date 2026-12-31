@@ -1,0 +1,361 @@
+namespace items
+
+// ---------- lines read from a picture ----------
+/// A line read from a picture, with the usual misreadings put right.
+pub fn clean(line: str) -> str { Cleaner.new().clean(line) }
+
+/// The patterns of `clean`, made ready once for all lines of a picture.
+priv struct Cleaner { tagged: items.re.Re, right: items.re.Re, beside: items.re.Re, zero: items.re.Re, one: items.re.Re, percent: items.re.Re, open: items.re.Re, last: items.re.Re }
+
+priv fn Cleaner.new() -> Cleaner {
+    Cleaner {
+        tagged: items.re.Re.new(r"^\s*(?:[PST]\s?\d{1,2}\b[\s:.\-]*|\[[^\]]*\]\s*|[•·*]\s*)+", ""),
+        right: items.re.Re.new(r"\s+(?:\[?[PST]\s?\d{1,2}\]?|\[[^\]]*\])\s*$", ""),                 // a tier written on the right
+        beside: items.re.Re.new(r"(\d%?)\s*[(\[]\s*[\d.]+\s*-\s*[\d.]+\s*[)\]]", ""),              // the range beside a number
+        zero: items.re.Re.new(r"(?<=\d)[Oo](?=[\d%])|(?<=\d)[Oo]\b", ""),
+        one: items.re.Re.new(r"(?<![A-Za-z])[lI|](?=\d)|(?<=\d)[lI|](?=[\d%])", ""),
+        percent: items.re.Re.new(r"(\d)\s+%", ""),
+        open: items.re.Re.new(r"[a-z]{3}.*\s[\[(]", ""),
+        last: items.re.Re.new(r"\[?\(?\d+(?:\.\d+)?\s*[-–]\s*\d+(?:\.\d+)?\)?\]?\s*$", ""),
+    }
+}
+
+priv fn Cleaner.clean(c: Cleaner, raw: str) -> str {
+    let line = c.tagged.sub(raw.replace("—", "-").replace("–", "-").replace("’", "'"), "")
+    line = c.right.sub(line, "")
+    line = c.beside.sub(line, r"\1")
+    line = c.zero.sub(line, "0")
+    line = c.one.sub(line, "1")
+    line = c.percent.sub(line, r"\1%")
+    if c.open.has(line) { line = c.last.sub(line, "") }
+    items.re.strip(line).to_owned()
+}
+
+/// Looks up what a picture says among the sentences a base can have.
+priv struct Reader { known: Vec<Vec<u32>>, names: Vec<str> }
+
+priv fn Reader.new(names: [str]) -> Reader {
+    let out = Reader { known: [], names: [] }
+    for n in names {
+        out.known.push(chars_of(n))
+        out.names.push(n.clone())
+    }
+    out
+}
+
+/// The sentence a line stands for, also when a few letters were misread.
+priv fn Reader.look(r: Reader, pool: Pool, text: str) -> Option<str> {
+    let k = key(text)
+    if pool.lines.contains_str(k) { return .Some(k) }
+    let .Some(i) = close_match(chars_of(k), r.known, r.names, 0.84) else { return .None }
+    if r.names[i].count("#") == k.count("#") { .Some(r.names[i].clone()) } else { .None }
+}
+
+/// Goals from the lines of a picture. implicit: the keys of what the base has by itself, which stands above the rest.
+/// Returns (goals, how many lines looked like a modifier but were not understood).
+pub fn goals_from_lines(lines: [str], pool: Pool, implicit: [str]) -> (Vec<Goal>, u64) {
+    let cleaner = Cleaner.new()
+    let rows: Vec<str> = []
+    for l in lines { rows.push(cleaner.clean(l)) }
+    let own: Vec<str> = []
+    for k in implicit { insert_new(mut own, k.clone()) }
+    let reader = Reader.new(pool.lines.keys_view())
+    let letters = items.re.Re.new(r"[A-Za-z]{3}", "")
+    let number = items.re.Re.new(r"\d", "")
+    let verb = items.re.Re.new(r"\b(to|increased|adds|reduced|gain|level|regen\w*)\b", "i")
+    let label = items.re.Re.new(r"(level|quality|armour|evasion|shield|requires)[^a-z]*:|item level|requires", "i")
+    let goals: Vec<Goal> = []
+    let lost: u64 = 0
+    let used: Vec<str> = []
+    let i: u64 = 0
+    while i < rows.len() {
+        let step: u64 = 1
+        let line = rows[i].clone()
+        let k: Option<str> = .None
+        if letters.has(line) {
+            if i + 1 < rows.len() {                     // a long one goes on in the next line
+                let both = "$line ${rows[i + 1]}"
+                k = reader.look(pool, both)
+                if k is .Some(_) {
+                    step = 2
+                    line = move both
+                }
+            }
+            if k is .None { k = reader.look(pool, line) }
+        }
+        let .Some(sentence) = move k else {
+            if number.has(line) && verb.has(line) && !label.has(line) { lost += 1 }
+            i += step
+            continue
+        }
+        if goals.is_empty() && own.contains(sentence) {
+            own.retain { x => x != sentence }
+            i += step
+            continue
+        }
+        let more: Vec<str> = if i + step < rows.len() { [rows[i + step].clone()] } else { [] }
+        let pick = one_of(pool, reader, sentence, numbers(line), more)
+        if pick.place is .Some(p) {
+            if pick.two { step += 1 }
+            let lad = pool.ladder_at(p)
+            if used.contains(lad.key) {                 // the same twice: the first was the implicit of the base
+                goals.retain { g => !(g.keys.len() == 1 && g.keys[0] == lad.key) }
+            }
+            insert_new(mut used, lad.key.clone())
+            goals.push(Goal { keys: [lad.key.clone()], tier: std.num.max(pool.at(p).tier, 1), text: line })
+        }
+        i += step
+    }
+    // the first line of a tooltip is often the implicit of the base: it goes when there are too many
+    for side in ["prefix", "suffix"] {
+        while true {
+            let n: i64 = 0
+            for g in goals {
+                if g.side(pool) == side { n += 1 }
+            }
+            if n <= pool.most { break }
+            if goals.find_index({ g => g.side(pool) == side }) is .Some(first) { let _ = goals.remove(first)  catch { NotFound { .. } => break } }
+        }
+    }
+    (goals, lost)
+}
+
+/// Which modifier a line is. two: the line below belongs to it as well.
+@derive(Copy)
+priv struct Pick { place: Option<Place>, two: bool }
+
+/// more: the line below, if there is one.
+priv fn one_of(pool: Pool, reader: Reader, sentence: str, values: Vec<f64>, more: Vec<str>) -> Pick {
+    let single: Vec<Place> = []
+    let long: Vec<Place> = []
+    for p in places(pool, sentence) {
+        if pool.at(p).parts.len() == 1 { single.push(p) } else { long.push(p) }
+    }
+    let held = single.filter { p => pool.at(p).holds(values) }
+    if held.is_empty() && !long.is_empty() && !more.is_empty() {
+        // two sentences of one modifier under each other
+        if reader.look(pool, more[0]) is .Some(below) && below != sentence {
+            let pair = long.filter { p => keys_of(pool.at(p).parts).contains(below) }
+            if !pair.is_empty() {
+                let both = values.clone()
+                both.append_copy(numbers(more[0]))
+                let fits = pair.filter { p => pool.at(p).holds(both) }
+                if fits.is_empty() { fits = move pair }
+                let best = fits[0]
+                for p in fits {
+                    if pool.at(p).level < pool.at(best).level { best = p }
+                }
+                return Pick { place: .Some(best), two: true }
+            }
+        }
+    }
+    if !held.is_empty() {
+        let best = held[0]
+        for p in held {
+            let (a, b) = (pool.at(p), pool.at(best))
+            let (x, y) = (a.source != "roll", b.source != "roll")
+            if (if x != y { y } else { a.level < b.level }) { best = p }
+        }
+        return Pick { place: .Some(best), two: false }
+    }
+    if single.is_empty() { return Pick { place: .None, two: false } }
+    // the numbers were misread: the ladder with the most tiers, and there the tier that comes nearest
+    let n = single[0].ladder
+    for p in single {
+        if pool.ladder_at(p).mods.len() > pool.ladder_at(Place { ladder: n, special: false, at: 0 }).mods.len() { n = p.ladder }
+    }
+    let lad = pool.ladder_at(Place { ladder: n, special: false, at: 0 })
+    if lad.mods.is_empty() { return Pick { place: .Some(Place { ladder: n, special: true, at: 0 }), two: false } }
+    let tier: i64 = if values.is_empty() { 0 } else { tier_for(lad, std.f64.abs(values[0])) }
+    Pick { place: .Some(Place { ladder: n, special: false, at: std.num.max(tier - 1, 0).to_u64() }), two: false }
+}
+
+/// A base that can have what stands in a picture, for when its name is not on it. `.None` if nothing fits.
+pub fn kind_of(lines: [str], facts: Facts) -> Option<str> {
+    let letters = items.re.Re.new(r"[A-Za-z]{3}", "")
+    let cleaner = Cleaner.new()
+    let keys: Vec<str> = []
+    for l in lines {
+        if letters.has(l) { insert_new(mut keys, key(cleaner.clean(l))) }
+    }
+    // the last base of every group stands for it
+    let groups: Map<u64, str> = Map.new()
+    for i in 0..facts.affixes.bases.len() { let _ = groups.put(facts.affixes.bases.values_view()[i].group, facts.affixes.bases.keys_view()[i].clone()) }
+    let best: Option<str> = .None
+    let most: f64 = 0.0
+    for base in groups.values_view() {
+        let p = Pool.new(facts, base) catch { NotFound { .. } => continue }
+        let n: f64 = 0.0
+        for k in keys {
+            if p.lines.contains_str(k) { n += 1.0 }
+        }
+        n -= p.ladders.len().to_f64() / 10000.0         // of two that fit, the more special one
+        if n > most {
+            best = .Some(base.clone())
+            most = n
+        }
+    }
+    best
+}
+
+/// The base named in a picture, or `.None`.
+pub fn class_in(lines: [str], facts: Facts) -> Option<str> {
+    let bases: Map<str, str> = Map.new()                // the game writes in capitals
+    for b in facts.affixes.bases.keys_view() { let _ = bases.put(items.re.lower(b), b.clone()) }
+    let names = Reader.new(bases.keys_view())
+    for n in 0..std.num.min(lines.len(), 10) {
+        let l = items.re.lower(items.re.strip(lines[n]).to_owned())
+        if l.starts_with("superior ") { l = l[9..].clone() }
+        if bases.lookup_str(l) is .Some(b) { return .Some(b) }
+        let word = chars_of(l)
+        if word.len() > 5 && close_match(word, names.known, names.names, 0.88) is .Some(i) { return .Some(bases.values_view()[i].clone()) }
+        // "Virile Sapphire Ring of Magma"
+        let inside: Option<u64> = .None
+        for i in 0..names.known.len() {
+            let size = names.known[i].len()
+            if size <= 6 || inside is .Some(old) && names.known[old].len() >= size { continue }
+            if has_word(l, names.names[i]) { inside = .Some(i) }
+        }
+        if inside is .Some(i) { return .Some(bases.values_view()[i].clone()) }
+    }
+    .None
+}
+
+/// Whether a name stands in a text with no letter or digit against either end (`\bname\b`).
+priv fn has_word(text: str, name: str) -> bool {
+    let from: u64 = 0
+    while from + name.len() <= text.len() {
+        let i = text.find_from(name, from) catch { NotFound { .. } => return false }
+        let end = i + name.len()
+        let left = i > 0 && items.re.is_word(items.re.before(text, i).0)
+        let right = end < text.len() && items.re.is_word(items.re.at(text, end).0)
+        if left != items.re.is_word(items.re.at(name, 0).0) && right != items.re.is_word(items.re.before(name, name.len()).0) { return true }
+        from = items.re.at(text, i).1
+    }
+    false
+}
+
+/// A word with its place in a picture, as Windows reads them.
+pub struct Seen { pub text: str, pub left: f64, pub top: f64, pub right: f64, pub bottom: f64 }
+
+/// A line of text that grows. `pieces` are (left, text).
+priv struct Row { middle: f64, pieces: Vec<(f64, str)>, left: f64, right: f64 }
+
+/// The lines of text in a picture: joins what Windows found beside each other. The second half of `read_picture`; the first,
+/// which asks Windows, belongs to `win`: the brightest of the three colours of every pixel, made larger by
+/// `min(2 if height < 900 else 1, 2500 / the longer side)`.
+pub fn rows_of(found: [Seen]) -> Vec<str> {
+    let sorted = found.to_vec()
+    sorted.sort_by { a, b => largest_first((b.top + b.bottom) / 2.0, (a.top + a.bottom) / 2.0) }
+    let rows: Vec<Row> = []
+    for s in sorted {
+        let middle = (s.top + s.bottom) / 2.0
+        let tall = s.bottom - s.top
+        // one line in two pieces; what stands further away belongs to something else
+        let same = rows.find_index { r => std.f64.abs(r.middle - middle) < tall * 0.5 && std.num.max(s.left - r.right, r.left - s.right) < tall * 1.6 }
+        if same is .Some(i) {
+            rows[i].pieces.push((s.left, s.text.clone()))
+            rows[i].left = std.num.min(rows[i].left, s.left)
+            rows[i].right = std.num.max(rows[i].right, s.right)
+        } else { rows.push(Row { middle, pieces: [(s.left, s.text.clone())], left: s.left, right: s.right }) }
+    }
+    let out: Vec<str> = []
+    for r in move rows {
+        let pieces = r.pieces.clone()
+        pieces.sort_by { a, b => if a.0 != b.0 { largest_first(b.0, a.0) } else { a.1.cmp(b.1) } }
+        let texts: Vec<str> = []
+        for p in pieces { texts.push(p.1.clone()) }
+        out.push(std.text.join(texts, " "))
+    }
+    out
+}
+
+// ---------- Python's difflib ----------
+priv fn chars_of(s: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for c in s.chars() {
+        let x: u32 = c
+        out.push(x)
+    }
+    out
+}
+
+/// `difflib.get_close_matches(word, possibilities, 1, cutoff)`: the place of the best, or `.None`.
+priv fn close_match(word: Vec<u32>, all: Vec<Vec<u32>>, names: Vec<str>, cutoff: f64) -> Option<u64> {
+    let there: Map<u32, Vec<u64>> = Map.new()
+    for j in 0..word.len() { there.push_entry(word[j], j) }
+    let count: Vec<i64> = Vec.filled(256, 0)
+    for c in word { count[(c % 256).to_u64()] += 1 }
+    // in a long text it leaves out the letters that are everywhere
+    if word.len() >= 200 {
+        let often = word.len() / 100 + 1
+        there.retain { _, at => at.len() <= often }
+    }
+    let best: Option<u64> = .None
+    let top: f64 = 0.0
+    for i in 0..all.len() {
+        let a = all[i]
+        let both = (a.len() + word.len()).to_f64()
+        if both > 0.0 {
+            // no more letters can match than both have
+            if 2.0 * std.num.min(a.len(), word.len()).to_f64() / both < cutoff { continue }
+            let left = count.clone()
+            let shared: f64 = 0.0
+            for c in a {
+                let n = (c % 256).to_u64()
+                if left[n] > 0 { shared += 1.0 }
+                left[n] -= 1
+            }
+            if 2.0 * shared / both < cutoff { continue }
+        }
+        let r = if both > 0.0 { 2.0 * matching(a, word, there).to_f64() / both } else { 1.0 }
+        if r < cutoff { continue }
+        let better = if best is .Some(b) { r > top || r == top && names[i].cmp(names[b]) is .Greater } else { true }
+        if better {
+            best = .Some(i)
+            top = r
+        }
+    }
+    best
+}
+
+/// How many letters stand in the common pieces of both, as `SequenceMatcher` finds them: the longest, then left and right of it.
+priv fn matching(a: view Vec<u32>, b: Vec<u32>, there: Map<u32, Vec<u64>>) -> u64 {
+    let total: u64 = 0
+    let todo: Vec<(u64, u64, u64, u64)> = [(0, a.len(), 0, b.len())]
+    let before: Vec<u64> = Vec.filled(b.len() + 1, 0)       // how long the piece is that ends at each letter of b
+    let now: Vec<u64> = Vec.filled(b.len() + 1, 0)
+    while (try todo.pop()).ok() is .Some(part) {
+        let (alo, ahi, blo, bhi) = part
+        let (i0, j0, size) = (alo, blo, 0u64)
+        for x in mut before { x = 0 }
+        for i in alo..ahi {
+            for x in mut now { x = 0 }
+            if there.get_view(a[i]) is .Some(at) {
+                for j in at {
+                    if j < blo { continue }
+                    if j >= bhi { break }
+                    let k = before[j] + 1
+                    now[j + 1] = k
+                    if k > size {
+                        i0 = i + 1 - k
+                        j0 = j + 1 - k
+                        size = k
+                    }
+                }
+            }
+            std.mem.swap(mut before, mut now)
+        }
+        while i0 > alo && j0 > blo && a[i0 - 1] == b[j0 - 1] {
+            i0 -= 1
+            j0 -= 1
+            size += 1
+        }
+        while i0 + size < ahi && j0 + size < bhi && a[i0 + size] == b[j0 + size] { size += 1 }
+        if size == 0 { continue }
+        total += size
+        if alo < i0 && blo < j0 { todo.push((alo, i0, blo, j0)) }
+        if i0 + size < ahi && j0 + size < bhi { todo.push((i0 + size, ahi, j0 + size, bhi)) }
+    }
+    total
+}

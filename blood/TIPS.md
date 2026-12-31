@@ -1,0 +1,42 @@
+# Tips for others (one line each, append only)
+
+- `blood check` and `blood test` cover the whole workspace unless you name a package; always name yours, other parts may be broken for a moment.
+- Windows packages with a window need `ui`/`ui.app` with `allow_ffi: true`; see `docs/guide/ui.md` and `pkg/ui/app/spec.blood` (`OverlayHud`, `FloatingPanel`).
+- Official packages can be fetched now (`env.sh` sets BLOOD_GIT to a small go-between): in your own folder run `blood pkg add regex` or `blood pkg add zip`. If it asks for a `Grant` in `workspace.blood`, you may add exactly that `Grant` there (append, touch nothing else).
+- A half-written file of another part stops `blood check` for everybody (all files are parsed first). Work in a workspace of your own in your temp folder: copy `workspace.blood`, `package.lock`, your part and sound copies of the parts you need, and list only those as members. Save to the project folder when your part checks.
+- One part that does not load stops `check` for all. Work in a private copy: your folder plus a `workspace.blood` with only your members in your temp folder, copied over before each run.
+- `std.path.parent` and `std.path.join` know only `/`, also on Windows (`parent("C:\\a\\b")` is ""): use `std.path.parent_in(std.path.host_flavor(), p)` and `join_in`, or a file lands in the current folder.
+- `a ?? b == c` reads as `a ?? (b == c)`: write `(a ?? b) == c`.
+- `Map.remove` and `take_or` move the last entry into the hole; to keep Python's dict order use `shift_remove`, and `replace` to take a value out while you change it.
+- Python's `sum` of floats is compensated since 3.12, so plain adding differs in the last digit: `total` in `book/numbers.blood`.
+- Tests that need real files: `provide { std.sys.Host } { … }`, a `TempDir.new()?` and right after it `defer std.r#test.TempDir.close_quiet(move folder)`.
+- `std.path.join`, `parent` and `file_name` only know `/`, also on Windows: use `std.path.join_in(std.path.host_flavor(), a, b)` and its `_in` sisters.
+- `x.clone()` of a `str` parameter can still count as borrowed from the caller's view ("view_escapes"); `"$x"` makes a text of its own.
+- A `pub fn main()` that provides `std.sys.Host` is refused in a package that `app` lists in `deps`, and then `check` stops for everybody: put such a program in its own small package.
+- `std.sys.Host` and another layer for one of its services do not fit in the same `provide`: nest them, the inner one counts.
+- Regular expressions as Python has them: `items.re.Re.new(r"…", "i")` with `search`, `begins` (`re.match`), `full`, `all`, `sub`, `split`; compared with Python's `re` on some 190,000 texts. `items.fmt_g` is `:g`, `items.round1` is `round(x, 1)`, `items.py_sum` is `sum()` of floats, `items.re.lower` and `strip` are Python's.
+- `s.push_f64_shortest(x)` is Python's `repr`, but writes `1.2e29` for `1.2e+29`; `std.text.fmt_f64_fixed_ties_even(x, 2)` is `f"{x:.2f}"`.
+- `blood test` runs in the folder of the workspace: the shared data are at `../data`, your answers at `<part>/cases/…`.
+- A package that others name in `deps` can't hold a program (`main` may neither provide its own ffi services nor call an export). Put it into a nested package (`win/trial/package.blood`) and name that in the workspace.
+- `ui.app.Runner` sleeps at most 16 ms as soon as two windows are open (62 turns a second for nothing). `win/loop/loop.blood` shows how to sleep properly and how events of Windows and of other threads wake it.
+- An `extern service` can't be replaced by a layer in tests. Put an ordinary service in front of what a test must not touch, as `win.Desktop` does.
+- `std.os.args()` has no program name in front: the first argument is `args[0]`.
+- `blood test` builds without optimisation and stops a test after 30 s. Number crunching is ten times faster with `--release`; a long test gets its own limit with `@timeout(ms: 180000)` in front of `test`.
+- Fast shuffles: bytes with `std.simd.u8x16.swizzle` (255 gives 0); for `f32` lanes write `to_array` and `from_array`, the compiler makes one instruction of it. A closure that captures cannot be kept in a `let`: write a small `priv fn`.
+- COM without a C file: an object of ours is a block from `CoTaskMemAlloc` whose table holds the addresses of `@c_fn` functions; a method of a foreign object is called through an `@indirect` extern service, which only works inside an `@export`/`@c_fn` function that provides `std.Unsafe`. All of it is in `temple/com.blood`.
+- To put something at an exact spot of a window: `v.stack_at(name, k, ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: x, top: y } })`. A helper of your own that takes the body as a closure is refused ("view_escapes"); let it return the `Box` instead.
+- Words in a `button_box` of fixed height stick to its upper edge; `text_trim: .Cap` in the style puts them in the middle.
+- `ui` counts in points, Python in pixels: at 150 % a size like `max(9, round(px))` has to be worked out in pixels and divided afterwards (`temple.draw.Scale`).
+- `"$x"` of an enum with `Show` has the type in front: `Tone.Live`.
+- `text_box` of `ui` paints neither `bg` nor a border of its style: put it into a box that has them (`app.hud.tag`).
+- Half-transparent colours that lie on each other inside one window are mixed in linear light and come out brighter than in Qt. On our own panels use the finished colour, without alpha.
+- `provide { std.sys.Host, MyClock }` is refused, for `Host` has a clock already: read files under `Host` first, then open a second `provide { MyClock }` (`app/tracker_window_tests.blood`).
+- `v.on_click` (and `on_input`, `on_key`) belongs to the node that was closed last: in a row or column it has to come first, before the children. At the end it lands on the last child, and replaces the message of a button there.
+- A line of text that is cut with "…" and stands in the middle of its height: `text_trim: .Cap` in the style and a `text_box` with a fixed height. `ui` does both by itself (`app.sheet` `line`).
+- `ev.x` and `ev.y` of `on_input` and `on_input_masked` count from the corner of the node, not of the window.
+- The first window of a program takes `ui` 200 to 500 ms, the others 10 to 20 ms, as long as one window is there. When the last one closes, the next pays again.
+- Hundreds of rows in `v.scroll`: lay out only those near `scene.scroll_of(id)` and put a spacer for the others; read the place in every turn through `runner.take_slot` (`app.sheet.turn`).
+- What `ui` really got can be tested without a window: `Scene.step_with` with `ui.FakeShell` and `ui.OutlineText`, then the texts in `scene.slab.v.decl` and clicks with `scene.input_with` (`app/sheet_tests.blood`).
+- A view into something three levels deep (`pages[i].parts[k].blocks[b].rows[r]`) is refused as "view_escapes" when it is returned: go there in two small functions that each return a view (`book.Page.row`).
+- `ui.Mods.cmd` is Ctrl on Windows (`ctrl` is the Windows key): Ctrl+V is `ui.Mods { cmd: true }`.
+- A click gives no window of ours the keyboard: a field needs `on_input_masked(.Focus)` and `win.bring_to_front` (`keyboard` and `again` in `app/main.blood`). `app/clicks_tests.blood` clicks and types through the windows without showing them.

@@ -1,6 +1,6 @@
 // Rebuilds data/sheet.json.gz (the facts of the cheat sheet, in the game's own words) from the installed game.
 // Run it after every patch. Reads files on disk only; the game does not have to run. The names of tradeable
-// items and the ids for trade searches come from the public lists of pathofexile.com.
+// items come from the public lists of pathofexile.com, the odds of modifiers from poe2db.tw.
 //
 //   cd tools
 //   npm install --prefix . --ignore-scripts pathofexile-dat
@@ -167,6 +167,9 @@ const REWARD = /^map_(map_item_drop_chance|monster_potency|item_drop_rarity|pack
 {
   sheet.penalty = (await table('ResistancePenaltyPerAreaLevel')).map(r => [r.AreaLevel, r.Penalty]).filter((r, i, a) => !i || a[i - 1][1] !== r[1])
   const monsters = await table('MonsterVarieties')
+  // where nothing attacks: towns, hideouts, and the halls that belong to a league
+  const calm = /^(PersonalHideout|GuildHideout|PlayerAtlasHideout|Hideout(?!.*Claimable)|Abyss_Hub|IncursionHub|Conquerors_TownMap|MapUniqueMerchant0[12]_|Map_HildaCampsite)/
+  sheet.friendly = (await table('WorldAreas')).filter(a => a.IsTown || a.IsHideout || calm.test(a.Id)).map(a => a.Id)
   sheet.areas = Object.fromEntries((await table('WorldAreas')).filter(a => !unused(a.Name)).map(a => [a.Id, [plain(a.Name), a.AreaLevel, a.Act, [...new Set(a.Bosses_MonsterVarietiesKeys.map(b => plain(monsters[b]?.Name)).filter(n => !unused(n)))]]]))
 }
 
@@ -183,7 +186,102 @@ const REWARD = /^map_(map_item_drop_chance|monster_potency|item_drop_rarity|pack
   sheet.gems = Object.fromEntries(Object.entries(gems).filter(([n]) => known.has(n)).sort())
 }
 
+// ---- for the crafting adviser: what Essences, bones and Forgemarks can add to each kind of base, and how likely
+// each modifier is. The game's files do not say how likely; poe2db.tw publishes what players measured.
+async function crafting(groups, kept, list) {
+  const fam = await table('ModFamily'), names = (m) => m.Families.map(f => fam[f].Id).sort().join()
+  const add = (i) => { if (!kept.has(i)) { const m = mods[i]; kept.set(i, list.length); list.push([plain(m.Name), kind(m), m.Level, m.Families.join('.'), say(about, statsOf(m))]) } return kept.get(i) }
+  const at = new Map([...kept].map(([i, n]) => [n, i])), rolls = (m, on) => (spawns(m).find(([t]) => on.has(t))?.[1] ?? 0) > 0
+
+  // how likely: one page for each kind of base, asked for slowly
+  const pages = new Map(), fetched = async (name) => {
+    let found = null, missing = false
+    for (let t = 0; t < 4 && !found && !missing; t++) {
+      if (t) await new Promise(ok => setTimeout(ok, 2000 * t))
+      try {
+        const r = await fetch('https://poe2db.tw/us/' + name, {headers: {'User-Agent': 'poe2-stash-overlay'}}), text = r.ok ? await r.text() : ''
+        missing = r.status === 404 || r.ok && !text.includes('new ModsView(')
+        const from = text.indexOf('new ModsView(')
+        if (from > 0) {
+          const list = text.indexOf('"normal":[', from) + 9
+          let deep = 0, quoted = false, end = list
+          for (; end < text.length; end++) {
+            const c = text[end]
+            if (quoted) { if (c === '\\') end++; else if (c === '"') quoted = false } else if (c === '"') quoted = true
+            else if (c === '[') deep++; else if (c === ']' && !--deep) break
+          }
+          found = JSON.parse(text.slice(list, end + 1))
+        }
+      } catch {}
+    }
+    if (!found) console.warn('poe2db.tw: no odds on the page ' + name)
+    await new Promise(ok => setTimeout(ok, 500))
+    pages.set(name, found ?? [])
+  }
+  const bare = (t) => t.replace(/<br\s*\/?>/g, ' ').replace(/<[^>]+>/g, '').replace(/&[a-z]+;/g, ' ').replace(/[-+(]*[\d.]+(\s*[^\d\sa-zA-Z%]{1,3}\s*[\d.]+\)?)?/g, '#').replace(/[^#a-z%]/gi, '').toLowerCase()
+  const said = (n) => bare(list[n][4].map(p => p.t.replace(/[+-]?#/g, '1')).join(' '))
+  const key = (gen, level, name, families) => [gen, level, name.trim(), families].join('|')
+  const pageOf = (g) => {
+    const attr = g.tags.find(t => /_armour$/.test(t))?.replace('_armour', '')
+    const name = /^(Gloves|Boots|Helmets|Body Armours)$/.test(g.cls) ? attr && `${g.cls}_${attr}` : g.cls === 'Jewels' ? Object.keys(bases_).find(b => bases_[b][0] === g.id) : g.cls
+    return name?.replace(/ /g, '_')
+  }
+  const wanted = [...new Set(groups.map(pageOf).filter(Boolean))]
+  await Promise.all([0, 1, 2].map(async () => { while (wanted.length) await fetched(wanted.shift()) }))
+  for (const g of groups) {
+    const rows = pages.get(pageOf(g)) ?? []
+    const by = new Map()
+    for (const r of rows) { const k = key(r.ModGenerationTypeID, r.Level, r.Name, [...r.ModFamilyList].sort().join()); by.set(k, [...(by.get(k) ?? []), r]) }
+    g.w = g.mods.map(n => {
+      const m = mods[at.get(n)], same = by.get(key(m.GenerationType, m.Level, plain(m.Name), names(m))) ?? []
+      const r = same.length > 1 ? same.find(r => bare(r.str) === said(n)) : same[0]
+      return r && +r.DropChance > 1 ? +r.DropChance : 0
+    })
+  }
+  // where nobody has measured yet: what the same modifier has on other bases, else what is usual for its strength
+  const seen = new Map(), middle = (l) => l.sort((a, b) => a - b)[l.length >> 1]
+  const ids = (n) => { const m = mods[at.get(n)]; return [`${m.GenerationType}|${names(m)}|${m.Level}`, `${m.GenerationType}|${names(m)}`] }
+  for (const g of groups) g.mods.forEach((n, i) => { if (g.w[i]) for (const k of ids(n)) seen.set(k, [...(seen.get(k) ?? []), g.w[i]]) })
+  for (const g of groups) {
+    g.sure = Math.round(100 * g.w.filter(Boolean).length / g.w.length)
+    const usual = middle(g.w.filter(Boolean)) ?? 500
+    g.w = g.w.map((w, i) => w || middle([...(seen.get(ids(g.mods[i])[0]) ?? seen.get(ids(g.mods[i])[1]) ?? [usual])]))
+  }
+
+  const ess = await table('Essences'), targets = await table('EssenceTargetItemCategories'), rows = await table('EssenceMods')
+  const swaps = (name) => /^Removes/.test(sheet.items[name]?.[1] ?? '')
+  const abyss = mods.map((m, i) => [m, i]).filter(([m]) => m.Domain === 28 && [1, 2].includes(m.GenerationType)), lord = (m) => ['amanamu', 'kurgal', 'ulaman'].findIndex(l => m.ImplicitTags.some(t => tags[t].Id === l + '_mod'))
+  const lords = (await table('ConquerorsCurrencyTypes')).filter(r => r['?5'] != null), marksOf = (m) => base[lords.find(r => m.ImplicitTags.includes(r['?5']))?.['?0']]?.Name ?? ''
+  const blood = mods.map((m, i) => [m, i]).filter(([m]) => m.Domain === 30 && [1, 2].includes(m.GenerationType))
+  for (const g of groups) {
+    g.ess = []
+    for (const r of rows) {
+      const name = base[ess[r.Essence].BaseItemType].Name
+      if (!targets[r.TargetItemCategory]?.ItemClasses.includes(g.classId) || !sheet.items[name]) continue
+      let out = r.Mod != null ? [[r.Mod, 1]] : r.OutcomeMods.map((m, i) => [m, r.OutcomeModWeights[i] || 1])
+      const fit = out.filter(([m]) => rolls(mods[m], g.on))
+      if (r.Mod == null && fit.length) out = fit
+      out = out.filter(([m]) => mods[m] && [1, 2].includes(mods[m].GenerationType) && say(about, statsOf(mods[m])).length)
+      const all = out.reduce((n, o) => n + o[1], 0)
+      if (out.length) g.ess.push([name, swaps(name) ? 1 : 0, out.map(([m, w]) => [add(m), +(w / all).toFixed(3)])])
+    }
+    g.des = abyss.filter(([m]) => rolls(m, g.on)).map(([m, i]) => [add(i), lord(m)])
+    g.blood = blood.filter(([m]) => rolls(m, g.on) && say(about, statsOf(m)).length).map(([m, i]) => [add(i), marksOf(m)])
+  }
+  const cls = (l) => [...new Set(l.map(c => classes[c].Name))]
+  const marks = (await table('ConquerorsCurrencyTypes')).filter(r => sheet.items[base[r['?0']]?.Name] && !r['?8'])
+  sheet.craft = {
+    groups: groups.map(g => ({w: g.w, sure: g.sure, ess: g.ess, des: g.des, blood: g.blood})),
+    bones: (await table('AbyssBenchTicketTypes')).map(r => [base[r.BaseItemType].Name, cls(r.UsableOnItemClasses), r.MaximumItemLevel, r.MinimumModLevel, r['?3'], +r['?6'].toFixed(2), r['?7'] ? 1 : 0]),
+    marks: marks.map(r => [base[r['?0']].Name, cls(r.ItemClasses), r['?2'], r['?3'], r['?5'] != null ? 1 : 0]),
+    sizes, implicits,
+    tags: list.map((_, n) => { const i = [...kept].find(([, k]) => k === n)[0]; return mods[i].ImplicitTags.map(t => tags[t].Id).filter(t => CATALYST.has(t)) }),
+  }
+}
+const CATALYST = new Set(['life', 'mana', 'defences', 'attribute', 'fire', 'cold', 'lightning', 'chaos', 'physical', 'attack', 'caster', 'speed', 'minion'])
+
 // ---- modifiers of items: which can be on which base, and how strong they get
+const bases_ = {}, sizes = {}, implicits = {}
 {
   const kept = new Map(), list = [], parents = new Map()
   async function inherited(path) {
@@ -201,19 +299,23 @@ const REWARD = /^map_(map_item_drop_chance|monster_potency|item_drop_rarity|pack
   }
   const pool = mods.map((m, i) => [m, i]).filter(([m]) => [1, 11].includes(m.Domain) && [1, 2].includes(m.GenerationType) && m.Name && spawns(m).some(([, w]) => w))
   const wanted = new Set((await site('items')).filter(g => ['accessory', 'armour', 'jewel', 'weapon'].includes(g.id)).flatMap(g => g.entries.filter(e => !e.flags?.unique).map(e => e.type)))
-  const groups = new Map(), bases = {}
+  const groups = new Map(), bases = bases_
   for (const b of base) {
     if (![1, 11].includes(b.ModDomain) || !wanted.has(b.Name) || bases[b.Name]) continue
     const on = new Set([...b.Tags.map(t => tags[t].Id), ...await inherited(b.InheritsFrom), 'default'])
     const can = pool.filter(([m]) => m.Domain === b.ModDomain && (spawns(m).find(([t]) => on.has(t))?.[1] ?? 0) > 0)
     if (!can.length) continue
     const key = can.map(([, i]) => i).join()
-    if (!groups.has(key)) groups.set(key, {id: groups.size, cls: classes[b.ItemClass].Name, tags: [...on].filter(t => /^(str|dex|int)(_(dex|int))*(_armour|_shield|jewel)$|^(str|dex|int)jewel/.test(t)), mods: can.map(([m, i]) => {
+    if (!groups.has(key)) groups.set(key, {id: groups.size, on, classId: b.ItemClass, cls: classes[b.ItemClass].Name, tags: [...on].filter(t => /^(str|dex|int)(_(dex|int))*(_armour|_shield|jewel)$|^(str|dex|int)jewel/.test(t)), mods: can.map(([m, i]) => {
       if (!kept.has(i)) { kept.set(i, list.length); list.push([plain(m.Name), kind(m), m.Level, m.Families.join('.'), say(about, statsOf(m))]) }
       return kept.get(i)
     })})
     bases[b.Name] = [groups.get(key).id, b.DropLevel]
+    sizes[b.Name] = [b.Width, b.Height]
+    const own = (b.Implicit_Mods ?? b.Implicit_ModsKeys ?? []).flatMap(i => mods[i] ? say(about, statsOf(mods[i])).map(p => p.t) : [])
+    if (own.length) implicits[b.Name] = own
   }
+  await crafting([...groups.values()], kept, list)
   sheet.affixes = {mods: list.map(m => [...m.slice(0, 4), m[4].map(p => [p.t, p.r])]), groups: [...groups.values()].map(g => [g.cls, g.tags, g.mods]), bases}
 }
 
@@ -226,10 +328,12 @@ const REWARD = /^map_(map_item_drop_chance|monster_potency|item_drop_rarity|pack
     const into = (trade[g.id] ??= {})
     for (const e of g.entries) into[same(e.text)] ??= e.id.slice(g.id.length + 1)
   }
+  trade.static = {}
+  for (const g of await site('static')) for (const e of g.entries) if (e.text && e.id !== 'sep') trade.static[e.text] ??= e.id
   sheet.trade = trade
 }
 
 fs.writeFileSync(OUT, gzipSync(JSON.stringify(sheet), {level: 9}))
 console.log(`Path of Exile 2 ${sheet.patch}: ${(fs.statSync(OUT).size / 1024).toFixed(0)} KB`)
-for (const [k, v] of Object.entries(sheet)) if (typeof v === 'object') console.log(' ', k, Array.isArray(v) ? v.length : k === 'affixes' ? `${v.mods.length} modifiers, ${v.groups.length} kinds of base, ${Object.keys(v.bases).length} bases` : Object.keys(v).length)
+for (const [k, v] of Object.entries(sheet)) if (typeof v === 'object') console.log(' ', k, Array.isArray(v) ? v.length : k === 'craft' ? `odds known: ${v.groups.filter(g => g.sure > 50).length} of ${v.groups.length} kinds of base` : k === 'affixes' ? `${v.mods.length} modifiers, ${v.groups.length} kinds of base, ${Object.keys(v.bases).length} bases` : Object.keys(v).length)
 if (unsaid.size) console.log('without a sentence:', [...unsaid].length, [...unsaid].slice(0, 25).join(' | '))

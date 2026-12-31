@@ -1,0 +1,49 @@
+/// One look at poe.ninja and one at the trade site, to see that `Net.Windows` works and the sites still answer as we think.
+/// Four questions, only when started by hand; the answers are kept in the folder it is given. It is no member of the
+/// workspace, because a program beside `app` may not ask for the whole machine. To run it, copy `items`, `trade` and this
+/// folder into a workspace of their own: `blood run live.main -- FOLDER`.
+namespace live
+
+/// Writes down every answer that comes through.
+priv layer Kept(folder: str): trade.Net needs { trade.Net, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let n: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    fn send(request: trade.Request) -> trade.Reply fails { trade.Offline } {
+        let i = n.fetch_add(1, .Relaxed)
+        if i >= 4 { fail trade.Offline { why: "enough asked" } }
+        let from = std.sys.Clock.now()
+        let r = trade.Net.send(request)?
+        let ms = (std.sys.Clock.now() - from) / 1_000_000
+        std.sys.Stdio.eprintln("$i ${request.method} ${request.url} -> ${r.status}, ${r.body.len()} bytes, $ms ms; next in ${trade.pause_of(r)} s; limits ${r.header("X-Rate-Limit-Ip")} state ${r.header("X-Rate-Limit-Ip-State")}")
+        std.sys.Fs.write_atomic("$folder/$i.json", r.body) catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("  not kept") }
+        r
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, trade.WinHttp, trade.Net.Windows } {
+        let args = std.os.args()
+        if args.len() < 1 { std.sys.Stdio.eprintln("give a folder for the answers"); return 2 }
+        provide { Kept(args[0]) } {
+            asks() catch {
+                trade.Offline { why } => { std.sys.Stdio.eprintln("offline: $why"); return 1 },
+                trade.Pause { seconds } => { std.sys.Stdio.eprintln("${trade.Pause { seconds }}"); return 1 },
+                trade.Refused { why } => { std.sys.Stdio.eprintln(why); return 1 },
+            }
+        }
+    }
+    0
+}
+
+priv fn asks() needs { trade.Net, std.sys.Stdio, std.sys.Clock } fails { trade.Offline, trade.Pause, trade.Refused } {
+    let league = trade.leagues()?[0]
+    std.sys.Stdio.eprintln("league: $league")
+    let r = trade.Net.send(trade.Request { url: "${trade.BASE}economy/exchange/current/overview?league=${trade.quote(league)}&type=Currency" })?
+    let book = trade.parse(league, [trade.Page { kind: "Currency", data: r.json()? }])?
+    let ex = trade.show(book.price("Divine Orb", "exalted"))
+    std.sys.Stdio.eprintln("${book.divine.len()} prices; a Divine Orb is $ex Exalted Orbs, a Chaos Orb ${trade.show(book.price("Chaos Orb", "exalted"))}")
+    let check = trade.Check { kind: "unique", name: "Headhunter", base: "Heavy Belt" }
+    let site = trade.Site.new()
+    trade.look(mut site, mut check, league, book.rates, book.divine)?
+    std.sys.Stdio.eprintln("${check.total} Headhunters, ${check.offers.len()} read; worth ${trade.show(check.worth())} Exalted Orbs")
+    for o in check.offers { std.sys.Stdio.eprintln("  ${o.amount} ${o.money}, item level ${o.level}, ${o.lines.len()} lines") }
+}

@@ -1,0 +1,260 @@
+/// Pictures in memory, and what the readers make of them first: brightness and the whiteness of text.
+///
+/// A picture is width x height pixels, each row `stride` bytes after the one above. The bytes of a pixel lie as Windows
+/// gives them in a copy of the screen (`.Bgra`, four bytes, the last one unused), or as in a picture file (`.Rgb`, three).
+namespace eyes
+
+/// In which order the bytes of a pixel lie.
+@derive(Copy, Eq, Show)
+pub enum Order { Rgb, Bgra }
+
+pub fn Order.size(o: Order) -> u64 {
+    match o {
+        .Rgb => 3,
+        .Bgra => 4,
+    }
+}
+
+/// A picture that somebody else keeps in memory: what all the functions here look at. Copying it copies no pixels.
+@derive(Copy)
+pub struct Picture {
+    pub width: u64,
+    pub height: u64,
+    pub stride: u64,
+    pub order: Order,
+    pub bytes: [u8],
+}
+
+/// A picture with its own memory, such as a fresh copy of the screen.
+pub struct Shot {
+    pub width: u64,
+    pub height: u64,
+    pub stride: u64,
+    pub order: Order,
+    pub bytes: Vec<u8>,
+}
+
+/// The same as a Picture. `bytes` has to hold all rows.
+pub fn Shot.picture(shot: Shot) -> Picture {
+    Picture { width: shot.width, height: shot.height, stride: shot.stride, order: shot.order, bytes: shot.bytes.view_of() }
+}
+
+/// A black picture.
+pub fn Shot.new(width: u64, height: u64, order: Order) -> Shot {
+    let stride = width * order.size()
+    Shot { width, height, stride, order, bytes: Vec.filled(stride * height, 0u8) }
+}
+
+/// (red, green, blue) at a place.
+@inline
+pub fn Picture.at(p: Picture, x: u64, y: u64) -> (u8, u8, u8) {
+    match p.order {
+        .Rgb => {
+            let i = y * p.stride + x * 3
+            (p.bytes[i], p.bytes[i + 1], p.bytes[i + 2])
+        }
+        .Bgra => {
+            let i = y * p.stride + x * 4
+            (p.bytes[i + 2], p.bytes[i + 1], p.bytes[i])
+        }
+    }
+}
+
+/// The part from (x0, y0) up to (x1, y1), as far as it lies in the picture, like rgb[y0:y1, x0:x1] in Python.
+pub fn Picture.part(p: Picture, x0: i64, y0: i64, x1: i64, y1: i64) -> Picture {
+    let (left, right) = _within(x0, x1, p.width)
+    let (top, bottom) = _within(y0, y1, p.height)
+    let bytes = p.bytes
+    let width = right - left
+    let height = if width == 0 { 0 } else { bottom - top }
+    let start = if height == 0 { 0 } else { top * p.stride + left * p.order.size() }
+    Picture { width, height, stride: p.stride, order: p.order, bytes: bytes[start..] }
+}
+
+/// from..to cut down to 0..size, never backwards.
+@inline
+priv fn _within(start: i64, stop: i64, size: u64) -> (u64, u64) {
+    let a = std.num.clamp(start, 0, size.to_i64())
+    let b = std.num.clamp(stop, a, size.to_i64())
+    (a.to_u64(), b.to_u64())
+}
+
+/// A place in pixels, the way Python's functions hand it on: (left, top, width, height).
+@derive(Copy, Eq, Show)
+pub struct Area { pub x: i64, pub y: i64, pub w: i64, pub h: i64 }
+
+/// The same in parts of pixels.
+@derive(Copy, Eq, Show)
+pub struct Rect { pub x: f64, pub y: f64, pub w: f64, pub h: f64 }
+
+/// How white each pixel is, 0 to 255: its darkest colour.
+pub struct Grey { pub width: u64, pub height: u64, pub data: Vec<u8> }
+
+/// How bright each pixel is, 0 to 255.
+pub struct Luma { pub width: u64, pub height: u64, pub data: Vec<f32> }
+
+/// The same in whole numbers, a byte for each pixel, as Windows' text reader wants it.
+pub fn Luma.bytes(g: Luma) -> Vec<u8> { [v.to_u8() for v in g.data] }
+
+/// White text stays bright, coloured art goes dark.
+pub fn grey(img: Picture) -> Grey {
+    let (w, h) = (img.width, img.height)
+    let data: Vec<u8> = Vec.filled(w * h, 0u8)
+    let to = data.view_of_mut()
+    for y in 0..h {
+        let x: u64 = 0
+        if img.order == .Bgra {
+            let row = img.bytes[y * img.stride..y * img.stride + w * 4]
+            while x + 32 <= w {
+                let a = _least(std.simd.u8x32.load(row, x * 4))
+                let b = _least(std.simd.u8x32.load(row, x * 4 + 32))
+                let c = _least(std.simd.u8x32.load(row, x * 4 + 64))
+                let d = _least(std.simd.u8x32.load(row, x * 4 + 96))
+                _pack(a, b, c, d, mut to, y * w + x)
+                x += 32
+            }
+        } else {
+            let row = img.bytes[y * img.stride..y * img.stride + w * 3]
+            while x + 16 <= w {
+                let (r, g, b) = _sixteen(row, x * 3)
+                std.simd.u8x16.store_slice(std.simd.u8x16.min(r, std.simd.u8x16.min(g, b)), mut to, y * w + x)
+                x += 16
+            }
+        }
+        while x < w {
+            let (r, g, b) = img.at(x, y)
+            to[y * w + x] = std.num.min(r, std.num.min(g, b))
+            x += 1
+        }
+    }
+    Grey { width: w, height: h, data }
+}
+
+/// The colours of sixteen pixels of three bytes each: red, green, blue.
+@inline(always)
+priv fn _sixteen(row: [u8], at: u64) -> (simd<u8, 16>, simd<u8, 16>, simd<u8, 16>) {
+    let (a, b, c) = (std.simd.u8x16.load_slice(row, at), std.simd.u8x16.load_slice(row, at + 16), std.simd.u8x16.load_slice(row, at + 32))
+    // 255: nothing from there
+    let r = std.simd.u8x16.swizzle(a, std.simd.u8x16.from_array([0, 3, 6, 9, 12, 15, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255]))
+        | std.simd.u8x16.swizzle(b, std.simd.u8x16.from_array([255, 255, 255, 255, 255, 255, 2, 5, 8, 11, 14, 255, 255, 255, 255, 255]))
+        | std.simd.u8x16.swizzle(c, std.simd.u8x16.from_array([255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 1, 4, 7, 10, 13]))
+    let g = std.simd.u8x16.swizzle(a, std.simd.u8x16.from_array([1, 4, 7, 10, 13, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255]))
+        | std.simd.u8x16.swizzle(b, std.simd.u8x16.from_array([255, 255, 255, 255, 255, 0, 3, 6, 9, 12, 15, 255, 255, 255, 255, 255]))
+        | std.simd.u8x16.swizzle(c, std.simd.u8x16.from_array([255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 2, 5, 8, 11, 14]))
+    let l = std.simd.u8x16.swizzle(a, std.simd.u8x16.from_array([2, 5, 8, 11, 14, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255]))
+        | std.simd.u8x16.swizzle(b, std.simd.u8x16.from_array([255, 255, 255, 255, 255, 1, 4, 7, 10, 13, 255, 255, 255, 255, 255, 255]))
+        | std.simd.u8x16.swizzle(c, std.simd.u8x16.from_array([255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 3, 6, 9, 12, 15]))
+    (r, g, l)
+}
+
+/// Eight of sixteen small numbers as fractions, from the first or the ninth on.
+@inline(always)
+priv fn _half(v: simd<u8, 16>, from_: u64) -> simd<f32, 8> {
+    let a = v.to_array()
+    std.simd.u32x8.to_f32(std.simd.u32x8.from_array([
+        a[from_].to_u32(), a[from_ + 1].to_u32(), a[from_ + 2].to_u32(), a[from_ + 3].to_u32(),
+        a[from_ + 4].to_u32(), a[from_ + 5].to_u32(), a[from_ + 6].to_u32(), a[from_ + 7].to_u32(),
+    ]))
+}
+
+/// The least of the three colours of each of eight pixels, in its first byte.
+@inline(always)
+priv fn _least(v: simd<u8, 32>) -> simd<u8, 32> {
+    let none = std.simd.u8x32.splat(0)
+    let g = std.simd.u8x32.alignr(v, none, 1)
+    let r = std.simd.u8x32.alignr(v, none, 2)
+    let m = std.simd.u8x32.select(v < g, v, g)
+    std.simd.u8x32.select(m < r, m, r)
+}
+
+/// Stores the first bytes of four times eight pixels side by side.
+@inline(always)
+priv fn _pack(a: simd<u8, 32>, b: simd<u8, 32>, c: simd<u8, 32>, d: simd<u8, 32>, mut to: [u8], at: u64) {
+    let (p, q, r, s) = (_firsts(a), _firsts(b), _firsts(c), _firsts(d))
+    std.bytes.store_u64_le_slice(mut to, at, p)
+    std.bytes.store_u64_le_slice(mut to, at + 8, q)
+    std.bytes.store_u64_le_slice(mut to, at + 16, r)
+    std.bytes.store_u64_le_slice(mut to, at + 24, s)
+}
+
+@inline(always)
+priv fn _firsts(v: simd<u8, 32>) -> u64 {
+    let a = v.to_array()
+    a[0].to_u64() | (a[4].to_u64() << 8) | (a[8].to_u64() << 16) | (a[12].to_u64() << 24)
+        | (a[16].to_u64() << 32) | (a[20].to_u64() << 40) | (a[24].to_u64() << 48) | (a[28].to_u64() << 56)
+}
+
+/// Brightness as the player sees it.
+pub fn luma(a: Picture) -> Luma { _luma_of(a, 1, 1) }
+
+/// The same of every step-th pixel of every step-th row, like luma(rgb[::step, ::step]).
+pub fn luma_dots(a: Picture, step: u64) -> Luma { _luma_of(a, step, step) }
+
+priv fn _luma_of(img: Picture, over: u64, down: u64) -> Luma {
+    let (w, h) = ((img.width + over - 1) / over, (img.height + down - 1) / down)
+    let data: Vec<f32> = Vec.filled(w * h, 0.0)
+    let to = data.view_of_mut()
+    for y in 0..h {
+        let x: u64 = 0
+        if img.order == .Bgra && over == 1 {
+            let start = y * down * img.stride
+            let row = img.bytes[start..start + w * 4]
+            while x + 8 <= w {
+                let v = std.simd.u32x8.load(row, x * 4)
+                let low = std.simd.u32x8.splat(255)
+                let b = _floats(v & low)
+                let g = _floats((v >> std.simd.u32x8.splat(8)) & low)
+                let r = _floats((v >> std.simd.u32x8.splat(16)) & low)
+                // in this order numpy adds them up too, so not one bit differs
+                let sum = r * std.simd.f32x8.splat(0.3) + g * std.simd.f32x8.splat(0.6) + b * std.simd.f32x8.splat(0.1)
+                std.simd.f32x8.store_slice(sum, mut to, y * w + x)
+                x += 8
+            }
+        } else if over == 1 {
+            let row = img.bytes[y * down * img.stride..y * down * img.stride + w * 3]
+            while x + 16 <= w {
+                let (r, g, b) = _sixteen(row, x * 3)
+                for from_ in [0u64, 8] {
+                    let sum = _half(r, from_) * std.simd.f32x8.splat(0.3) + _half(g, from_) * std.simd.f32x8.splat(0.6) + _half(b, from_) * std.simd.f32x8.splat(0.1)
+                    std.simd.f32x8.store_slice(sum, mut to, y * w + x + from_)
+                }
+                x += 16
+            }
+        }
+        while x < w {
+            let (r, g, b) = img.at(x * over, y * down)
+            to[y * w + x] = _bright(r, g, b)
+            x += 1
+        }
+    }
+    Luma { width: w, height: h, data }
+}
+
+@inline
+priv fn _bright(r: u8, g: u8, b: u8) -> f32 { r.to_f32() * 0.3 + g.to_f32() * 0.6 + b.to_f32() * 0.1 }
+
+@inline(always)
+priv fn _floats(v: simd<u32, 8>) -> simd<f32, 8> { std.simd.u32x8.to_f32(v) }
+
+// ---------- numbers as Python treats them ----------
+/// round(x): halves go to the even neighbour.
+@inline
+priv fn _round(x: f64) -> i64 { std.f64.round_ties_even(x).to_i64() }
+
+/// round(x, digits), with scale = 10 ** digits. Exact, also where x * scale only seems to be a half.
+priv fn _round_to(x: f64, scale: f64) -> f64 {
+    let y = x * scale
+    let off = std.f64.fma(x, scale, -y)         // what the multiplication lost
+    let low = std.f64.floor(y)
+    let past = (y - (low + 0.5)) + off
+    let whole = if past > 0.0 || (past == 0.0 && std.f64.rem_euclid(low, 2.0) == 1.0) { low + 1.0 } else { low }
+    whole / scale
+}
+
+/// The middle of some numbers, or the mean of the middle two. Sorts them.
+priv fn _median(mut xs: [f64]) -> f64 {
+    let n = xs.len()
+    if n == 0 { return std.f64.NAN }
+    std.slice.sort_f64(mut xs)
+    if n % 2 == 1 { xs[n / 2] } else { (xs[n / 2 - 1] + xs[n / 2]) / 2.0 }
+}

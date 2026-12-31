@@ -1,0 +1,234 @@
+namespace craft
+
+/// What counts about an item in the making.
+@derive(Copy, Eq, Show)
+struct State {
+    /// rarity: 0 white, 1 magic, 2 rare
+    r: i32 = 0
+    /// wishes there, as bits
+    m: i32 = 0
+    /// other prefixes and suffixes, also those in the way
+    jp: i32 = 0
+    js: i32 = 0
+    /// desecrated: 0 none, 1 a wish, 2 another prefix, 3 another suffix
+    d: i32 = 0
+    /// locked: 0 none, 1.. one of `lockable`, then another prefix, another suffix
+    f: i32 = 0
+    /// crafted: 0 none, 1.. one of `cand`
+    c: i32 = 0
+    /// which of `special` are still there, as bits
+    u: i32 = 0
+    /// waiting for a Flux: 0 none, 1.. one of `turned` is there as a wrong element
+    x: i32 = 0
+}
+
+/// A modifier in the way on the item as it is now.
+@derive(Eq, Show)
+pub struct Special {
+    /// 0 prefix, 1 suffix
+    pub side: u64
+    /// wishes it keeps out
+    pub stops: Vec<u64>
+    pub crafted: bool
+}
+
+/// The item at hand in the terms of a state (Python: what `Adviser._node` is given).
+pub struct Here {
+    pub rare: bool
+    /// wishes there, as bits
+    pub mask: u64
+    /// others in the way: prefixes, suffixes
+    pub junk: [i64; 2]
+    /// see `State.d`
+    pub des: i64
+    /// the wish that is there as the crafted one
+    pub made: Option<u64>
+    /// how many of the modifiers in the way are special
+    pub special: u64
+    /// the wish that is there as a wrong element
+    pub wrong: Option<u64>
+}
+
+/// All ways to choose k of these, in the order of itertools.combinations: (bits, how many).
+fn choices(mine: [u64], k: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let n = mine.len()
+    if k > n { return out }
+    let at: Vec<u64> = [i for i in 0..k]
+    while true {
+        let bits: u64 = 0
+        for i in at { bits |= 1u64 << mine[i] }
+        out.push(bits)
+        let i = k
+        while i > 0 && at[i - 1] == n - k + i - 1 { i -= 1 }
+        if i == 0 { break }
+        at[i - 1] += 1
+        for j in i..k { at[j] = at[j - 1] + 1 }
+    }
+    out
+}
+
+fn has(bits: i32, i: u64) -> bool { (bits >> i.to_i32()) & 1 == 1 }
+
+/// What an item can be. Their order is that of the Python version: equal ways are told apart by it.
+fn Maker.lay_out(mut m: Maker, special: [Special], made: Option<u64>) {
+    let n = m.goals.len()
+    m.special.clear()
+    m.never = 0
+    for k in 0..special.len() {
+        if k < 4 { m.special.push(special[k].clone()) } else { for i in special[k].stops { m.never |= 1u64 << i } }
+    }
+    let kinds = m.special.len()
+    // wishes by how rarely they roll
+    let rare: Vec<f64> = [m.floors[1].w[i] / m.floors[1].all[m.sides[i]] for i in 0..n]
+    let hard: Vec<u64> = [i for i in 0..n]
+    hard.sort_by { (a: u64, b: u64) -> Ordering => before(rare[a], rare[b]) }
+    let given = m.sure.view_of()
+    m.cand = [i for i in hard if given.find_index({ s => s.goal == i }).is_some()]
+    m.cand.truncate(3)
+    if made is .Some(i) { if !m.cand.contains(i) { m.cand.push(i) } }
+    m.lockable.clear()
+    if m.may_lock {
+        for k in 0..std.num.min(hard.len(), 4) { m.lockable.push(hard[k]) }
+        m.lockable.sort()
+    }
+    let keys = m.lockable.len().to_i32()
+    let locks: i32 = if m.may_lock { keys + 3 } else { 1 }        // none, one of these wishes, another prefix, another suffix
+    m.locks = locks.to_i64()
+
+    let half: Vec<Vec<(i32, i32, i32)>> = []        // per side: (wishes there, how many, others)
+    for side in 0..2u64 {
+        let mine: Vec<u64> = [i for i in 0..n if m.sides[i] == side]
+        let rows: Vec<(i32, i32, i32)> = []
+        for k in 0..=mine.len() {
+            for bits in choices(mine, k) {
+                for j in 0..std.num.max(m.room[side] - k.to_i64() + 1, 0) { rows.push((bits.to_i32(), k.to_i32(), j.to_i32())) }
+            }
+        }
+        half.push(move rows)
+    }
+    let bits = 1u64 << kinds
+    let count: Vec<[i32; 2]> = []        // per choice of special ones: how many on each side
+    let stop: Vec<i32> = []              // and which wishes they keep out
+    for b in 0..bits {
+        let c: [i32; 2] = [0, 0]
+        let s: i32 = 0
+        for k in 0..kinds {
+            if (b >> k) & 1 == 1 {
+                c[m.special[k].side] += 1
+                for i in m.special[k].stops { s |= 1i32 << i.to_i32() }
+            }
+        }
+        count.push(c)
+        stop.push(s)
+    }
+    let one: [i32; 2] = [std.num.min(1i64, m.room[0]).to_i32(), std.num.min(1i64, m.room[1]).to_i32()]
+    let rows: Vec<State> = [State {}]
+    let wrong: Vec<i32> = []
+    let locked: Vec<i32> = []
+    let crafted: Vec<i32> = []
+    for p in half[0] {
+        for s in half[1] {
+            let mask = p.0 | s.0
+            let jp = p.2
+            let js = s.2
+            wrong.clear()
+            wrong.push(0)
+            for k in 0..m.turned.len() { if has(mask, m.turned[k]) { wrong.push(k.to_i32() + 1) } }
+            crafted.clear()
+            crafted.push(0)
+            for k in 0..m.cand.len() { if has(mask, m.cand[k]) { crafted.push(k.to_i32() + 1) } }
+            for b in 0..bits {
+                let sp = count[b][0]
+                let ss = count[b][1]
+                let u = b.to_i32()
+                if sp > jp || ss > js || mask & stop[b] != 0 { continue }
+                if p.1 + jp <= one[0] && s.1 + js <= one[1] && p.1 + s.1 + jp + js > 0 {
+                    for x in wrong { rows.push(State { r: 1, m: mask, jp, js, u, x }) }
+                }
+                for d in 0..4i32 {
+                    if d == 1 && mask == 0 || d == 2 && jp <= sp || d == 3 && js <= ss { continue }
+                    locked.clear()
+                    locked.push(0)
+                    for k in 0..m.lockable.len() { if has(mask, m.lockable[k]) { locked.push(k.to_i32() + 1) } }
+                    if m.may_lock {
+                        if jp > sp + (if d == 2 { 1 } else { 0 }) { locked.push(locks - 2) }
+                        if js > ss + (if d == 3 { 1 } else { 0 }) { locked.push(locks - 1) }
+                    }
+                    for f in locked {
+                        for c in crafted {
+                            for x in wrong {
+                                // a sure modifier or a locked one is never the wrong element
+                                if x > 0 {
+                                    let w = m.turned[(x - 1).to_u64()]
+                                    if f > 0 && f <= keys && m.lockable[(f - 1).to_u64()] == w { continue }
+                                    if c > 0 && m.cand[(c - 1).to_u64()] == w { continue }
+                                }
+                                rows.push(State { r: 2, m: mask, jp, js, d, f, c, u, x })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // where each stands: only blocks that are used take room
+    let side = (m.most + 1).to_u64()
+    m.tail = 4 * locks.to_u64() * (m.cand.len() + 1) * bits * (m.turned.len() + 1)
+    m.blocks = Vec.filled(3 * (1u64 << n) * side * side, NONE)
+    m.at = []
+    m.count = rows.len()
+    m.full = (1u64 << n) - 1
+    for i in 0..rows.len() {
+        let s = rows[i]
+        let head = m.head_of(s)
+        if m.blocks[head] == NONE {
+            m.blocks[head] = (m.at.len() / m.tail).to_u32()
+            for _ in 0..m.tail { m.at.push(NONE) }
+        }
+        let at = m.blocks[head].to_u64() * m.tail + m.tail_of(s)
+        m.at[at] = i.to_u32()
+    }
+    m.states = move rows
+}
+
+@inline fn Maker.head_of(m: Maker, s: State) -> u64 {
+    let side = (m.most + 1).to_u64()
+    (((s.r.to_u64() << m.goals.len()) + s.m.to_u64()) * side + s.jp.to_u64()) * side + s.js.to_u64()
+}
+
+@inline fn Maker.tail_of(m: Maker, s: State) -> u64 {
+    let c = m.cand.len() + 1
+    (((s.d.to_u64() * m.locks.to_u64() + s.f.to_u64()) * c + s.c.to_u64()) * (1u64 << m.special.len()) + s.u.to_u64()) * (m.turned.len() + 1) + s.x.to_u64()
+}
+
+/// The number of a state; -1 where it makes no sense.
+@inline fn Maker.index(m: Maker, s: State) -> i64 {
+    let most = m.most.to_i32()
+    if s.jp < 0 || s.js < 0 || s.jp > most || s.js > most { return -1 }
+    let block = m.blocks[m.head_of(s)]
+    if block == NONE { return -1 }
+    let i = m.at[block.to_u64() * m.tail + m.tail_of(s)]
+    if i == NONE { -1 } else { i.to_i64() }
+}
+
+/// The node of the item at hand; -1 when there is no such state.
+pub fn Maker.node(m: Maker, h: Here) -> i64 {
+    if h.mask == m.full && h.wrong.is_none() { return m.done.to_i64() }
+    let c: i32 = 0
+    if h.made is .Some(i) { if m.cand.find_index({ k => k == i }) is .Some(k) { c = k.to_i32() + 1 } }
+    let x: i32 = 0
+    if h.wrong is .Some(i) {
+        let .Some(k) = m.turned.find_index { k => k == i } else { return -1 }
+        x = k.to_i32() + 1
+    }
+    let u = (1i32 << std.num.min(h.special, 4).to_i32()) - 1
+    if u >= 1i32 << m.special.len().to_i32() { return -1 }
+    let s = State {
+        r: if h.rare { 2 } else { 1 }, m: h.mask.to_i32(), jp: h.junk[0].to_i32(), js: h.junk[1].to_i32(), d: if h.rare { h.des.to_i32() } else { 0 }, f: 0
+        c: if h.rare { c } else { 0 }, u, x
+    }
+    if m.blocks.len() > 0 { return m.index(s) }
+    // the table is let go once all is solved; this is asked once for a question
+    if m.states.find_index({ t => t == s }) is .Some(i) { i.to_i64() } else { -1 }
+}

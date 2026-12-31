@@ -1,0 +1,81 @@
+/// The way out to the internet, as small as it can be: one question, one answer. The app gives it `trade.Net.Windows`,
+/// the tests a layer with samples, so nothing here is ever asked by a test.
+namespace trade
+
+/// What every question says about us. No account, no name.
+pub const AGENT: str = "poe2-stash-overlay"
+
+/// A question to a site. Only https, and a redirect is never followed.
+pub struct Request {
+    pub url: str
+    pub method: str = "GET"
+    /// JSON, or empty
+    pub body: str = ""
+    /// how long to wait for the site, each step of the way
+    pub seconds: u32 = 15
+    /// more bytes than this are refused
+    pub most: u64 = 60_000_000
+    /// keeps what the site sets for the next question; only in memory
+    pub cookies: bool = false
+}
+
+/// What the site said, whatever the status.
+pub struct Reply {
+    pub status: u32
+    pub headers: Vec<(str, str)> = []
+    pub body: Vec<u8> = []
+}
+
+/// The site can't be reached, or what it says makes no sense. why: for the log.
+@derive(Eq, Show)
+pub struct Offline { pub why: str }
+
+pub shareable service Net {
+    fn send(request: Request) -> Reply fails { Offline }
+}
+
+/// A header by its name, in capitals or not; empty when it is not there.
+pub fn Reply.header(r: Reply, name: str) -> str {
+    for h in r.headers {
+        if std.text.eq_ignore_ascii_case(h.0, name) { return "${h.1}" }
+    }
+    ""
+}
+
+/// The answer as JSON. A status that is no success is `Offline`, like `raise_for_status` in Python.
+pub fn Reply.json(r: Reply) -> std.json.Value fails { Offline } {
+    good(r)?
+    std.json.Value.parse_bytes(r.body) catch { std.json.Bad { .. } => fail Offline { why: "the answer is no JSON" } }
+}
+
+/// A status that is no success, like `raise_for_status`.
+priv fn good(r: Reply) fails { Offline } {
+    if r.status >= 400 { fail Offline { why: "status ${r.status}" } }
+}
+
+/// A piece of a path in an address, as Python's `urllib.parse.quote` writes it (a `/` stays).
+pub fn quote(text: str) -> str {
+    let out: str = ""
+    for b in std.bytes.of_str(text) {
+        if std.text.is_ascii_alnum(b) || b == '_' || b == '.' || b == '-' || b == '~' || b == '/' {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte("0123456789ABCDEF".byte((b >> 4).to_u64()))
+            out.push_byte("0123456789ABCDEF".byte((b & 15).to_u64()))
+        }
+    }
+    out
+}
+
+/// `?a=b&c=d`
+priv fn asked(pairs: [(str, str)]) -> str {
+    let out: str = ""
+    for p in pairs {
+        out.push(if out.is_empty() { "?" } else { "&" })
+        out.push(p.0)
+        out.push("=")
+        std.url.encode_form(mut out, p.1)
+    }
+    out
+}

@@ -1,0 +1,106 @@
+/// The windows with made-up contents, to look at: blood build app.sample.main -o s.exe && ./s.exe DATA cost --headless-render s.png --frames 4
+namespace app.sample
+
+pub struct State { bench: app.bench.Bench = app.bench.Bench {}, cost: app.cost.Cost, shop: app.shop.Shop, pics: app.icons.Shown, icons: app.icons.Icons }
+
+fn offers() -> Vec<trade.Offer> {
+    let out: Vec<trade.Offer> = []
+    for n in 0..10u64 {
+        let many = n.to_f64() * 3.0 + 4.0
+        let divine = n % 4 == 0
+        out.push(trade.Offer {
+            amount: many, money: if divine { "Divine Orb" } else { "Exalted Orb" }, when: 1000000.0 - 4000.0 * n.to_f64(), level: 80 - n.to_i64()
+            lines: ["+112 to maximum Life", "+31% to Fire Resistance", "+18% to Chaos Resistance", "12% increased Rarity of Items found"]
+            exalted: .Some(if divine { many * 60.0 } else { many }), corrupted: n == 3, seller: "someone", message: if n == 2 { "@someone Hi" } else { "" }
+        })
+    }
+    out
+}
+
+fn f(label: str, on: bool) -> trade.Filter { trade.Filter { label: label.clone(), ids: [], value: .Some(1.0), on } }
+
+fn has(text: str, side: str) -> items.Affix { items.Affix { text: text.clone(), side: side.clone() } }
+
+fn ring() -> trade.Check {
+    trade.Check {
+        kind: "gear", name: "Doom Loop", base: "Sapphire Ring", total: 245, question: "q", ids: ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12"], offers: offers()
+        filters: [f("Life in all: 127", true), f("Elemental resistance in all: 65%", true), f("+6 to Intelligence", false)]
+        item: .Some(items.Item { cls: "Rings", rarity: "Rare", name: "Doom Loop", base: "Sapphire Ring", level: 81, affixes: [has("+127 to maximum Life", "prefix"), has("+38% to Fire Resistance", "suffix")] })
+    }
+}
+
+fn orb() -> trade.Check {
+    let days: Vec<(str, f64, f64)> = []
+    let ups = [10.0f64, 11.0, 13.0, 12.0, 15.0, 19.0, 18.0, 17.0, 21.0, 24.0, 23.0, 26.0]
+    for i in 0..ups.len() { days.push(("2026-12-${10 + i}", ups[i], 5.0)) }
+    trade.Check { kind: "exchange", name: "Greater Exalted Orb", unit: "exalted", history: days }
+}
+
+const RING: str = "Item Class: Rings\nRarity: Rare\nDoom Loop\nSapphire Ring\n--------\nRequirements:\nLevel: 65\n--------\nItem Level: 81\n--------\n{ Implicit Modifier — Elemental, Cold, Resistance }\n+27(20-30)% to Cold Resistance\n--------\n{ Prefix Modifier \"Virile\" (Tier: 1) — Life }\n+127(120-139) to maximum Life\n{ Suffix Modifier \"of Magma\" (Tier: 2) — Elemental, Fire, Resistance }\n+38(36-40)% to Fire Resistance\n{ Suffix Modifier \"of the Pupil\" (Tier: 8) — Attribute }\n+6(5-8) to Intelligence\n"
+const MISSED: str = "{ Prefix Modifier \"Beryl\" (Tier: 12) — Mana }\n+12(10-14) to maximum Mana\n"
+const HIT: str = "{ Suffix Modifier \"of the Yeti\" (Tier: 4) — Elemental, Cold, Resistance }\n+28(26-30)% to Cold Resistance\n"
+
+/// The crafting window after so much of the way.
+fn bench(folder: str, what: str) -> app.bench.Bench needs { std.sys.Fs } {
+    let b = app.bench.Bench {}
+    if what == "bench" { b.open = true; return b }
+    let facts = items.load_facts(folder) catch { _ => return b }
+    let prices = craft.usual()
+    let a = craft.Adviser.new()
+    let texts = [RING.clone(), "$RING$MISSED", "$RING$HIT"]
+    let steps: Vec<u64> = match what { "bench2" => [0u64], "bench3" => [0u64], "bench4" => [0u64, 1], _ => [0u64, 2] }
+    for i in 0..steps.len() {
+        let .Some(it) = items.parse(texts[steps[i]], facts) else { return b }
+        let _ = b.take(it, facts, [], prices)
+        if what == "bench2" { b.jobs[0].busy = false; return b }
+        if i == 0 {
+            let _ = b.on(.Find { text: "life t2, fire res t3, cold res t5" })
+            let _ = b.on(.Enter)
+        }
+        let plan = a.plan(facts, it, b.jobs[0].goals, prices, 1.0, 5.0, { => false }, { _p => () }) catch { _ => return b }
+        let turn = b.jobs[0].turn
+        b.answer(0, turn, move plan, true)
+    }
+    b.more = what == "bench4"
+    b
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost } {
+        let args = std.os.args()
+        let what = if args.len() > 1 { args[1].clone() } else { "cost" }
+        let shelf = trade.Shelf { path: "", rows: [] }
+        let book = trade.Book { league: "Test", when: 0.0 }
+        book.divine.insert("Greater Exalted Orb", 0.0146)
+        book.rates.insert("divine", 1.0)
+        book.rates.insert("exalted", 342.0)
+        book.rates.insert("chaos", 13.0)
+        book.trend.insert("Greater Exalted Orb", 12.0)
+        book.more.insert("Greater Exalted Orb", ("Currency", "x", 800.0))
+        shelf.rows.push(trade.Row { key: "Greater Exalted Orb", kind: "exchange", name: "Greater Exalted Orb", star: true })
+        shelf.rows.push(trade.Row { key: "Doom Loop", kind: "gear", name: "Doom Loop", base: "Sapphire Ring", seen: 999000.0, log: [(998000.0, 13.0)] })
+        let s = State { cost: app.cost.Cost {}, shop: app.shop.Shop { shelf, book: .Some(book), now: 1000000.0 }, pics: app.icons.Shown {}, icons: app.icons.Icons.open(args[0]) }
+        let _ = s.cost.show(orb())
+        if what != "orb" { let _ = s.cost.show(ring()) }
+        if what == "open" { let _ = s.cost.on(.Offer { at: 2 }) }
+        if what == "busy" {
+            let _ = s.cost.on(.Filter { at: 1 })
+            let _ = s.cost.on(.Again)
+        }
+        if what == "list" { let _ = s.cost.on(.Tab { list: true }) }
+        let crafting = what.starts_with("bench")
+        if crafting { s.bench = bench(args[0], what) }
+        let r = ui.app.Runner.open<app.Win, app.Msg>()
+        defer r.close()
+        let turns: u64 = 0
+        while r.next(mut s, { _s, mut sh =>
+            if crafting { sh.window_with(.Bench, "Crafting", ui.app.WindowSpec { kind: .FloatingPanel { size: ui.Size.new(app.bench.WIDE, app.bench.TALL) } }) }
+            else { sh.window_with(.Cost, "Prices", ui.app.WindowSpec { kind: .FloatingPanel { size: ui.Size.new(app.cost.WIDE, app.cost.TALL) } }) }
+        }, { w, s, mut v => if w is .Bench { app.bench.draw(s.bench, s.shop, s.pics, mut v) } else { app.cost.draw(s.cost, s.shop, s.pics, mut v) } }, { mut _s, move _m, mut _c => () }) {
+            if crafting { app.icons.give(mut r, .Bench, s.bench.pictures(), s.icons, mut s.pics) } else { app.icons.give(mut r, .Cost, s.cost.pictures(s.shop), s.icons, mut s.pics) }
+            turns += 1
+            if turns > 12 { r.request_quit() }
+        }
+        0
+    }
+}

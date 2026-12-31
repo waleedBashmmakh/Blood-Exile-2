@@ -1,0 +1,205 @@
+/// The window for prices: what people ask for the item that was copied, or how the price of an exchange item moved, and
+/// the player's own list of items.
+///
+/// It stays until the player closes it, and it keeps its size and place while offers come and go: what the mouse is on
+/// must not run away from it. An offer opens where it stands; only "Trade site" leads out of the game.
+namespace app.cost
+
+pub const WIDE: f32 = 500.0
+pub const TALL: f32 = 640.0
+/// How near an offer has to come to the numbers of the item; 0: any number.
+pub const CLOSE: [f64; 4] = [0.9, 0.8, 1.0, 0.0]
+/// Several clicks on the signs are one question.
+pub const SOON_MS: i64 = 650
+
+pub struct Cost {
+    pub open: bool = false
+    pub list: bool = true
+    pub check: Option<trade.Check> = .None
+    /// the answer before, shown paler until the new one is there
+    pub old: Option<trade.Check> = .None
+    /// the items before this one
+    pub past: Vec<trade.Check> = []
+    /// the offer that is opened
+    pub offer: Option<u64> = .None
+    /// a new question is about to be asked
+    pub soon: bool = false
+    /// counts the questions: an answer to an older one finds nobody
+    pub turn: u64 = 0
+    pub find: str = ""
+    pub say: str = ""
+}
+
+@derive(Eq) pub enum Msg {
+    Close, Back
+    Tab { list: bool }
+    Star, Browser, Again, More, Enter, Hush
+    /// the mouse went into the search, and Escape there
+    Type, Empty
+    /// `turn` of the click: only the last of several counts
+    Soon { turn: u64 }
+    Filter { at: u64 }
+    Near { at: u64 }
+    Offer { at: u64 }
+    Write { at: u64 }
+    Find { text: str }
+    Row { key: str }
+    Mark { key: str }
+    Site { key: str }
+    Answer { turn: u64 }
+}
+
+/// What the main program has to do for it.
+@derive(Eq) pub enum Wish {
+    Nothing
+    /// ask the trade site or poe.ninja about `check`, as question `turn`
+    Ask { turn: u64 }
+    /// send `Soon` in a moment
+    Wait { turn: u64 }
+    Star { key: str }
+    Look { key: str }
+    OpenSite { key: str }
+    Copy { text: str }
+    /// the player types: the window needs the keyboard
+    Type
+}
+
+/// A new item was copied, or one of the list was chosen.
+pub fn Cost.show(mut c: Cost, move check: trade.Check, back: bool = false) -> Wish {
+    let key = check.key()
+    let before = std.mem.take(mut c.check)
+    if move before is .Some(b) {
+        let same = b.key() == key
+        if !back && !same {
+            let from_ = b.key()
+            c.past.retain { p => p.key() != key && p.key() != from_ }
+            c.past.push(move b)
+            if c.past.len() > 10 { let _ = c.past.remove(0) catch { _ => return .Nothing } }
+        }
+    }
+    c.open = true
+    c.list = false
+    c.offer = .None
+    c.old = .None
+    c.soon = false
+    c.say = ""
+    c.turn += 1
+    let asks = check.offers.is_empty() && check.history.is_empty()
+    check.busy = asks
+    c.check = .Some(move check)
+    if asks { .Ask { turn: c.turn } } else { .Nothing }
+}
+
+/// What is shown of offers: the answer before stays until the new one is there.
+pub fn Cost.seen(c: Cost) -> Option<view trade.Check> {
+    let .Some(k) = c.check else { return .None }
+    if k.offers.is_empty() && (k.busy || !k.note.is_empty()) { if c.old is .Some(o) { return .Some(o) } }
+    .Some(k)
+}
+
+pub fn Cost.loading(c: Cost) -> bool {
+    let .Some(k) = c.check else { return false }
+    !c.list && (k.busy || c.soon)
+}
+
+/// Whether the site has offers that were not fetched yet.
+pub fn more(k: trade.Check) -> bool { k.offers.len().to_i64() < std.num.min(k.total, k.ids.len().to_i64()) }
+
+priv fn afresh(mut c: Cost) -> Wish {
+    c.soon = false
+    let was = std.mem.take(mut c.check)
+    let .Some(k) = move was else { return .Nothing }
+    if k.kind == "exchange" {
+        c.check = .Some(move k)
+        return .Nothing
+    }
+    let new = trade.Check { kind: k.kind.clone(), name: k.name.clone(), base: k.base.clone(), item: k.item.clone(), filters: k.filters.clone(), close: k.close, text: k.text.clone(), busy: true }
+    if !k.offers.is_empty() { c.old = .Some(move k) }
+    c.check = .Some(move new)
+    c.offer = .None
+    c.turn += 1
+    .Ask { turn: c.turn }
+}
+
+/// What a click does.
+pub fn Cost.on(mut c: Cost, move msg: Msg) -> Wish {
+    match move msg {
+        .Close => {
+            c.open = false
+            .Nothing
+        }
+        .Back => {
+            let k = c.past.pop() catch { _ => return .Nothing }
+            c.show(move k, true)
+        }
+        .Tab { list } => {
+            c.list = list
+            .Nothing
+        }
+        .Star => match c.check { .Some(k) => Wish.Star { key: k.key() }, .None => .Nothing }
+        .Browser => match c.check { .Some(k) => Wish.OpenSite { key: k.key() }, .None => .Nothing }
+        .Again => afresh(mut c)
+        .More => {
+            let was = std.mem.take(mut c.check)
+            let .Some(k) = move was else { return .Nothing }
+            let asks = !k.busy && more(k)
+            if asks { k.busy = true }
+            c.check = .Some(move k)
+            if asks { .Ask { turn: c.turn } } else { .Nothing }
+        }
+        .Filter { at } => {
+            let was = std.mem.take(mut c.check)
+            let .Some(k) = move was else { return .Nothing }
+            if at < k.filters.len() { k.filters[at].on = !k.filters[at].on }
+            c.check = .Some(move k)
+            waits(mut c)
+        }
+        .Near { at } => {
+            let was = std.mem.take(mut c.check)
+            let .Some(k) = move was else { return .Nothing }
+            k.close = CLOSE[at]
+            c.check = .Some(move k)
+            waits(mut c)
+        }
+        .Soon { turn } => if c.soon && turn == c.turn { afresh(mut c) } else { .Nothing }
+        .Offer { at } => {
+            c.offer = if c.offer == .Some(at) { .None } else { .Some(at) }
+            .Nothing
+        }
+        .Write { at } => {
+            let text = match c.seen() { .Some(k) if at < k.offers.len() => k.offers[at].message.clone(), _ => return .Nothing }
+            c.say = "Copied. In the game: Enter, Ctrl+V, Enter."
+            .Copy { text }
+        }
+        .Find { text } => {
+            c.find = text
+            .Nothing
+        }
+        .Row { key } => .Look { key }
+        .Mark { key } => .Star { key }
+        .Site { key } => .OpenSite { key }
+        .Hush => {
+            c.say = ""
+            .Nothing
+        }
+        .Type => .Type
+        .Empty => { c.find = ""; .Nothing }
+        .Enter | .Answer { .. } => .Nothing
+    }
+}
+
+priv fn waits(mut c: Cost) -> Wish {
+    c.soon = true
+    c.turn += 1
+    .Wait { turn: c.turn }
+}
+
+/// The answer to question `turn` is here. An older one finds nobody.
+pub fn Cost.answer(mut c: Cost, turn: u64, move check: trade.Check, note: str) -> bool {
+    if turn != c.turn { return false }
+    check.busy = false
+    check.note = note.clone()
+    if !check.offers.is_empty() || note.is_empty() { c.old = .None }
+    c.check = .Some(move check)
+    true
+}

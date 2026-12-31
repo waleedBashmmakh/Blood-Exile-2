@@ -1,0 +1,257 @@
+/// Remembers what was in each stash tab, so the value can be followed over time.
+///
+/// Kept in one file on this PC (tracker.json), written byte for byte as the Python version does, so both
+/// can read it. Only item names, amounts and values; no pictures.
+namespace book
+
+pub const SESSION_GAP: f64 = 21600.0        // this long without a stash starts a new session
+pub const MERGE: f64 = 60.0                 // changes within a minute make one point on the chart
+pub const FULL: f64 = 604800.0              // after a week one point per hour is enough
+
+/// What a tab holds, {item name: amount}, and when it was last seen (seconds since 1970).
+pub struct Tab { pub items: Map<str, i64>, pub when: f64 }
+
+/// What every tab was worth in divines at a time, and what a divine was worth then.
+pub struct Point { pub when: f64, pub values: Map<str, f64>, pub exalted: f64, pub chaos: f64 }
+
+pub struct League {
+    pub tabs: Map<str, Tab> = Map.new()
+    /// What each tab held when this session began.
+    pub base: Map<str, Map<str, i64>> = Map.new()
+    /// When this session began.
+    pub since: Option<f64> = .None
+    pub points: Vec<Point> = []
+}
+
+/// How many of each make one divine (`Book.rates`).
+@derive(Copy, Eq, Show)
+pub struct Rates { pub divine: f64 = 1.0, pub exalted: f64, pub chaos: f64 }
+
+pub struct Tracker {
+    pub path: str
+    pub leagues: Map<str, League>
+    /// item name -> divines; the last price known, if a page is missing today
+    pub price: Map<str, f64>
+    pub rates: Option<Rates>
+    pub price_league: Option<str>
+}
+
+/// What a tab holds as {item name: amount}, or None while part of it was never seen. `unseen`: how many
+/// slots were not; `items`: (name, count) of each slot, None where it could not be read; `before`: what the
+/// tab held the last time.
+pub fn contents(unseen: u64, items: [(Option<str>, Option<i64>)], before: Map<str, i64> = Map.new()) -> Option<Map<str, i64>> {
+    if unseen > 0 { return .None }
+    let held: Map<str, i64> = Map.new()
+    let unread: Set<str> = Set.new()
+    for it in items {
+        let .Some(name) = it.0 else { continue }
+        if it.1 is .Some(count) {
+            held.insert(name.clone(), (held.get(name) ?? 0) + count)
+        } else {
+            let _ = unread.insert(name.clone())
+        }
+    }
+    for name in unread.items_view() {       // stored, but the number could not be read: keep the last one known
+        let last = before.get(name) ?? 0
+        if last > (held.get(name) ?? 0) { held.insert(name.clone(), last) }
+    }
+    held.retain { _, count => count != 0 }
+    .Some(move held)
+}
+
+/// Reads tracker.json, if there is one. A file that can't be read is put aside, never written over.
+pub fn Tracker.new(path: str) -> Tracker needs { std.sys.Fs, std.sys.Clock } {
+    let t = Tracker { path: path.clone(), leagues: Map.new(), price: Map.new(), rates: .None, price_league: .None }
+    let raw = std.sys.Fs.read(path) catch {
+        std.sys.IoError { kind, .. } => {
+            if !(kind is .NotFound) { put_aside(path) }
+            return t
+        }
+    }
+    try { t.leagues = read_leagues(raw)? } catch { _ => put_aside(path) }
+    t
+}
+
+priv fn put_aside(path: str) needs { std.sys.Fs, std.sys.Clock } {
+    let name = "tracker-unreadable-${std.time.wall_ns() / 1_000_000_000}.json"
+    let _ = try std.sys.Fs.rename(path, beside(path, name))
+}
+
+/// The time now in seconds, or the one given (0 counts as none, as in Python).
+priv fn at_time(now: Option<f64>) -> f64 needs { std.sys.Clock } {
+    let given = now ?? 0.0
+    if given != 0.0 { given } else { std.time.wall_ns().to_f64() / 1_000_000_000.0 }
+}
+
+pub fn Tracker.save(t: Tracker) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_atomic(t.path, write_leagues(t.leagues))?
+}
+
+/// Today's prices: `Book.league`, `Book.divine` and `Book.rates`.
+pub fn Tracker.set_book(mut t: Tracker, league: str, divine: Map<str, f64>, rates: Rates) {
+    if t.price_league != Option.Some(league.clone()) {
+        t.price.clear()
+        t.price_league = .Some(league.clone())
+    }
+    divine.for_each { name, d => t.price.insert(name.clone(), d) }
+    t.rates = .Some(rates)
+}
+
+/// What is known of a league, or None. (Python hands out an empty one instead.)
+pub fn Tracker.league(t: Tracker, name: str) -> Option<view League> { t.leagues.get_view(name) }
+
+// ---------- writing ----------
+/// Stores what a tab holds now. True if anything changed. A failure to write the file comes after that,
+/// so the next `record` writes it too.
+pub fn Tracker.record(mut t: Tracker, league: str, tab: str, items: Map<str, i64>, now: Option<f64> = .None) -> bool needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let when = at_time(now)
+    let d = t.leagues.replace(league.clone(), League {}) ?? League {}     // out of the map while it changes; its place there stays
+    let last = 0.0
+    let first = true
+    for seen in d.tabs.values_view() {
+        if first || seen.when > last { last = seen.when }
+        first = false
+    }
+    if d.since is .None || when - last > SESSION_GAP { begin(mut d, when) }
+    let changed = if d.tabs.get_view(tab) is .Some(old) { !same_items(old.items, items) } else { true }
+    d.tabs.insert(tab.clone(), Tab { items: items.clone(), when })
+    if !d.base.contains(tab) { d.base.insert(tab.clone(), items.clone()) }      // a tab seen for the first time is not a gain
+    let drawn = if d.points.is_empty() { 0.0 } else { d.points[d.points.len() - 1].when }
+    if changed || when - drawn > 3600.0 { t.point(league, mut d, when) }
+    t.leagues.insert(league.clone(), move d)
+    t.save()?
+    changed
+}
+
+pub fn Tracker.new_session(mut t: Tracker, league: str, now: Option<f64> = .None) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    if !t.leagues.contains(league) { return }
+    let when = at_time(now)
+    let _ = t.leagues.modify(league) { mut d => begin(mut d, when) }
+    t.save()?
+}
+
+pub fn Tracker.clear(mut t: Tracker, league: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if t.leagues.shift_remove(league) is .Some(_) { t.save()? }
+}
+
+priv fn begin(mut d: League, now: f64) {
+    d.since = .Some(now)
+    let base: Map<str, Map<str, i64>> = Map.new()
+    d.tabs.for_each { tab, held => base.insert(tab.clone(), held.items.clone()) }
+    d.base = move base
+}
+
+priv fn Tracker.point(t: Tracker, league: str, mut d: League, now: f64) {
+    let .Some(rates) = t.rates else { return }
+    if t.price_league != Option.Some(league.clone()) { return }
+    let values: Map<str, f64> = Map.new()
+    d.tabs.for_each { tab, held => values.insert(tab.clone(), round_to(t.worth(held.items), 5)) }
+    if d.points.len() > 1 && now - d.points[d.points.len() - 1].when < MERGE { d.points.truncate(d.points.len() - 1) }
+    d.points.push(Point { when: now.round_ties_even(), values, exalted: rates.exalted, chaos: rates.chaos })
+    let kept: Vec<Point> = []
+    for p in move std.mem.take(mut d.points) {
+        if !kept.is_empty() && now - p.when > FULL && (p.when / 3600.0).floor() == (kept[kept.len() - 1].when / 3600.0).floor() { kept.truncate(kept.len() - 1) }
+        kept.push(move p)
+    }
+    d.points = move kept
+}
+
+/// Whether two tabs hold the same, in whatever order.
+priv fn same_items(a: Map<str, i64>, b: Map<str, i64>) -> bool {
+    if a.len() != b.len() { return false }
+    let names = a.keys_view()
+    let counts = a.values_view()
+    for i in 0..names.len() { if b.get_cloned(names[i]) != Option.Some(counts[i]) { return false } }
+    true
+}
+
+// ---------- reading ----------
+/// In divines; items without a price count for nothing.
+pub fn Tracker.worth(t: Tracker, items: Map<str, i64>) -> f64 {
+    let parts: Vec<f64> = []
+    items.for_each { n, c => if t.price.get_cloned(n) is .Some(p) { parts.push(p * c.to_f64()) } }
+    total(parts)
+}
+
+/// A tab, what it is worth in divines, and when it was last seen.
+@derive(Eq, Show)
+pub struct TabWorth { pub tab: str, pub worth: f64, pub when: f64 }
+
+/// An item, how many, and what they are worth in divines, if it has a price. `tabs`: where they are.
+@derive(Eq, Show)
+pub struct Held { pub item: str, pub amount: i64, pub worth: Option<f64>, pub tabs: Vec<str> = [] }
+
+/// Every tab, most valuable first.
+pub fn Tracker.tabs(t: Tracker, league: str) -> Vec<TabWorth> {
+    let .Some(d) = t.leagues.get_view(league) else { return [] }
+    let rows: Vec<TabWorth> = []
+    d.tabs.for_each { tab, held => rows.push(TabWorth { tab: tab.clone(), worth: t.worth(held.items), when: held.when }) }
+    rows.sort_by { a, b => compare(b.worth, a.worth) }
+    rows
+}
+
+pub fn Tracker.total(t: Tracker, league: str) -> f64 {
+    let parts: Vec<f64> = [r.worth for r in t.tabs(league)]
+    total(parts)
+}
+
+/// All tabs in one list, most valuable first.
+pub fn Tracker.everything(t: Tracker, league: str) -> Vec<Held> {
+    let .Some(d) = t.leagues.get_view(league) else { return [] }
+    let found: Map<str, Held> = Map.new()
+    d.tabs.for_each { tab, held =>
+        held.items.for_each { n, c =>
+            let i = found.ensure(n.clone(), Held { item: n.clone(), amount: 0, worth: .None })
+            found.with_value_mut(i) { mut h =>
+                h.amount += c
+                h.tabs.push(tab.clone())
+            }
+        }
+    }
+    let rows: Vec<Held> = found.values()
+    for h in mut rows { h.worth = t.price_of(h.item, h.amount) }
+    rows.sort_by { a, b => compare(b.worth ?? 0.0, a.worth ?? 0.0).then(a.item.cmp(b.item)) }
+    rows
+}
+
+priv fn Tracker.price_of(t: Tracker, item: str, amount: i64) -> Option<f64> {
+    let .Some(p) = t.price.get_cloned(item) else { return .None }
+    .Some(p * amount.to_f64())
+}
+
+/// What came in and went out this session, biggest first.
+pub fn Tracker.changes(t: Tracker, league: str) -> Vec<Held> {
+    let .Some(d) = t.leagues.get_view(league) else { return [] }
+    let diff: Map<str, i64> = Map.new()
+    d.tabs.for_each { _, held => held.items.for_each { n, c => diff.insert(n.clone(), (diff.get(n) ?? 0) + c) } }
+    d.base.for_each { _, held => held.for_each { n, c => diff.insert(n.clone(), (diff.get(n) ?? 0) - c) } }
+    let rows: Vec<Held> = []
+    diff.for_each { n, c => if c != 0 { rows.push(Held { item: n.clone(), amount: c, worth: t.price_of(n, c) }) } }
+    rows.sort_by { a, b => compare((b.worth ?? 0.0).abs(), (a.worth ?? 0.0).abs()) }
+    rows
+}
+
+/// This session's items at today's prices, so a price that moves is not a gain.
+pub fn Tracker.gain(t: Tracker, league: str) -> f64 {
+    let parts: Vec<f64> = [r.worth ?? 0.0 for r in t.changes(league)]
+    total(parts)
+}
+
+/// The total over time as (time, value), for the chart. `unit`: divine, exalted or chaos; `since`: from this
+/// time on. Until a tab was first opened its first value stands in.
+pub fn Tracker.line(t: Tracker, league: str, unit: str, since: f64 = 0.0) -> Vec<(f64, f64)> {
+    let .Some(d) = t.leagues.get_view(league) else { return [] }
+    let values: Map<str, f64> = Map.new()
+    for i in 0..d.points.len() { d.points[d.points.len() - 1 - i].values.for_each { tab, v => values.insert(tab.clone(), v) } }
+    let out: Vec<(f64, f64)> = []
+    let before: Option<f64> = .None
+    for p in d.points {
+        p.values.for_each { tab, v => values.insert(tab.clone(), v) }
+        let value = total(values.values_view()) * match unit { "exalted" => p.exalted, "chaos" => p.chaos, _ => 1.0 }
+        if p.when >= since { out.push((p.when, value)) } else { before = .Some(value) }
+    }
+    let .Some(first) = before else { return out }
+    let all: Vec<(f64, f64)> = [(since, first)]
+    for p in out { all.push(p) }
+    all
+}

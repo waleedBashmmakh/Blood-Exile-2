@@ -1,0 +1,65 @@
+/// The painting in a scene without a window: everything lies where `view` says, and the buttons say what they are.
+namespace temple.draw
+
+@derive(Copy, Eq, Show) enum Msg { Pressed { what: temple.view.Press } }
+struct Stage { answer: temple.Answer, z: Scale, pictures: Map<str, ui.ImageId> = Map.new(), pressed: Vec<temple.view.Press> = [] }
+const WIDE: f64 = 1920.0
+const HIGH: f64 = 1080.0
+
+fn paint(st: Stage, mut v: ui.View<Msg>) {
+    let b = temple.view.bar(WIDE, st.z.s)
+    v.stack("all", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        proposal(mut v, "proposal", st.answer, WIDE, HIGH, st.z, st.pictures)
+        v.stack("bar", st.z.at(b.x, b.y)) { mut v => buttons(mut v, "buttons", b.w, b.h, st.z, true, { what => Msg.Pressed { what } }) }
+    }
+}
+
+fn on(mut st: Stage, move m: Msg, move c: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match m { .Pressed { what } => st.pressed.push(what) }
+    c
+}
+
+fn near(r: Option<ui.Rect>, x: f64, y: f64, w: f64, h: f64, dots: f64) -> bool {
+    let .Some(r) = r else { return false }
+    for (a, b) in [(r.x, x), (r.y, y), (r.w, w), (r.h, h)] { if std.f64.abs(a.to_f64() * dots - b) > 0.6 { return false } }
+    true
+}
+
+test "everything lies where the numbers say, at any scaling of the screen" {
+    for dots in [1.0f64, 1.5, 2.0] {
+        let path = temple.Step { n: 3, i: 40, name: "Path", at: "E5", icon: "", arms: ["ne", "sw"] }
+        let room = temple.Step { n: 1, i: 80, name: "Garrison", at: "I9", icon: "IconGarrison.webp", arms: [] }
+        let st = Stage { z: Scale { s: HIGH / 1600.0, dots }, answer: temple.Answer { state: .Plan, steps: [move room], later: [move path], route: [0, 80], upgrades: [44]
+            geometry: .Some(temple.Geometry { x: 960.0, y: 160.0, dx: 52.0, dy: 44.6, width: WIDE, height: HIGH }) } }
+        st.pictures.insert("IconGarrison.webp", ui.ImageId.none())
+        let w = ui.Scene.open<Msg>(256, (WIDE / dots).to_f32(), (HIGH / dots).to_f32())
+        w.prefer(.Instant)
+        let sh = ui.Window.headless(.Dark)
+        let _ = w.step_with(st, mut sh, ui.OutlineText {}, paint)
+        let root = ui.key("all").child("proposal")
+        let all = temple.view.circles(st.answer, WIDE, st.z.s)
+        assert all.len() == 4
+        for k in 0..all.len() {
+            let c = all[k]
+            let half = c.r + c.ring / 2.0
+            assert near(w.rect_of(root.child("disc").index(k).child("ring")), c.x - half, c.y - half, half * 2.0, half * 2.0, dots)
+        }
+        let size = all[1].inner()
+        assert near(w.rect_of(root.child("path").index(1).child("cross")), all[1].x - size / 2.0, all[1].y - size / 2.0, size, size, dots)
+        let size2 = all[2].inner()
+        assert near(w.rect_of(root.child("room").index(2).child("pic")), all[2].x - size2 / 2.0, all[2].y - size2 / 2.0, size2, size2, dots)
+        let p = temple.view.panel(WIDE, st.z.s)
+        let .Some(list) = w.rect_of(root.child("list").index(0).child("panel")) else { assert false; return }
+        assert near(.Some(list), p.x, p.y, p.w, list.h.to_f64() * dots, dots) && list.h.to_f64() * dots > p.h
+
+        let b = temple.view.bar(WIDE, st.z.s)
+        for want in temple.view.buttons(b, true) {
+            let x = ((b.x + want.at.x + want.at.w / 2.0) / dots).to_f32()
+            let y = ((b.y + want.at.y + want.at.h / 2.0) / dots).to_f32()
+            w.input_with(mut st, ui.Input.Move { x, y }, paint, on)
+            w.input_with(mut st, ui.Input.Down { x, y }, paint, on)
+            w.input_with(mut st, ui.Input.Up { x, y }, paint, on)
+        }
+        assert st.pressed == [temple.view.Press.Refresh, .Planner, .Toggle]
+    }
+}
