@@ -24,6 +24,7 @@ for f, res, args in (
     (user.GetClientRect, W.BOOL, [W.HWND, ctypes.POINTER(W.RECT)]),
     (user.ClientToScreen, W.BOOL, [W.HWND, ctypes.POINTER(W.POINT)]),
     (user.GetCursorPos, W.BOOL, [ctypes.POINTER(W.POINT)]),
+    (user.FindWindowW, W.HWND, [W.LPCWSTR, W.LPCWSTR]), (user.MessageBoxW, ctypes.c_int, [W.HWND, W.LPCWSTR, W.LPCWSTR, W.UINT]),
     (user.GetDC, P, [W.HWND]), (user.ReleaseDC, ctypes.c_int, [W.HWND, P]),
     (user.PrintWindow, W.BOOL, [W.HWND, P, W.UINT]),
     (user.SetWindowDisplayAffinity, W.BOOL, [W.HWND, W.DWORD]),
@@ -60,6 +61,16 @@ def game_rect():
     if not user.GetClientRect(h, ctypes.byref(r)) or not user.ClientToScreen(h, ctypes.byref(p)):
         return None
     return (p.x, p.y, r.right, r.bottom) if r.bottom >= 600 else None
+
+
+def game_open():
+    """Whether the game runs, in front or not."""
+    return bool(user.FindWindowW(GAME[1], GAME[0]))
+
+
+def say(text):
+    """A plain message of Windows, for when there is no window of ours that could say it."""
+    user.MessageBoxW(None, text, "Blood Exile 2", 0x40 | 0x10000)
 
 
 def ours_in_front():

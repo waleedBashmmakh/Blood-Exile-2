@@ -22,4 +22,4 @@ jobs:
       - run: python -m pip install -r requirements.txt
       - run: python -m unittest discover tests
       - run: python tools/build.py "$GITHUB_REPOSITORY"
-      - run: gh release create "$GITHUB_REF_NAME" dist/Blood-Exile-2.zip dist/app.zip --title "Blood Exile 2 ${GITHUB_REF_NAME#v}" --notes "Download Blood-Exile-2.zip, unzip it and double-click Start.cmd."
+      - run: gh release create "$GITHUB_REF_NAME" dist/Blood-Exile-2.zip dist/app.zip --title "Blood Exile 2 ${GITHUB_REF_NAME#v}" --notes "Download **Blood-Exile-2.zip**, unpack all of it and double-click Start.cmd in the new folder. The other files are not for using the app: app.zip is for the update inside the app, and the source code does not run by itself."

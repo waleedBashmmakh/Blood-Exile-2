@@ -28,6 +28,7 @@ import craft_view
 import craft_worker
 import crafting
 import crystals
+import hello
 import history
 import itemtext
 import mapreader
@@ -876,7 +877,7 @@ class App(QObject):
         STORE.mkdir(parents=True, exist_ok=True)
         self.cfg = {"unit": "divine", "labels": True, "league": None, "temple": True, "map": True, "crystals": None, "run_paid": False, "temple_seed": 0, "show_crystals": True, "share": False, "updates": True, "track": True, "overall": False, "missing": True,
                     "sheet": True, "sheet_key": None, "sheet_at": None, "marks": {},
-                    "craft_at": None, "wishes": {}, "base_ex": crafting.BASE, "craft_frame": True, "craft_several": False, "craft_more": False, "prices": True, "ask_prices": True, "alt_e": True, "price_at": None}
+                    "craft_at": None, "wishes": {}, "base_ex": crafting.BASE, "craft_frame": True, "craft_several": False, "craft_more": False, "greeted": False, "prices": True, "ask_prices": True, "alt_e": True, "price_at": None}
         try:
             self.cfg.update(json.loads((STORE / "settings.json").read_text(encoding="utf-8")))
         except (OSError, ValueError):
@@ -970,7 +971,10 @@ class App(QObject):
         self.menu = QMenu()
         self.build_menu()
         self.tray.setContextMenu(self.menu)
+        self.tray.setToolTip("Blood Exile 2")
+        self.tray.activated.connect(lambda why: self.greet() if why == QSystemTrayIcon.ActivationReason.Trigger else None)
         self.tray.show()
+        self.hello = None
 
         self.clock = QTimer(self)
         self.clock.timeout.connect(self.refresh_prices)
@@ -1079,6 +1083,7 @@ class App(QObject):
                 add(f"Look for updates now (this is {update.version()})", lambda: self.look_for_update(True))
             add("Look for updates once a day", self.toggle_updates, self.cfg["updates"])
             m.addSeparator()
+        add("How to use it", self.greet)
         add("Quit", self.quit)
 
     def toggle_share(self):
@@ -1168,6 +1173,40 @@ class App(QObject):
         self.save()
         self.build_menu()
         self.draw_temple()
+
+    # ---------- that it runs ----------
+    def greet(self, note=""):
+        """The window with the keys, and whether the game was found."""
+        if not self.hello:
+            self.hello = hello.Hello(update.version(), self.icon(), self.game_state, self.main_keys)
+        self.hello.open(note if isinstance(note, str) else "")
+        if not self.cfg["greeted"]:
+            self.cfg["greeted"] = True
+            self.save()
+
+    def started(self):
+        """The player started the package: it opens no window of its own, so it says that it runs."""
+        if self.cfg["greeted"]:
+            self.tray.showMessage("Blood Exile 2", "It is running. Click its icon by the clock to see the keys.", self.icon())
+        else:
+            self.greet()
+
+    def knocked(self, version):
+        """It was started once more."""
+        ours = update.version()
+        self.greet("" if version == ours else f"You started version {version}, but version {ours} was running already. To use the other one, right-click the icon by the clock, choose Quit and start it again.")
+
+    def game_state(self):
+        if self.rect or screen.game_open():
+            return True, "Path of Exile 2 is open. Click into the game, then use these keys:"
+        return False, "Path of Exile 2 is not open yet. Start it, then use these keys in the game:"
+
+    def main_keys(self):
+        return [k for k, on in ((("Ctrl+Alt+G", "Cheat sheet: what helps where you are"), self.cfg["sheet"]),
+                                (("Alt+E", "On an item: what it costs"), self.cfg["prices"] and self.cfg["alt_e"]),
+                                (("Alt+C", "On an item: how to craft it, in your hideout and in towns"), True),
+                                (("Ctrl+Alt+S", "What your stash is worth. Open a currency tab first"), True),
+                                (("Temple", "Open the Temple Console once: then the core by the minimap counts your runs"), self.cfg["show_crystals"])) if on]
 
     # ---------- updates: found by itself, installed only when asked ----------
     def toggle_updates(self):
@@ -2654,12 +2693,19 @@ def main():
     qt.setQuitOnLastWindowClosed(False)
     STORE.mkdir(parents=True, exist_ok=True)
     lock = QLockFile(str(STORE / "running.lock"))
-    if not lock.tryLock(100):
-        return 0        # already running
+    if not lock.tryLock(100):       # already running
+        if not hello.knock(STORE, update.version()):
+            screen.say("An older version is running already.\n\nLook for its icon by the clock (Windows may hide it behind the ^), right-click it and choose Quit. Then start this one again.")
+        return 0
     if sys.stderr is None:      # started without a console window
         sys.stderr = sys.stdout = open(STORE / "log.txt", "w", encoding="utf-8", buffering=1)
     app = App(qt)
+    door = hello.Door(STORE, app)
+    door.knocked.connect(app.knocked)
+    if (update.ROOT / "start.py").is_file() and HERE.name == "app":
+        app.started()
     code = qt.exec()
+    door.close()
     restart = app.restart
     del app
     if restart:

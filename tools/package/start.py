@@ -1,8 +1,11 @@
-"""Starts the app. A downloaded update (app.new) is put in place first; if it cannot start, the old one returns."""
+"""Starts the app. A downloaded update (app.new) is put in place first; if it cannot start, the old one returns.
+There is no console window, so what goes wrong here is said in a message."""
+import ctypes
 import shutil
 import subprocess
 import sys
 import time
+import traceback
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
@@ -19,6 +22,19 @@ def move(a, b):
     return False
 
 
+def sorry():
+    """What went wrong, for the player and for whoever helps."""
+    why = traceback.format_exc()
+    try:
+        (ROOT / "error.txt").write_text(why, encoding="utf-8")
+        where = f"\n\nThe whole message is in\n{ROOT / 'error.txt'}"
+    except OSError:
+        where = ""
+    ctypes.windll.user32.MessageBoxW(None, "Blood Exile 2 could not start.\n\n" + why.strip().splitlines()[-1][:300] + where
+                                     + "\n\nWas the whole zip unpacked? If so, unpack it once more into a new folder.", "Blood Exile 2", 0x10 | 0x10000)
+    sys.exit(1)
+
+
 if (NEW / "overlay.py").is_file():
     shutil.rmtree(OLD, ignore_errors=True)
     if not OLD.exists() and move(APP, OLD) and not move(NEW, APP):
@@ -31,10 +47,14 @@ try:
     import overlay
 except Exception:
     if not OLD.exists():
-        raise
+        sorry()
     shutil.rmtree(NEW, ignore_errors=True)
     if move(APP, NEW) and move(OLD, APP):
         shutil.rmtree(NEW, ignore_errors=True)
         subprocess.Popen([sys.executable, str(ROOT / "start.py")], cwd=ROOT)
     sys.exit(1)
-sys.exit(overlay.main())
+try:
+    code = overlay.main()
+except Exception:
+    sorry()
+sys.exit(code)

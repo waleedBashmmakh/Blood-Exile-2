@@ -2,6 +2,8 @@
 
 Live prices for Path of Exile 2 over the game, on your currency stash tabs and for single items, a crafting adviser that leads you step by step, your temple runs at a glance, and proposals for the rooms of the Vaal temple. It works by looking at the screen and at the game's log.
 
+**[Download Blood-Exile-2.zip](../../releases/latest/download/Blood-Exile-2.zip)**, unpack it and start `Start.cmd`. Do not use the green "Code" button for that: it gives you the source code, which does not run by itself.
+
 ## What it does
 
 **Cheat sheet.** Press Ctrl+Alt+G. A narrow window opens at the left edge, beside the stash if that is open, and shows what helps right where you are: in a map its boss, the Waystone modifiers that kill you and what you may meet; before a boss only that boss, with how to fight it, its key and its drops with prices; in a trial its modifiers, the worst first; at home the bosses you have keys for, search texts for the stash to copy, and the campaign bonuses you still lack; with a stash tab open the items of that tab by price. When you walk on, this first page follows. Anything else you read stays, and a small button says where you are now. The window stays open until you close it (✕, Esc or the same keys) and keeps its size and place.
@@ -36,7 +38,7 @@ It knows these tabs: Currency, Essences, Delirium, Breach, Ritual, Expedition, A
 
 The tracker updates a tab when you open it. It leaves out the guild stash, items without a price, and tabs that are not on the list above. Two tabs of the same kind look alike to it, so keep one of each kind. It files everything under the league picked in the tray menu.
 
-**Crystals.** Each temple run uses 6 Energised Crystals. Atziri's Soul Core beside the minimap carries the number of runs you have, and the ring around it fills with every crystal for the next one. Without a run the core is dark; the ring turns green when you can hold no more crystals. The overlay reads the counter and the large button whenever the Temple Console is open: a run that is paid for and waits counts as one try until you enter the temple. In maps it watches the Vaal Beacons on the game's own map, small or large, and adds a crystal when the golden triangle beside you turns grey. A crystal a tablet gives on top cannot be seen there; the next look at the console puts that right. The ring goes away while the world map or another large panel, the bag or a stash is open or the mouse is near; "Temple tries in the ring by the minimap" in the tray menu turns it off.
+**Crystals.** Open the Temple Console once, so that the app can read how many crystals you have; the counter appears from then on. Each temple run uses 6 Energised Crystals. Atziri's Soul Core beside the minimap carries the number of runs you have, and the ring around it fills with every crystal for the next one. Without a run the core is dark; the ring turns green when you can hold no more crystals. The overlay reads the counter and the large button whenever the Temple Console is open: a run that is paid for and waits counts as one try until you enter the temple. In maps it watches the Vaal Beacons on the game's own map, small or large, and adds a crystal when the golden triangle beside you turns grey. A crystal a tablet gives on top cannot be seen there; the next look at the console puts that right. The ring goes away while the world map or another large panel, the bag or a stash is open or the mouse is near; "Temple tries in the ring by the minimap" in the tray menu turns it off.
 
 **Reliquary Vault.** In the Temple Console, point at an Ancient Reliquary Vault. The unique it holds appears at the top left with its picture and the price of a normal copy that is not corrupted. The last three stay in view, so you can compare. Windows' own text reader reads the box; it works offline.
 
@@ -48,9 +50,14 @@ The tracker updates a tab when you open it. It leaves out the guild stash, items
 
 ## Install and run
 
-1. Download `Blood-Exile-2.zip` from the [latest release](../../releases/latest).
+1. Download [`Blood-Exile-2.zip`](../../releases/latest/download/Blood-Exile-2.zip) from the [latest release](../../releases/latest). `app.zip` there is only for the update inside the app.
 2. Unzip it to a folder of your own, for example in Documents. Nothing has to be installed.
-3. Double-click `Start.cmd`. A tray icon appears; right-click it for the league, the options and Quit.
+3. Double-click `Start.cmd` in that folder (not inside the zip). The first time a window says that the app is running and shows the main keys.
+4. Set the game to Windowed Fullscreen or Windowed, click into it and press Ctrl+Alt+G in your hideout.
+
+The app has no window of its own. Its icon, a D in a red ring, sits by the clock; Windows may hide it behind the ^. Click it to see the keys and whether the game was found; right-click it for the league, the options and Quit.
+
+**Nothing happens?** Look for that icon first. If an older version (PoE2 Stash Overlay) is still running, quit it and start again. If Windows shows a blue warning, choose "More info", then "Run anyway". When the app cannot start, it says why and writes it to `error.txt` in its folder.
 
 It needs 64-bit Windows 10 (version 2004) or 11, and the game in windowed or borderless mode. Windows may warn about a file from the internet, because the package is not signed.
 
@@ -150,6 +157,7 @@ GitHub builds the package from the source, tells it which repository it came fro
 | `craft_view.py` | The adviser's window and the frame on the item |
 | `spot.py` | Finds the item under the mouse in the bag or stash |
 | `look.py` | Colours, letters and the see-through window all parts share |
+| `hello.py` | The window that says the app is running, and how a second start finds the first |
 | `history.py` | Reads passive points, visited areas and the current area from the game's log |
 | `crystals.py` | Counts the tries at the temple: the console's counter and button, and the beacons on the game's map |
 | `uniques.py` | Reads which unique a Reliquary Vault holds |
