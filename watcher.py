@@ -235,11 +235,11 @@ class Watcher(QThread):
                 counter, counted = crystals.Console(), 0.0
                 self.console_open.emit(is_open)
                 glance, peek = ConsoleSight(), ConsoleSight(0.4)
-            if is_open and self.want_console:
+            if is_open and (self.want_console or began - counted > 0.4):
                 # only the board and the cards matter; skip the globes and the skill bar
                 rgb = screen.grab(gx, gy, gw, gh)
                 if rgb is not None:
-                    if began - counted > 0.7:
+                    if began - counted > 0.4:
                         counted = began
                         # the picture's top is not needed; an empty stand-in saves the work
                         low = np.zeros((gh, gw), np.float32)
@@ -247,6 +247,7 @@ class Watcher(QThread):
                         news = counter.look(crystals.read(low), crystals.paid(rgb))
                         if news:
                             self.crystals.emit(*news)
+                if rgb is not None and self.want_console:       # the planner can be switched off; the crystals count all the same
                     small = luma(rgb[int(gh * .06):int(gh * .80):8, ::8])
                     if peek.look(small, began):
                         self._read_vault(rgb)
@@ -255,20 +256,22 @@ class Watcher(QThread):
                     if glance.look(small, began, self.again):
                         self.again = False
                         self.console.emit((rgb, rect))
+            beacons, soon = self.beacons, False
+            if beacons:
+                soon = beacons.busy(time.monotonic())       # a crystal may be taken any moment: no time for anything slow
             if state is not None or is_open or not self.want_map:
                 sight = self._map_gone(sight)
-            else:
+            elif not soon:
                 self._look_for_map(sight, rect)
             hides = is_open or state is None and self._panel(rect, s)
             if hides != covered:
                 covered = hides
                 self.panel.emit(hides)
-            beacons = self.beacons
             if beacons and state is None and not hides:
                 for _ in range(beacons.look(lambda x, y, w, h: screen.grab(gx + x, gy + y, w, h), gw, gh, time.monotonic())):
                     self.crystal_won.emit()
-            # a calm pace: about 4 looks a second with a panel open, 2 otherwise
-            pause = 0.22 if state or is_open else 0.45
+            # a calm pace: about 4 looks a second with a panel open or beside a beacon, 2 otherwise
+            pause = 0.22 if state or is_open or soon else 0.45
             time.sleep(max(0.05, pause - (time.perf_counter() - began)))
 
     def _can_read(self):

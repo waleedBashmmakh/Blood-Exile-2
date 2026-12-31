@@ -102,6 +102,15 @@ def find(rgb, cursor, size, slots=()):
     return ox + l + i * c, oy + t + j * c, many * c, high * c
 
 
+def empty(rgb):
+    """Whether nothing lies in this place: only the dark of the squares, and no words of a box that covers it. The edge
+    and the corner that our frame draws on do not count."""
+    h, w = rgb.shape[:2]
+    a = rgb[round(h * .12):round(h * .88), round(w * .12):round(w * .88)].max(axis=2).astype(np.float32)
+    a[round(len(a) * .55):, round(a.shape[1] * .5):] = 0
+    return bool(a.size) and float(a.mean()) < 14 and float((a > 70).mean()) < .02
+
+
 def _ground(rgb, x, y, c):
     """What colour lies behind the item in a square: seen best in its corners."""
     m, k = c * .07, c * .2

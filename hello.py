@@ -88,7 +88,10 @@ class Hello(QWidget):
         self.game.setText(("✓  " if there else "○  ") + words)
         on, words = self.runs()
         self.count.setChecked(on)
-        self.known.setText(words)
+        if words != self.known.text():
+            self.known.setText(words)
+            if self.isVisible():
+                self.setFixedSize(self.sizeHint())          # there may be a line more to say
         self.game.setStyleSheet(f"color: {'#8fc98a' if there else '#ffffff'}")
 
     def open(self, note=""):

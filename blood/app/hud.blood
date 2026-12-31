@@ -474,8 +474,8 @@ pub fn Hud.looks(h: Hud) -> Option<u64> {
     pub full: bool
 }
 
-const CORE: f64 = 82.0              // across, in the units of eyes.reader
-const CORE_LEAST: f64 = 58.0        // and in pixels, so that it can always be read
+const CORE: f64 = 66.0              // across, in the units of eyes.reader
+const CORE_LEAST: f64 = 44.0        // and in pixels, so that it can always be read
 
 /// (runs, pieces of the ring, whether there is no room for more)
 pub fn tries(count: i64, limit: i64, paid: bool) -> (i64, i64, bool) {

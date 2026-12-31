@@ -6,6 +6,7 @@ when the player presses Alt+E: the game's own Ctrl+C, so that it copies the item
 import ctypes
 import time
 from ctypes import wintypes as W
+from pathlib import Path
 
 import numpy as np
 
@@ -66,6 +67,27 @@ def game_rect():
 def game_open():
     """Whether the game runs, in front or not."""
     return bool(user.FindWindowW(GAME[1], GAME[0]))
+
+
+class _Name(ctypes.Structure):
+    _fields_ = [("pid", ctypes.c_size_t), ("length", W.USHORT), ("room", W.USHORT), ("text", ctypes.c_void_p)]
+
+
+def game_folder():
+    """The folder the running game was started from, or None. Windows is asked for the name that belongs to the window's
+    process number; the process itself is not opened for that."""
+    h, pid = user.FindWindowW(GAME[1], GAME[0]), W.DWORD()
+    if not h or not user.GetWindowThreadProcessId(h, ctypes.byref(pid)):
+        return None
+    text = ctypes.create_unicode_buffer(2000)
+    name = _Name(pid.value, 0, ctypes.sizeof(text) - 2, ctypes.addressof(text))
+    if ctypes.WinDLL("ntdll").NtQuerySystemInformation(88, ctypes.byref(name), ctypes.sizeof(name), None):
+        return None
+    drive = ctypes.create_unicode_buffer(500)
+    for letter in "CDEFGHIJKLMNOPQRSTUVWXYZAB":             # it says \Device\HarddiskVolume3 where the player says C:
+        if kernel.QueryDosDeviceW(f"{letter}:", drive, 500) and text.value.lower().startswith(drive.value.lower() + "\\"):
+            return Path(f"{letter}:{text.value[len(drive.value):]}").parent
+    return None
 
 
 def say(text):
@@ -159,11 +181,14 @@ class _Input(ctypes.Structure):
 user.SendInput.restype, user.SendInput.argtypes = W.UINT, [W.UINT, ctypes.POINTER(_Input), ctypes.c_int]
 
 
-def copy_item():
-    """Presses Ctrl+C once, for the game in front. The keys the player holds stay as they are."""
+def copy_item(names=False):
+    """Presses Ctrl+C once, for the game in front. The keys the player holds stay as they are. names: with Alt as well, so
+    that the game names every modifier."""
     presses = ((0x11, 0x1D, 0), (0x43, 0x2E, 0), (0x43, 0x2E, 2), (0x11, 0x1D, 2))        # Ctrl down, C down, C up, Ctrl up
-    keys = (_Input * 4)(*(_Input(1, _Key(vk, scan, flags, 0, 0)) for vk, scan, flags in presses))
-    return user.SendInput(4, keys, ctypes.sizeof(_Input)) == 4
+    if names:
+        presses = (presses[0], (0x12, 0x38, 0), *presses[1:3], (0x12, 0x38, 2), presses[3])
+    keys = (_Input * len(presses))(*(_Input(1, _Key(vk, scan, flags, 0, 0)) for vk, scan, flags in presses))
+    return user.SendInput(len(presses), keys, ctypes.sizeof(_Input)) == len(presses)
 
 
 def peek(x, y, w, h):

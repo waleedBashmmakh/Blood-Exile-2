@@ -60,6 +60,25 @@ Item Level: 81
 """
 
 
+GOAL_CLUB = """Akoyan Club
+One Hand Maces
+Critical Hit Chance: 5.00%
+Physical Damage: 302-538
+Quality: +20%
+Item Level: 82
+Requires: Level 78, 163 Str
+Gain 5% of Damage as Extra Damage of all Elements
+Generate 1 Glory when you kill an enemy
+(110-154)% increased Physical Damage P1
+15% reduced Attack Speed
+Adds (26-39) to (44-66) Physical Damage P1
+(15-19)% increased Physical Damage P8
++(16-20) to Accuracy Rating
++4 to Level of all Melee Skills S1
+(14-16)% increased Attack Speed S1
+Gain (28-35) Mana per enemy killed S2""".splitlines()          # as crafting simulators show it: ranges instead of numbers
+
+
 def pool(base):
     return itemtext.Pool(FACTS, base)
 
@@ -209,6 +228,27 @@ class Wishes(unittest.TestCase):
         lines = itemtext.read_picture(np.array(im))
         goals, _ = itemtext.goals_from_lines(lines, pool("Sapphire Ring"))
         self.assertEqual([crafting.tiny(g, pool("Sapphire Ring")).split(" T")[0] for g in goals], ["Life", "Fire Res", "Chaos Res", "Rarity %"], lines)
+
+
+class Ranges(unittest.TestCase):
+    def test_a_picture_from_a_crafting_simulator(self):
+        p = pool("Akoyan Club")
+        goals, lost = itemtext.goals_from_lines(GOAL_CLUB, p, [itemtext.key("Generate # Glory when you kill an enemy")])
+        self.assertEqual([(g.keys[0], g.tier) for g in goals],
+                         [("p|#% increased physical damage|#% reduced attack speed", 1), ("p|adds # to # physical damage", 1), ("p|#% increased physical damage|# to accuracy rating", 8),
+                          ("s|# to level of all melee skills", 1), ("s|#% increased attack speed", 5), ("s|gain # mana per enemy killed", 2)])
+        self.assertEqual(lost, 1)                                                           # the rune
+
+    def test_the_same_with_other_signs(self):
+        p = pool("Akoyan Club")
+        for line, tier in (("(135—154)% increased Physical Damage", 3), ("[170–179]% increased Physical Damage", 1), ("( 26 - 28 )% increased Attack Speed", 1), ("+(451-550) to Accuracy Rating", 1)):
+            goals, _ = itemtext.goals_from_lines([line], p)
+            self.assertEqual([g.tier for g in goals], [tier], line)
+
+    def test_numbers_with_a_range_beside_them_stay_numbers(self):
+        self.assertEqual(itemtext.unspan("+127(120-139) to maximum Life"), ("+127(120-139) to maximum Life", None))
+        self.assertEqual(itemtext.unspan("+127 (120-139) to maximum Life")[1], None)
+        self.assertEqual(itemtext.unspan("Adds (26-39) to 50 Physical Damage"), ("Adds 32.5 to 50 Physical Damage", [(26, 39), (50, 50)]))
 
 
 class Ways(unittest.TestCase):
@@ -383,6 +423,115 @@ class Ways(unittest.TestCase):
             goals = [itemtext.Goal((l.key,), max(1, len(l.mods) - 1)) for l in pick]
             p = self.adviser.plan(white(base), goals, PRICES.get, stop=lambda: True)
             self.assertTrue(p.steps and not p.trouble, (base, p.trouble))
+
+
+class Verdict(unittest.TestCase):
+    """Whether an item has failed, can still get there, or is at least good for half the value."""
+    BASE = "Akoyan Club"
+
+    @classmethod
+    def setUpClass(cls):
+        p = pool(cls.BASE)
+        cls.goals, _ = itemtext.goals_from_lines(GOAL_CLUB, p, [itemtext.key("Generate # Glory when you kill an enemy")])
+        cls.goals = [cls.goals[i] for i in (0, 1, 3, 4)]
+        cls.adviser = crafting.Adviser(FACTS)
+
+        def affix(side, k, tier):
+            return itemtext.Affix(k, side, next(m for m in p.ladders[k].mods if m.tier == tier))
+        cls.flat, cls.melee = affix("prefix", "p|adds # to # physical damage", 1), affix("suffix", "s|# to level of all melee skills", 1)
+        cls.junk = [affix("prefix", "p|# to accuracy rating", 8), affix("suffix", "s|gain # mana per enemy killed", 7)]
+
+    def plan(self, rarity, *affixes, **more):
+        seen = []
+        item = itemtext.Item(pool(self.BASE).cls, rarity, "x", self.BASE, 82, affixes=list(affixes), **more)
+        with mock.patch.object(self.adviser, "_cheaper", lambda *a: []):         # which takes longest and is tested elsewhere
+            return self.adviser.plan(item, self.goals, PRICES.get, 1, 400.0, early=seen.append), seen
+
+    def test_a_good_one(self):
+        p, seen = self.plan("Rare", self.flat, self.melee)
+        o = p.odds
+        self.assertEqual(o.state, "goal")
+        self.assertGreater(o.own, .3)
+        self.assertGreater(o.half, o.own + .1)
+        self.assertGreaterEqual(o.share, crafting.HALF)
+        self.assertEqual(len(o.without), 1)
+        self.assertTrue(400 < o.now < o.full)
+        risks = {x.name: x for x in o.risks}                    # both of its modifiers are wished for: whatever goes, a wish goes
+        self.assertEqual(set(risks), {"Orb of Annulment", "Chaos Orb", "Vaal Orb"})
+        self.assertAlmostEqual(risks["Orb of Annulment"].lose, 1)
+        self.assertLess(risks["Orb of Annulment"].after, o.now * .7)
+        self.assertTrue(risks["Vaal Orb"].final and risks["Vaal Orb"].after <= o.now + 1)
+        self.assertRegex(crafting.verdict(p)[0], r"^Goal \d+%  ·  half value ")
+        first = next(i for i, q in enumerate(seen) if q.odds)
+        self.assertFalse(any(q.ways or q.cheaper for q in seen[:first + 1]))         # it is the first thing said after the way itself
+
+    def test_annulment_with_something_to_lose_and_something_not(self):
+        p, _ = self.plan("Rare", self.flat, *self.junk)
+        annul = next(x for x in p.odds.risks if x.name == "Orb of Annulment")
+        self.assertAlmostEqual(annul.lose, 1 / 3, places=2)     # one of the three is a wish
+
+    def test_as_close_as_it_can_get(self):
+        """When the whole is out of reach the player is offered what this item can still become, and a click goes for it."""
+        whole, seen = self.goals, []
+        type(self).goals = whole[:3]
+        self.addCleanup(setattr, type(self), "goals", whole)
+        p, _ = self.plan("Rare", self.melee, *self.junk)
+        for t in (p.odds.near,) if p.odds.near else ():
+            seen.append(t)
+            self.assertGreater(t[0] * t[1], p.odds.own)
+            self.assertEqual(len(t[3]), 2)
+            self.assertIn(self.goals[2], t[3])                  # what is on it already is never given up
+        self.assertTrue(seen, vars(p.odds))
+
+    def test_a_bad_one(self):
+        p, _ = self.plan("Rare", *self.junk)
+        self.assertEqual((p.odds.state, crafting.verdict(p)), ("failed", ("Failed: no better than a new base", -1)))
+
+    def test_the_goal_is_gone_but_half_is_not(self):
+        o = crafting.Odds(.01, "half", 100, 900, .4, .6, ["Life"])
+        p = crafting.Plan(itemtext.Item("Rings", "Rare", "x", "Sapphire Ring", 82), self.goals, steps=[crafting.Step("exalt", "Exalted Orb")], odds=o)
+        self.assertEqual(crafting.verdict(p), ("Goal failed  ·  half value 40%", -1))
+
+    def test_what_a_budget_is_enough_for(self):
+        """The nearest versions of the wish that fit, each no dearer than the sum."""
+        item, seen = itemtext.Item(pool(self.BASE).cls, "Normal", "x", self.BASE, 82), []
+
+        class Enough(Exception):
+            pass
+
+        def early(q):
+            seen.append(q)
+            if q.looked:
+                raise Enough
+        self.goals = self.goals[1:]                             # flat damage, melee levels, speed
+        whole = self.adviser.plan(item, self.goals, PRICES.get, 1, 100.0).total
+        with self.assertRaises(Enough):
+            self.adviser.plan(item, self.goals, PRICES.get, 1, 100.0, early=early, budget=whole * .3)
+        q = seen[-1]
+        self.assertTrue(q.within)
+        for cost, wishes, differs in q.within:
+            self.assertLessEqual(cost, whole * .3 + .1)
+            self.assertTrue(differs)
+            again = self.adviser.plan(item, wishes, PRICES.get, 1, 100.0)
+            self.assertAlmostEqual(again.total, cost, delta=cost * .02 + .1)        # and it is what the way itself costs then
+        self.assertGreater(len(q.within[0][1]), 1)
+        seen.clear()
+        self.adviser.plan(item, self.goals, PRICES.get, 1, 100.0, early=seen.append, budget=whole * 2)
+        self.assertFalse(any(x.within or x.looked for x in seen))                   # enough money: nothing to look for
+
+    def test_sums_in_words(self):
+        from craft_view import budget_of
+        for text, n in (("50 div", 50), ("budget 50", 50), ("max 1.5 divines", 1.5), ("2,000 ex", 10), ("my budget: 1k div", 1000), ("life 50", None), ("50", None), ("2 res", None), ("35% ms", None)):
+            self.assertEqual(budget_of(text, 200), n, text)
+
+    def test_a_new_base_has_not_failed(self):
+        p, _ = self.plan("Normal")
+        self.assertEqual(p.odds.state, "new")
+        self.assertRegex(crafting.verdict(p)[0], r"^1 in \d+ gets there$")
+
+    def test_what_cannot_be_said(self):
+        self.assertEqual(crafting.verdict(None), ("", 0))
+        self.assertEqual(crafting.verdict(self.plan("Rare", self.flat, locked="Corrupted")[0]), ("", 0))
 
 
 class InThePackage(unittest.TestCase):
@@ -753,6 +902,151 @@ class TheWindow(unittest.TestCase):
             self.assertTrue(f.isVisible())
             win.close()
             self.assertFalse(f.isVisible())
+
+    def test_the_verdict_on_the_item_and_in_the_window(self):
+        self.copy(RING, held=True)
+        w = self.app.craft_window
+        w.field.setText("life t1, fire res t2, chaos res t4")
+        w._enter()
+        self.wait(lambda: w.result and w.result.odds and w.result.odds.risks)
+        frame = w.job.frame or self.overlay.craft_view.ItemFrame(w.icons)
+        frame.put((400, 300, 60, 60), .9, (0, 0, 1920, 1080))
+        frame.tell(w.result, w.goals)
+        self.assertTrue(frame.verdict[0].startswith("Goal "))
+        self.assertFalse(frame.grab().isNull() or w.grab().isNull())
+        kept, gone = w.goals[:2], w.goals[2]
+        for state, words in (("near", "Goal failed"), ("half", "Goal failed"), ("failed", "Failed")):
+            odds = crafting.Odds(.01, state, 50, 900, .3, .5, ["Chaos Res"], (.4, .3, ["Chaos Res"], kept) if state != "failed" else ())
+            q = crafting.replace(w.result, odds=odds)
+            w.show_plan(q)
+            frame.tell(q, w.goals)
+            self.assertTrue(frame.verdict[0].startswith(words))
+            self.assertFalse(frame.grab().isNull() or w.grab().isNull())
+            self.assertEqual(bool([z for z in w.zones if z[1] == "near"]), state != "failed")
+        self.assertIn("This one has failed", w.now()[1])
+        self.assertEqual(frame.words, "")
+        w.show_plan(crafting.replace(w.result, odds=crafting.replace(w.result.odds, state="near", near=(.4, .3, ["Chaos Res"], kept))))
+        w._do("near")
+        self.assertEqual((w.goals, w.spare[0]), (kept, gone))
+
+    def test_it_follows_what_is_done_to_the_item(self):
+        """A click on the item with an orb: it is copied once more by itself, and the way before stays until the new one is there."""
+        self.copy(RING, held=True)
+        app, w, screen = self.app, self.app.craft_window, self.overlay.screen
+        w.field.setText("life t1, fire res t2, chaos res t4")
+        w._enter()
+        self.wait(lambda: w.job.whole)
+        app.frame_job(w.job, ((0, 0, 1920, 1080), (400, 300, 60, 60), app.glance(__import__("numpy").zeros((60, 60, 3), "uint8") + 9)))
+        after, copies = RING, []
+        down, mouse = [False], [(430, 330)]
+
+        def held(*keys):
+            return keys == (1,) and down[0]
+
+        def copy(names=False):
+            copies.append(names)
+            self.qt.clipboard().setText("")
+            self.qt.clipboard().setText(after)
+            return True
+
+        def spend(seconds):
+            end = time.time() + seconds
+            while time.time() < end:
+                app.mind_clicks()
+                self.qt.processEvents()
+                time.sleep(.01)
+        with mock.patch.object(screen, "held", held), mock.patch.object(screen, "cursor", lambda: mouse[0]), mock.patch.object(screen, "copy_item", side_effect=copy):
+            spend(.4)
+            self.assertEqual(copies, [])                        # nobody clicked
+            before = w.result
+            down[0] = True
+            spend(.05)
+            down[0] = False
+            spend(.4)
+            self.assertEqual(copies, [True])
+            self.assertTrue(w.result is before)                 # nothing had changed yet
+            after = PLAIN.replace("+6 to Intelligence\n", "+6 to Intelligence\n+17% to Chaos Resistance\n")
+            spend(.7)
+            self.assertEqual(len(copies), 2)
+            self.assertTrue(w.job.stale or w.result is not before)
+            self.assertFalse(w.grab().isNull() or w.job.frame.grab().isNull())
+            if w.job.stale:
+                self.assertTrue(w.result is before)             # what was shown stays meanwhile
+                self.assertIn("Checking", w.now()[1])
+            self.wait(lambda: not w.job.stale and w.result)
+            self.assertTrue(w.job.work and w.job.work[-1].came)
+            spend(1.2)
+            self.assertEqual(len(copies), 2)                    # the news is there, nothing more is asked
+            mouse[0] = (900, 900)
+            down[0] = True
+            spend(.05)
+            down[0] = False
+            spend(.4)
+            self.assertEqual(len(copies), 2)                    # a click elsewhere is none of its business
+            app.cfg["craft_follow"] = False
+            self.addCleanup(app.cfg.update, craft_follow=True)
+            mouse[0], down[0] = (430, 330), True
+            spend(.05)
+            down[0] = False
+            spend(.4)
+            self.assertEqual(len(copies), 2)                    # switched off
+
+    def test_the_frame_stays_while_something_lies_over_the_item(self):
+        self.copy(RING, held=True)
+        app, w, screen = self.app, self.app.craft_window, self.overlay.screen
+        left, top, cols, rows, c = self.overlay.spot.grids(1920, 1080)[0]
+        app.frame_job(w.job, ((0, 0, 1920, 1080), (round(left), round(top), round(c), round(c)), app.glance(__import__("numpy").zeros((60, 60, 3), "uint8") + 9)))
+        seen, f = [True], w.job.frame
+        with mock.patch.object(app, "in_place", lambda job: seen[0]), mock.patch.object(screen, "cursor", lambda: (5, 5)), mock.patch.object(app, "place_empty", lambda job: False):
+            app.bag = True
+            self.addCleanup(setattr, app, "bag", False)
+            app.watch_frames()
+            self.assertTrue(f.isVisible())
+            seen[0] = False                                     # the box of another item covers it
+            app.watch_frames()
+            self.assertTrue(f.isVisible() and f.faint)
+            app.bag = False                                     # the bag is closed
+            app.watch_frames()
+            self.assertFalse(f.isVisible())
+            app.bag, seen[0] = True, True
+            app.watch_frames()
+            self.assertTrue(f.isVisible())
+            seen[0], w.job.seen = False, time.monotonic() - app.PATIENCE - 1        # it is really gone
+            app.watch_frames()
+            self.assertFalse(f.isVisible())
+
+    def test_an_empty_place(self):
+        import numpy as np
+        spot = self.overlay.spot
+        picture, at = bag((2560, 1440), [(4, 1, 2, 3, "blue")])
+        cut = lambda x, y, w, h: picture[round(y):round(y + h), round(x):round(x + w)]
+        x, y, w, h = at[0]
+        self.assertFalse(spot.empty(cut(x, y, w, h)))
+        self.assertTrue(spot.empty(cut(x + 3 * w / 2, y, w, h)))
+        box = np.zeros((200, 130, 3), np.uint8) + 6                             # the game's box about an item, with words
+        box[20:180:14, 8:120] = 190
+        self.assertFalse(spot.empty(box))
+
+    def test_the_budget_in_the_window(self):
+        self.copy(RING, held=True)
+        w = self.app.craft_window
+        self.addCleanup(self.app.cfg.update, budget=0.0)
+        w.field.setText("life t1, fire res t2, chaos res t3, mana t4")
+        w._enter()
+        self.wait(lambda: w.result and w.result.steps)
+        whole = w.result.total / w.divine()
+        w.field.setText(f"{whole * .3:.2f} div")
+        w._enter()
+        self.assertAlmostEqual(self.app.cfg["budget"], whole * .3, delta=.01)
+        self.wait(lambda: w.result and w.result.looked)
+        self.assertTrue(w.result.within)
+        self.assertFalse(w.grab().isNull())
+        self.assertIn("within:0", [z[1] for z in w.zones])
+        cost, wishes, _ = w.result.within[0]
+        w._do("within:0")
+        self.assertEqual([(g.keys, g.tier) for g in w.goals], [(g.keys, g.tier) for g in wishes])
+        w._do("spend:0")
+        self.assertEqual(self.app.cfg["budget"], 0)
 
     def test_the_calculation_can_break_off(self):
         """It runs in a process of its own: when that ends, the overlay says so and goes on."""

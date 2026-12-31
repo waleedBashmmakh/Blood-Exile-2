@@ -86,27 +86,37 @@ def paid(rgb):
 
 
 class Console:
-    """Follows the console while it is open; what it says counts when it was read twice in a row."""
+    """Follows the console while it is open; what it says counts when it was read twice in a row. The number and the
+    button are taken each for itself: a button that glows under the mouse must not keep the number from being read."""
 
     def __init__(self):
-        self.now = self.maybe = None
+        self.now = self.maybe = None        # the number that counts, and the last one read
+        self.paid = self.perhaps = None     # the same for the button
 
     def look(self, counter, is_paid):
-        """counter: what read() returned, is_paid: what paid() returned. (crystals, limit, paid) when that is news, else None."""
-        got = counter and (*counter, is_paid)
-        news = got and got == self.maybe and got != self.now
-        self.maybe = got
+        """counter: what read() returned, is_paid: what paid() returned. (crystals, limit, paid) when that is news, else None.
+        paid is None as long as the button was not seen twice with this number."""
+        news = bool(counter) and counter == self.maybe and counter != self.now
+        self.maybe = counter
         if news:
-            self.now = got
-            return got
-        return None
+            self.now, self.paid = counter, None         # another number: a run may have been paid with it
+        if is_paid is not None:
+            if is_paid == self.perhaps and is_paid != self.paid and self.now and counter == self.now:
+                self.paid, news = is_paid, True
+            self.perhaps = is_paid
+        return (*self.now, self.paid) if news else None
 
 
 # ---------- the game's own map ----------
 ICON = 22 / 0.9                 # how large it draws an icon, in the units of reader.py
 CORNER, WHOLE = (211.1, 210), 775.6                     # where the player stands: on the small map, from the right and from the top; on the large one, from the top
 REACH = {"corner": 80, "whole": 150}                    # how far from there a beacon is that can be used
-THERE = 0.80                    # a real icon has more than 0.81, anything else on the map less than 0.77
+VIEW = {"corner": 196, "whole": 290}                    # how far a beacon is followed: the whole small map
+EDGE = 160                      # one that is off the small map stays drawn at its edge, 170 from the player
+THERE = 0.80                    # a real icon has more than 0.81, anything else on the map less than 0.80
+GOLD = 0.84                     # sparks and other golden signs come near a golden one, which has more than 0.85
+ENOUGH = 0.9                    # the scale of a 1440 screen shows an icon well enough; a larger picture only takes longer
+SURE_OF = 0.88                  # above this one look is enough, below two have to agree
 
 
 def _smooth(n):
@@ -134,8 +144,20 @@ def _icons(size, tall, wide):
     return mask, np.conj(np.fft.rfft2(mask, (tall, wide))), out
 
 
+def _golden(p, mask):
+    """Whether the triangle still shines: its red against its blue, measured by how lively the whole icon is. So a pale or
+    dark picture, as from a screen with HDR, tells the same."""
+    on = p[mask > 0]
+    return bool((on[:, 0] - on[:, 2]).mean() > .54 * on.mean(axis=1).std())
+
+
 def beacons(part, s):
     """part: a piece of the game's picture. [(score, whether the crystal is still there, x, y)] of the beacons on it."""
+    if s > 1.15 * ENOUGH:
+        tall, wide = part.shape[:2]
+        size = max(1, round(wide * ENOUGH / s)), max(1, round(tall * ENOUGH / s))
+        small = np.asarray(Image.fromarray(part).resize(size, Image.BOX))
+        return [(score, full, x * wide / size[0], y * tall / size[1]) for score, full, x, y in beacons(small, ENOUGH)]
     part, size = part.astype(np.float32), max(8, round(ICON * s))
     if min(part.shape[:2]) <= size:
         return []
@@ -156,51 +178,115 @@ def beacons(part, s):
         if best[y, x] < THERE:
             break
         p = part[y:y + size, x:x + size]
-        found.append((float(best[y, x]), bool(((p[..., 0] - p[..., 2]) * mask).sum() / mask.sum() > 32), x + size / 2, y + size / 2))
+        found.append((float(best[y, x]), _golden(p, mask), x + size / 2, y + size / 2))
         best[max(0, y - size // 2):y + size // 2 + 1, max(0, x - size // 2):x + size // 2 + 1] = -1
     return found
 
 
+class _Seen:
+    """One beacon on the map: where it is beside the player, and what is known of it."""
+
+    def __init__(self, full, x, y, now, weight):
+        self.full, self.x, self.y, self.when = full, x, y, now
+        self.gold, self.grey = (weight, 0) if full else (0, weight)     # what speaks for it having its crystal, and for that being taken
+        self.reach = np.inf                 # how far the player was from it when it was golden for the last time
+        self.since = 0.0                    # and how long before the first grey look that was
+        self.missed = 0
+
+    def sure(self):
+        """One doubtful grey look can be anything."""
+        return self.full or self.grey > 1
+
+
 class Beacons:
-    """Watches the beacon beside the player: golden first, and grey a moment later, means one crystal more."""
+    """Follows the beacons on the game's map: one that was golden beside the player and turns grey means one crystal more.
+    The player goes on running and looks are rare on a slow PC, so each is followed over the whole map: the game never
+    takes the icon of a beacon away, it stays at the edge. So a golden one that is gone while a grey one came is the same."""
+    KEEP = 10                   # seconds without a sight of it until a beacon is forgotten
 
     def __init__(self):
-        self.gold = None        # (when, which map, x, y) of the last look at one that still has its crystal
-        self.times = self.grey = 0
+        self.seen, self.where, self.when = [], None, None
+
+    def busy(self, now):
+        """Whether a beacon can be used just now, so that looking often matters."""
+        return any(b.full and b.reach <= REACH["corner"] and now - b.when < 3 for b in self.seen)
 
     def look(self, grab, w, h, now):
         """grab(x, y, wide, tall): that piece of the game's picture, or None. Returns how many crystals were won."""
         s = reader.scale_for(h)
         for where, (cx, cy) in (("corner", (w - CORNER[0] * s, CORNER[1] * s)), ("whole", (w / 2, WHOLE * s))):
-            r = REACH[where] * s
-            half = round(r + ICON * s / 2)
+            r = VIEW[where] if where == "corner" or where == self.where else REACH[where]       # the large map costs more to search
+            half = round((r + ICON / 2) * s)
             left, top = max(0, round(cx) - half), max(0, round(cy) - half)
             part = grab(left, top, min(2 * half, w - left), min(2 * half, h - top))
-            near = [(score, full, left + x - cx, top + y - cy) for score, full, x, y in beacons(part, s)] if part is not None else []
-            near = [b for b in near if np.hypot(b[2], b[3]) <= r]
+            near = [(score, full, (left + x - cx) / s, (top + y - cy) / s) for score, full, x, y in beacons(part, s)
+                    if score >= GOLD or not full] if part is not None else []
             if near:
-                return self._follow(where, near, s, now)
+                return self._follow(where, near, now)
+        self.seen = [b for b in self.seen if now - b.when <= self.KEEP]
         return 0
 
-    def _follow(self, where, near, s, now):
-        full = [b for b in near if b[1]]
-        if full:
-            _, _, x, y = min(full, key=lambda b: np.hypot(b[2], b[3]))
-            self.times = self.times + 1 if self.gold and now - self.gold[0] < 10 else 1
-            self.gold, self.grey = (now, where, x, y), 0
-            return 0
-        if not self.gold or self.times < 2 or now - self.gold[0] > 10:
-            return 0
-        since, there, x, y = self.gold
-        # the player goes on running, but another beacon would be farther away; the two maps differ in scale
-        far = (40 + 90 * (now - since)) * s
-        if there == where and all(np.hypot(b[2] - x, b[3] - y) > far for b in near):
-            return 0
-        self.grey += 2 if max(b[0] for b in near) > 0.88 else 1
-        if self.grey < 2:
-            return 0
-        self.gold, self.times, self.grey = None, 0, 0
-        return 1
+    def _follow(self, where, near, now):
+        """near: [(score, whether it is golden, x, y)] in units beside the player."""
+        old = [b for b in self.seen if now - b.when <= self.KEEP]
+        pairs = self._pairs(old, near, where == self.where, now)
+        won, left, near_by = 0, set(range(len(near))), REACH[where]
+        for b in old:
+            b.missed += 1
+        for b, i in pairs:
+            b.missed = 0
+            score, full, x, y = near[i]
+            weight = 2 if score > SURE_OF else 1
+            left.discard(i)
+            if full:
+                b.gold, b.grey = b.gold + weight, 0
+            elif b.full:
+                b.since = b.since if b.grey else now - b.when
+                b.grey += weight
+                if b.grey < 2:
+                    continue                                # as long as that is open, it counts as golden and where it was
+                won += int(b.gold > 1 and b.reach <= near_by + 50 * b.since)     # it is used by hand, so the player was there
+                b.full = False
+            else:
+                b.grey += weight
+            b.x, b.y, b.when = x, y, now
+        new = [_Seen(*near[i][1:], now, 2 if near[i][0] > SURE_OF else 1) for i in left]
+        # one that can't be seen although others can is another that was taken for it
+        self.seen, self.where = [b for b in old if b.missed < (3 if b.sure() else 1)] + new, where
+        for b in self.seen:
+            if b.full and b.when == now:
+                b.reach = np.hypot(b.x, b.y) if max(abs(b.x), abs(b.y)) < EDGE or where == "whole" else np.inf
+        return won
+
+    @staticmethod
+    def _pairs(old, near, same_map, now):
+        """Which beacon of the last looks is which now: [(the beacon, its number in near)]. The player's own steps move all
+        of them alike; the two maps differ in scale."""
+        def can_be(b, i):
+            _, full, x, y = near[i]
+            walked = 60 + 110 * (now - b.when)
+            # a grey one never turns golden again, and one that was off the map is not beside the player at once
+            return (b.full or not full) and (max(abs(b.x), abs(b.y)) < EDGE or np.hypot(x, y) > EDGE - walked)
+        best, chosen = (0, 0, 0), []
+        for a in old:
+            walked = 60 + 110 * (now - a.when)
+            far = walked if same_map else 60 + walked + np.hypot(a.x, a.y)
+            for k in range(len(near)):
+                dx, dy = near[k][2] - a.x, near[k][3] - a.y
+                if not can_be(a, k) or np.hypot(dx, dy) > far:
+                    continue
+                got, free = [(a, k)], set(range(len(near))) - {k}
+                for b in old:
+                    def off(i):
+                        return np.hypot(near[i][2] - b.x - dx, near[i][3] - b.y - dy)
+                    at = [i for i in free if can_be(b, i) and off(i) <= (far if max(map(abs, near[i][2:])) > EDGE else 9 if same_map else 40)]
+                    if b is not a and at:
+                        free.discard(i := min(at, key=off))
+                        got.append((b, i))
+                worth = sum(b.sure() for b, _ in got), sum(b.sure() and b.full == near[i][1] for b, i in got), -np.hypot(dx, dy)
+                if worth > best or not chosen:
+                    best, chosen = worth, got
+        return chosen
 
 
 # ---------- a panel over the whole screen ----------

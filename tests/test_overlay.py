@@ -5,6 +5,7 @@ of the repository, so the tests that need them are skipped where they are missin
 """
 import hashlib
 import io
+import itertools
 import json
 import sys
 import tempfile
@@ -540,7 +541,34 @@ class Crystals(unittest.TestCase):
     def test_what_counts_is_read_twice(self):
         c = crystals.Console()
         looks = [((9, 60), True), ((9, 60), True), ((9, 60), True), (None, None), ((9, 60), False), ((9, 60), False), ((3, 60), None), ((3, 60), True), ((3, 60), True)]
-        self.assertEqual([c.look(*x) for x in looks], [None, (9, 60, True), None, None, None, (9, 60, False), None, None, (3, 60, True)])
+        self.assertEqual([c.look(*x) for x in looks], [None, (9, 60, True), None, None, None, (9, 60, False), None, (3, 60, None), (3, 60, True)])
+
+    def test_a_button_that_flickers_does_not_hide_the_number(self):
+        """The large button glows under the mouse, so that it can be read only now and then."""
+        c = crystals.Console()
+        self.assertEqual([c.look((31, 60), p) for p in (True, None, True, None)], [None, (31, 60, None), (31, 60, True), None])
+        self.assertEqual([c.look(n, None) for n in ((36, 60), (31, 60), (36, 60), (36, 60))], [None, None, None, (36, 60, None)])
+
+    def test_the_number_is_read_without_the_planner(self):
+        """The temple planner can be switched off; the crystals count all the same, and nothing is handed to the planner."""
+        for planner in (True, False):
+            w, news, given = watcher.Watcher(), [], []
+            w.want_console, w.want_map = planner, False
+            w.crystals.connect(lambda *n: news.append(n))
+            w.console.connect(given.append)
+            clock = itertools.count(100, .25)
+
+            def rest(_):
+                w.running = next(turns) < 24
+            turns = itertools.count()
+            still = np.zeros((1440, 2560, 3), np.uint8)
+            with mock.patch.object(screen, "game_rect", lambda: (0, 0, 2560, 1440)), mock.patch.object(screen, "grab", lambda x, y, w, h: still[y:y + h, x:x + w]), \
+                    mock.patch.object(watcher.Watcher, "_title", staticmethod(lambda where, *_: where == "temple")), mock.patch.object(watcher.Watcher, "_read_vault"), \
+                    mock.patch.object(crystals, "read", lambda g: (32, 60)), mock.patch.object(crystals, "paid", lambda g: False), \
+                    mock.patch.object(watcher.time, "sleep", rest), mock.patch.object(watcher.time, "perf_counter", lambda: next(clock)), mock.patch.object(reader, "find_tab", lambda *_: None):
+                w._watch()
+            self.assertEqual(news, [(32, 60, False)])
+            self.assertEqual(bool(given), planner)
 
 
 class VaalBeacon(unittest.TestCase):
@@ -585,6 +613,44 @@ class VaalBeacon(unittest.TestCase):
         self.assertEqual(self.play([[("corner", True, 20, 0)]] * 3 + [[("whole", False, 60, 0)]] * 3), 1)       # switched to the large map in between
         both = [("corner", False, -50, 0)]
         self.assertEqual(self.play([both + [("corner", True, 20, 0)]] * 3 + [both + [("corner", False, 20, 0)]] * 3), 1)
+
+    def test_a_slow_pc_and_a_fast_player(self):
+        """One look in one and a half seconds: the player is far away again when the grey one is seen first, or it is at
+        the edge of the small map, where the game keeps drawing it."""
+        for h in (1080, 1440):
+            for grey in ([(-95, 40), (-168, 90), (-170, 130)], [(-170, 60), (-170, 100), (-170, 170)]):
+                self.assertEqual(self.play([[("corner", True, 60, 10)], [("corner", True, 8, 5)]] + [[("corner", False, *at)] for at in grey], h, 1.5), 1, (h, grey))
+        self.assertEqual(self.play([[("corner", True, 8, 5)]] + [[("corner", False, -120, 40)]] * 2, pace=2.3), 1)      # seen golden once only
+
+    def test_the_next_one_shines_already(self):
+        """Another golden one on the map does not keep the crystal of this one from being counted."""
+        other = ("corner", True, 150, -60)
+        self.assertEqual(self.play([[("corner", True, 10, 0), other]] * 3 + [[("corner", False, 10, 0), other]] * 3), 1)
+
+    def test_only_what_the_player_stood_at(self):
+        """One that was passed by stays at the edge of the map; a used one that comes near then is no crystal."""
+        edge = ("corner", True, 170, 20)
+        by = [[("corner", True, 25, 5)], [("corner", True, 60, 5)], [("corner", True, 95, 10)], [("corner", True, 130, 15)], [edge], [edge]]
+        self.assertEqual(self.play(by + [[("corner", False, 169, 21)]] * 4), 0)
+        self.assertEqual(self.play(by + [[edge, ("corner", False, -160, 0)], [edge, ("corner", False, -120, 0)]] + [[("corner", False, -80, 0)]] * 3), 0)
+
+    def test_a_pale_picture(self):
+        """As from a screen with HDR: less colour, less contrast, brighter."""
+        def pale(page):
+            a = page.astype(np.float32)
+            return np.clip(255 * ((a * .55 + a.mean(axis=2, keepdims=True) * .45) / 255) ** .7 * .85, 0, 255).astype(np.uint8)
+        whole = self.screen
+        with mock.patch.object(VaalBeacon, "screen", lambda _, *a: pale(whole(*a))):
+            self.assertEqual(self.play([[("corner", True, 20, 0)]] * 3 + [[("corner", False, 22, 0)]] * 3), 1)
+
+    def test_when_a_crystal_may_come(self):
+        b = crystals.Beacons()
+        self.assertFalse(b.busy(100))
+        self.play([[("corner", True, 150, 0)]] * 2, b=b)
+        self.assertFalse(b.busy(101))
+        self.play([[("corner", True, 30, 0)]] * 2, b=(b := crystals.Beacons()))
+        self.assertTrue(b.busy(101))
+        self.assertFalse(b.busy(110))
 
     def test_a_panel_over_the_screen(self):
         ends = crystals._marks()[1]

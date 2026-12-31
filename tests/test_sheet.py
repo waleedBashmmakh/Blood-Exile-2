@@ -7,6 +7,7 @@ import os
 import re
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -248,6 +249,54 @@ class Search(unittest.TestCase):
 
 
 class WhereThePlayerIs(unittest.TestCase):
+    def test_the_running_game_knows_its_log(self):
+        """The game can be installed anywhere; the program that runs says where. Without it the usual places are searched."""
+        with tempfile.TemporaryDirectory() as d:
+            for name in ("other", "mine"):
+                Path(d, name, "logs").mkdir(parents=True)
+                Path(d, name, "logs", "Client.txt").write_bytes(b'1 [DEBUG Client 1] Generating level 65 area "Hideout' + name.encode() + b'" with seed 1\n')
+            home = [Path(d, "mine")]
+            with mock.patch.object(history.screen, "game_folder", lambda: home[0]):
+                self.assertEqual(history.log_file(), Path(d, "mine/logs/Client.txt"))
+                p = history.Place()
+                self.assertTrue(p.read())
+                self.assertEqual(p.code, "Hideoutmine")
+                home[0] = Path(d, "other")              # the player's second copy of the game
+                self.assertTrue(p.read())
+                self.assertEqual(p.code, "Hideoutother")
+                home[0] = None                          # closed: the last log stays
+                self.assertFalse(p.read())
+                self.assertEqual(p.path, Path(d, "other/logs/Client.txt"))
+                home[0] = Path(d, "nothing here")
+                self.assertNotEqual(history.log_file(), home[0] / "logs/Client.txt")
+
+    def test_when_a_character_was_picked(self):
+        with tempfile.TemporaryDirectory() as d:
+            log = Path(d, "LatestClient.txt")
+            log.write_bytes(b'2026/12/31 01:44:34 2253 2d9 [DEBUG Client 1] Async connecting to x.login.example:1\n2026/12/31 01:44:50 2254 2d9 [DEBUG Client 1] Generating level 65 area "HideoutDivine" with seed 1\n')
+            p = history.Place(log)
+            p.read()
+            first = p.login
+            self.assertEqual(time.localtime(first)[:6], (2026, 12, 31, 1, 44, 34))
+            with open(log, "ab") as f:
+                f.write(b'2026/12/31 02:00:00 2253 2d9 [INFO Client 1] #somebody: Async connecting to nothing\n')     # chat
+            p.read()
+            self.assertEqual(p.login, first)
+            with open(log, "ab") as f:
+                f.write(b'2026/12/31 03:00:00 2253 2d9 [DEBUG Client 1] Async connecting to x.login.example:1\n')
+            p.read()
+            self.assertGreater(p.login, first)
+
+    def test_the_small_map(self):
+        with tempfile.TemporaryDirectory() as d:
+            ini = Path(d, "My Games/Path of Exile 2/poe2_production_Config.ini")
+            ini.parent.mkdir(parents=True)
+            with mock.patch.object(history.winreg, "QueryValueEx", lambda *_: (d, 2)):
+                self.assertIsNone(history.small_map())
+                for text, want in (("[UI]\nshow_corner_map=true\n", True), ("[UI]\nshow_corner_map=false\nx=1\n", False), ("[UI]\n", None)):
+                    ini.write_text(text)
+                    self.assertIs(history.small_map(), want)
+
     def test_follows_the_log(self):
         with tempfile.TemporaryDirectory() as d:
             log = Path(d, "LatestClient.txt")
@@ -339,7 +388,7 @@ class TheApp(unittest.TestCase):
         return r
 
     def test_larger_letters_for_a_stream(self):
-        """At once, in every open window and beside the minimap, and always whole on the screen."""
+        """At once, in every open window, and always whole on the screen. The core beside the minimap stays small."""
         app = self.app
         self.addCleanup(lambda: (app.cfg.update(crystals=None, large=False), setattr(self.overlay.look, "large", False), app.price_window.close(), app.draw_crystals()))
         app.cfg["crystals"] = [14, 60]
@@ -348,9 +397,12 @@ class TheApp(unittest.TestCase):
             app.open_sheet()
             app.open_prices().show_list()
             app.draw_crystals()
-            windows = (app.sheet_window, app.price_window, app.crystal_view)
+            windows, core = (app.sheet_window, app.price_window), app.crystal_view.width()
             before = [x.width() for x in windows]
             app.toggle_large()
+            app.draw_crystals()
+            self.assertEqual(app.crystal_view.width(), core)
+            self.assertLess(core, h / 16)
             for x, wide in zip(windows, before):
                 self.assertGreaterEqual(x.width(), wide * (1.2 if h > 720 else 1), (h, type(x).__name__))      # windows have no more room at 720
                 self.assertTrue(x.isVisible() and x.x() >= 0 and x.y() >= 0 and x.x() + x.width() <= w and x.y() + x.height() <= h, (h, type(x).__name__, x.geometry()))
@@ -360,6 +412,67 @@ class TheApp(unittest.TestCase):
             self.assertEqual([x.width() for x in windows], before)
             app.sheet_window.close()
             app.price_window.close()
+
+    def pull(self, w, dx, dy, twice=False):
+        """The lower right corner is dragged so far, or clicked twice."""
+        from PySide6.QtCore import QEvent, QPointF, Qt
+        from PySide6.QtGui import QMouseEvent
+        at = QPointF(w.width() - 6, w.height() - 6)
+        glob = QPointF(w.pos()) + at
+
+        def say(kind, d, call, left=Qt.MouseButton.LeftButton):
+            call(QMouseEvent(kind, at + d, glob + d, Qt.MouseButton.LeftButton, left, Qt.KeyboardModifier.NoModifier))
+        if twice:
+            return say(QEvent.Type.MouseButtonDblClick, QPointF(), w.mouseDoubleClickEvent)
+        say(QEvent.Type.MouseButtonPress, QPointF(), w.mousePressEvent)
+        for k in (.3, .7, 1):
+            say(QEvent.Type.MouseMove, QPointF(dx * k, dy * k), w.mouseMoveEvent)
+        say(QEvent.Type.MouseButtonRelease, QPointF(dx, dy), w.mouseReleaseEvent, Qt.MouseButton.NoButton)
+
+    def test_a_corner_changes_the_size(self):
+        """Each window for itself, remembered, never beyond the screen; two clicks bring the usual size back."""
+        app = self.app
+        self.addCleanup(lambda: (app.cfg.update(sizes={}), app.price_window.close(), app.sheet_window.close()))
+        app.on_game((0, 0, 2560, 1440))
+        app.open_sheet()
+        app.open_prices().show_list()
+        sheet, price = app.sheet_window, app.price_window
+        sheet.move(100, 100)
+        place, wide, high, other = sheet.pos(), sheet.width(), sheet.height(), price.width()
+        self.pull(sheet, -round(wide * .25), -round(high * .25))
+        self.assertAlmostEqual(sheet.width(), wide * .75, delta=6)
+        self.assertEqual((sheet.pos(), price.width()), (place, other))
+        self.assertAlmostEqual(app.cfg["sizes"]["sheet"], .75, delta=.02)
+        self.assertFalse(sheet.grab().isNull())
+        small = sheet.width()
+        sheet.close()
+        app.open_sheet()
+        self.assertEqual(sheet.width(), small)                  # as the player left it
+        self.assertEqual(json.loads(Path(self.dir.name, "settings.json").read_text(encoding="utf-8"))["sizes"], app.cfg["sizes"])
+        sheet.move(100, 100)
+        self.pull(sheet, 5000, 5000)                            # as large as there is room for
+        self.assertTrue(small < sheet.width() and sheet.x() + sheet.width() <= 2560 and sheet.y() + sheet.height() <= 1440)
+        self.pull(sheet, -5000, -5000)
+        self.assertGreater(sheet.width(), 200)
+        self.pull(sheet, 0, 0, twice=True)
+        self.assertEqual((sheet.width(), app.cfg["sizes"]), (wide, {}))
+        app.set_sizes(.8)                                       # from the menu: all at once
+        self.assertAlmostEqual(sheet.width(), wide * .8, delta=3)
+        self.assertAlmostEqual(price.width(), other * .8, delta=3)
+
+    def test_control_and_wheel_change_the_size(self):
+        from PySide6.QtCore import Qt
+        app = self.app
+        self.addCleanup(lambda: (app.cfg.update(sizes={}), app.sheet_window.close()))
+        app.open_sheet()
+        w = app.sheet_window
+        wide, top = w.width(), w.goal
+        turn = lambda y, keys: w.wheelEvent(mock.Mock(modifiers=lambda: keys, angleDelta=lambda: mock.Mock(y=lambda: y)))
+        turn(-120, Qt.KeyboardModifier.ControlModifier)
+        self.assertLess(w.width(), wide)
+        self.assertEqual(w.goal, top)                           # it does not scroll meanwhile
+        turn(120, Qt.KeyboardModifier.ControlModifier)
+        self.assertAlmostEqual(w.width(), wide, delta=2)
 
     def test_opens_where_the_player_is(self):
         self.app.toggle_sheet()
@@ -731,6 +844,38 @@ class TheApp(unittest.TestCase):
         a.on_crystals(60, 60, False)
         a.on_crystal_won()                          # no room for more
         self.assertEqual((a.cfg["crystals"], v.tries, v.full), ([60, 60], 10, True))
+
+    def test_beacons_count_without_the_log(self):
+        """Where the game's log can't be found nothing tells the area: then they are looked for everywhere, from the first look at the console on."""
+        a = self.app
+        self.addCleanup(lambda: (a.cfg.update(crystals=None, run_paid=False), a.draw_crystals(), a.mind_beacons()))
+        with mock.patch.object(a.place, "code", None):
+            a.mind_beacons()
+            self.assertIsNone(a.watch.beacons)          # nothing to add to yet
+            a.on_crystals(12, 60, False)
+            self.assertTrue(a.watch.beacons)
+            a.on_crystal_won()
+            self.assertEqual((a.cfg["crystals"], a.cfg["crystals_won"]), ([13, 60], 1))
+        with mock.patch.object(a.place, "code", "HideoutDivine"):
+            a.mind_beacons()
+            self.assertIsNone(a.watch.beacons)
+
+    def test_another_character(self):
+        """Each has crystals of its own. After one was picked the number may be that of another, until the console tells it again."""
+        a, v = self.app, self.app.crystal_view
+        self.addCleanup(lambda: (a.cfg.update(crystals=None, crystals_at=0, run_paid=False), a.draw_crystals(), a.mind_beacons()))
+        with mock.patch.object(a.place, "login", time.time() - 60):
+            a.on_crystals(12, 60, False)
+            self.assertTrue(v.sure)
+            plain = v.grab().toImage()
+        with mock.patch.object(a.place, "login", time.time() + 60):
+            a.draw_crystals()
+            self.assertFalse(v.sure)
+            self.assertNotEqual(v.grab().toImage(), plain)
+        a.cfg["crystals_at"] = 0                        # counted by an older version: no reason for doubt
+        with mock.patch.object(a.place, "login", time.time() + 60):
+            a.draw_crystals()
+            self.assertTrue(v.sure)
 
     def test_copying_shows_nothing_when_it_is_off(self):
         """Without the prices nothing opens by itself, and the clipboard is not even looked at."""

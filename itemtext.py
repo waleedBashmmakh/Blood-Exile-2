@@ -412,6 +412,11 @@ def usual_tier(lad, ilvl=100):
     return max(3 if n >= 6 else 2 if n >= 3 else 1, min((m.tier for m in lad.mods if m.level <= ilvl), default=1))
 
 
+def same(ranges, span):
+    """Whether these are the numbers a modifier can have."""
+    return len(ranges) == len(span) and all(abs(min(abs(a), abs(b)) - low) < .06 and abs(max(abs(a), abs(b)) - high) < .06 for (a, b), (low, high) in zip(ranges, span))
+
+
 def tier_for(lad, value):
     """The weakest tier that can reach a number, or 0 if none can."""
     for m in reversed(lad.mods):
@@ -565,9 +570,31 @@ def clean(line):
     return line.strip()
 
 
+SPAN = re.compile(r"(?<![\d%.])(?<!\d )([+-]?)[(\[]\s*(\d+(?:\.\d+)?)\s*-\s*(\d+(?:\.\d+)?)\s*[)\]](?=%|\s*[A-Za-z])")
+
+
+def unspan(line):
+    """Item databases and crafting simulators show what a modifier can be, "(110-154)% increased", instead of a number.
+    Returns (the line with the middle of each, [(low, high) of every number in it] or None when it has no such range)."""
+    line, spans = line.replace("—", "-").replace("–", "-").replace("−", "-"), []
+
+    def middle(m):
+        low, high = float(m[2]), float(m[3])
+        spans.append((low, high))
+        return f"{m[1]}{(low + high) / 2:g}"
+    plain = SPAN.sub(middle, line)
+    if not spans:
+        return line, None
+    every, left = [], spans[:]
+    for v in map(abs, numbers(plain)):
+        every.append(left.pop(0) if left and abs(v - sum(left[0]) / 2) < 1e-6 else (v, v))
+    return plain, every
+
+
 def goals_from_lines(lines, pool, implicit=()):
     """Goals from the lines of a picture. implicit: what the base has by itself, which stands above the rest. Returns (goals, how many lines looked like a modifier but were not understood)."""
-    lines, implicit = [clean(l) for l in lines], set(implicit)
+    plain, implicit = [unspan(l) for l in lines], set(implicit)
+    spans, lines = [s for _, s in plain], [clean(l) for l, _ in plain]
     known, goals, lost, used, i = list(pool.lines), [], 0, set(), 0
     whole = {" ".join(k.split("|")[1:]): l for k, l in pool.ladders.items()}
 
@@ -592,11 +619,22 @@ def goals_from_lines(lines, pool, implicit=()):
         if k:
             values = numbers(line)
             fits = pool.lines[k]
+            span = spans[i] if step == 1 else (spans[i] or spans[i + 1]) and [*(spans[i] or [(v, v) for v in map(abs, numbers(lines[i]))]), *(spans[i + 1] or [(v, v) for v in map(abs, numbers(lines[i + 1]))])]
+            # with the whole range there is no doubt which one it is
+            exact = [(m, l) for m, l in fits if span and any(key(t) == k and same(r, span) for t, r in m.parts)]
             # two sentences of one modifier under each other
             pair = [(m, l) for m, l in fits if len(m.parts) > 1 and i + step < len(lines) and look(lines[i + step]) in {key(p[0]) for p in m.parts} - {k}]
             single = [(m, l) for m, l in fits if len(m.parts) == 1]
             held = [(m, l) for m, l in single if m.holds(values)]
-            if pair and not held:
+            mate = pair and look(lines[i + step])
+            sure = [m for m, _ in pair if (m, pool.ladder(m)) in exact]
+            alone = [m for m, _ in exact if len(m.parts) == 1]
+            if alone and not sure:
+                m = alone[0]
+            elif sure:
+                m = sure[0]
+                step += 1
+            elif pair and (not held or all(len(m.parts) > 1 for m, _ in pool.lines[mate])):         # or the second line never stands alone
                 more = [m for m, l in pair if m.holds(values + numbers(lines[i + step]))]
                 m = min(more or [m for m, _ in pair], key=lambda m: m.level)
                 step += 1

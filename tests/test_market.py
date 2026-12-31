@@ -310,7 +310,7 @@ class TheWindow(unittest.TestCase):
 
     def wheel(self, w, clicks):
         for _ in range(clicks):
-            w.wheelEvent(mock.Mock(angleDelta=lambda: mock.Mock(y=lambda: -120)))
+            w.wheelEvent(mock.Mock(modifiers=lambda: self.overlay.Qt.KeyboardModifier.NoModifier, angleDelta=lambda: mock.Mock(y=lambda: -120)))
 
     def wait(self, ready):
         end = time.time() + 10

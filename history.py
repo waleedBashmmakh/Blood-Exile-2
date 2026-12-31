@@ -4,10 +4,13 @@ The game writes a line for every area you enter, every level and every passive p
 three kinds of line are looked at; chat is skipped and nothing of the file is kept or sent.
 Permanent buffs are not in the log, but a buff in an area you never entered is surely missing.
 """
+import os
 import re
+import time
 import winreg
 from pathlib import Path
 
+import screen
 from mapreader import table
 
 AREA = re.compile(rb'Generating level (\d+) area "([^"]+)"')
@@ -17,7 +20,10 @@ FAR = 12        # an area this many levels above a character is not being played
 
 
 def log_file():
-    """Where the game writes its log, or None."""
+    """Where the game writes its log, or None. The running game knows best; else the usual places."""
+    home = screen.game_folder()
+    if home and (home / "logs/Client.txt").is_file():
+        return home / "logs/Client.txt"
     roots = [Path("C:/Program Files (x86)/Grinding Gear Games/Path of Exile 2")]
     try:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Valve\Steam") as k:
@@ -31,6 +37,18 @@ def log_file():
     return max(logs, key=lambda p: p.stat().st_mtime, default=None)
 
 
+def small_map():
+    """Whether the game's options have the small map in the corner switched on; None if that can't be read."""
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders") as k:
+            papers = Path(os.path.expandvars(winreg.QueryValueEx(k, "Personal")[0]))
+        text = (papers / "My Games/Path of Exile 2/poe2_production_Config.ini").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    m = re.search(r"(?m)^show_corner_map=(\w+)", text)
+    return m[1] == "true" if m else None
+
+
 class Character:
     def __init__(self):
         self.name, self.level = None, 1
@@ -39,23 +57,30 @@ class Character:
 
 
 class Place:
-    """The area the player is in and the version of the game, from the end of the log."""
+    """The area the player is in, when a character was last picked, and the version of the game, from the end of the log."""
     LINE = re.compile(rb'Generating level (\d+) area "([^"]+)"(?: with seed (\d+))?')
     GAME = re.compile(rb"poe2_production/tags/([\w.]+)")
+    LOGIN = re.compile(rb"(?m)^(\d{4}/\d\d/\d\d \d\d:\d\d:\d\d) .*\] Async connecting to ")      # also on the way back to the characters
 
     def __init__(self, path=None):
         self.path, self.at = path, 0
         self.code, self.level, self.version, self.seed = None, 0, None, 0
+        self.login = 0.0        # when the player last came from the list of characters: it may be another one since
+        self.fixed, self.home = bool(path), None
 
     def read(self):
         """True if the player went somewhere since the last time."""
-        if not self.path:
+        home = None if self.fixed else screen.game_folder()
+        if not self.path or home and home != self.home:     # two copies of the game can be on one PC
             whole = log_file()
             if not whole:
                 return False
+            self.home = home
             new = whole.with_name("LatestClient.txt")       # only this session, so it is short
-            self.path = new if new.is_file() else whole
-            self.at = max(0, self.path.stat().st_size - 4_000_000)
+            path = new if new.is_file() else whole
+            if path != self.path:
+                self.path = path
+                self.at = max(0, self.path.stat().st_size - 4_000_000)
         try:
             if self.path.stat().st_size < self.at:          # a new session began
                 self.at = 0
@@ -68,6 +93,8 @@ class Place:
         self.at += len(got)
         if tag := self.GAME.findall(got):
             self.version = tag[-1].decode()
+        if came := self.LOGIN.findall(got):
+            self.login = time.mktime(time.strptime(came[-1].decode(), "%Y/%m/%d %H:%M:%S"))
         if not (went := self.LINE.findall(got)):
             return False
         self.level, self.code, self.seed = int(went[-1][0]), went[-1][1].decode("ascii", "replace"), int(went[-1][2] or 0)

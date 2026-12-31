@@ -99,6 +99,7 @@ class Board(Glass):
     moved = Signal(object)
     closed = Signal()
     left = Signal()
+    sized = Signal(float)           # how large the player drew it with the corner; 0: the usual size again
 
     def __init__(self, icons=None):
         super().__init__(True, FLAGS & ~Qt.WindowType.WindowDoesNotAcceptFocus)
@@ -108,6 +109,9 @@ class Board(Glass):
         self.waits = QTimer(self, interval=33)      # moves the light while something is on its way
         self.waits.timeout.connect(self.update)
         self.area, self.shrunk, self.rows = None, 0, 3
+        self.pull, self.want = None, 0.0            # the corner is being dragged: from where, and the size then; what it comes to
+        self.pulls = QTimer(self, singleShot=True, interval=15)         # one drawing for several moves of the mouse
+        self.pulls.timeout.connect(self._pulled)
         self.setMouseTracking(True)
         self.field = Field(self)
         self.hush = QTimer(self, singleShot=True, interval=6000)
@@ -274,7 +278,59 @@ class Board(Glass):
         hit = [z for z in self.zones if z[0].contains(pos)]
         return min(hit, key=lambda z: z[0].width() * z[0].height()) if hit else None
 
+    # ---------- its size ----------
+    def _corner(self):
+        """Where the window is taken to make it larger or smaller."""
+        c = max(20, 20 * self.s)
+        return QRectF(self.width() - c, self.height() - c, c, c)
+
+    def _draw_corner(self, p):
+        c = self._corner()
+        hot = self._zone(c, "", "Drag this corner to change the size. Double-click it for the usual size.") or self.pull
+        p.setPen(QPen(LIVE if hot else SOFT, 1.6, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        for k in (6, 10.5, 15):
+            p.drawLine(QPointF(c.right() - k, c.bottom() - 4), QPointF(c.right() - 4, c.bottom() - k))
+
+    def _pulled(self):
+        """Draws it as large as the corner says."""
+        if abs(self.want - self.s) > .002:
+            self.style(self.want, self.area)
+            self.fit()
+
+    def _pull_to(self, here):
+        at, s, w, h = self.pull
+        most = 9.0
+        if self.area:                               # the upper left stays where it is, and the whole window on the screen
+            x, y, wide, tall = self.area
+            most = min((x + wide - self.x()) / w, (y + tall - 4 - self.y()) / h, tall / 900 / s)
+        d = here - at
+        self.want = max(.5, s * min(((w + d.x()) / w + (h + d.y()) / h) / 2, max(most, .1)))
+        if not self.pulls.isActive():
+            self.pulls.start()
+
+    def _sized_by_wheel(self, e):
+        """Ctrl and the wheel change the size as well."""
+        if not (e.modifiers() | QGuiApplication.queryKeyboardModifiers()) & Qt.KeyboardModifier.ControlModifier:
+            return False
+        s = self.s * (1.07 if e.angleDelta().y() > 0 else 1 / 1.07)
+        self.want = max(.5, min(s, self.area[3] / 900 if self.area else 9.0))
+        self._pulled()
+        self.sized.emit(self.want)
+        return True
+
+    def wheelEvent(self, e):
+        self._sized_by_wheel(e)
+
+    def mouseDoubleClickEvent(self, e):
+        if self._corner().contains(e.position()):
+            self.sized.emit(0.0)
+        else:
+            self.mousePressEvent(e)
+
     def mousePressEvent(self, e):
+        if e.button() == Qt.MouseButton.LeftButton and self._corner().contains(e.position()):
+            self.pull, self.want = (e.globalPosition().toPoint(), self.s, self.width(), self.height()), self.s
+            return
         z = self._at(e.position())
         self.down = z[1] if z and z[1] else None
         self.grip = None if self.down else e.globalPosition().toPoint()
@@ -282,6 +338,9 @@ class Board(Glass):
 
     def mouseMoveEvent(self, e):
         here = e.globalPosition().toPoint()
+        if self.pull:
+            self._pull_to(here)
+            return
         if self.drag is None and self.grip is not None and (here - self.grip).manhattanLength() > 6:
             self.drag = self.grip - self.pos()
         if self.drag is not None:
@@ -297,7 +356,7 @@ class Board(Glass):
                 self.over = None
                 return
         z = self._at(at)
-        self.setCursor(Qt.CursorShape.PointingHandCursor if z and z[1] else Qt.CursorShape.ArrowCursor)
+        self.setCursor(Qt.CursorShape.SizeFDiagCursor if self._corner().contains(at) else Qt.CursorShape.PointingHandCursor if z and z[1] else Qt.CursorShape.ArrowCursor)
         if (z and (z[0], z[1])) != (self.over and (self.over[0], self.over[1])):
             self.over = z
             self.update()
@@ -307,6 +366,14 @@ class Board(Glass):
         self.update()
 
     def mouseReleaseEvent(self, e):
+        if self.pull:
+            moved, self.pull = self.want != self.pull[1], None
+            self.pulls.stop()
+            self._pulled()
+            self.update()
+            if moved:
+                self.sized.emit(self.want)
+            return
         down, self.down, self.grip = self.down, None, None
         if self.drag is not None:
             self.drag = None
@@ -399,6 +466,7 @@ class Board(Glass):
                 self.waits.start()
         else:
             self.waits.stop()
+        self._draw_corner(p)
         # the words, at the bottom
         p.setPen(QPen(FAINT, 1))
         p.drawLine(QPointF(10 * s, h - 62 * s), QPointF(w - 10 * s, h - 62 * s))

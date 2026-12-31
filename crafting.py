@@ -53,6 +53,32 @@ class Step:
     miss_items: tuple = ()
 
 
+POOR, GONE, HALF = .05, .01, .45        # a chance too small to count on; one that is as good as none; what still counts as half the value
+
+
+@dataclass(eq=False)
+class Odds:
+    """What this very item is still good for, without taking a new base."""
+    own: float                  # the chance that it gets everything that is wished
+    state: str = "goal"         # new: a white base; goal: it can get there; half: no more, but to something worth half; near: only to something less; failed: it is no better than a new base
+    now: float = 0              # what it would cost to get one as far as this one, in Exalted Orbs
+    full: float = 0             # what a finished one costs on average, with its base
+    half: float = 0             # the chance that it becomes something worth about half of a finished one, or more
+    share: float = 0            # what that would be worth, as a part of a finished one
+    without: list = field(default_factory=list)     # the wishes it lacks then, in few words
+    near: tuple = ()            # the closest this item can get: (chance, what that is worth as a part, the wishes it lacks, the wishes to go for)
+    risks: list = field(default_factory=list)       # [Risk]
+
+
+@dataclass(eq=False)
+class Risk:
+    """What an orb that can ruin something would do now."""
+    name: str
+    lose: float                 # the chance that something wished for goes
+    after: float                # what the item is worth then on average, in Exalted Orbs
+    final: bool = False         # nothing can be changed afterwards
+
+
 @dataclass(eq=False)
 class Plan:
     item: object = None
@@ -73,6 +99,10 @@ class Plan:
     ways: list = field(default_factory=list)        # [(name, Plan)] of other ways to go about it
     notes: list = field(default_factory=list)
     cheaper: list = field(default_factory=list)     # [(what to give up, total then, wishes)]
+    budget: float = 0                               # what the player can spend, in Exalted Orbs; 0: not said
+    within: list = field(default_factory=list)      # what that is enough for: [(total then, wishes, how they differ)], the best first
+    looked: bool = False                            # that is all of them
+    odds: object = None                             # Odds: whether this item has failed; None while that is worked out
 
     def packed(self):
         """A copy that can go through a pipe: modifiers on the item are named by their number."""
@@ -1054,10 +1084,11 @@ class Adviser:
         return int(m.at[m._code(*parts)])
 
     # ---------- in words ----------
-    def plan(self, item, goals, price, stamp=0, base_cost=BASE, stop=lambda: False, early=None):
-        """What to do now, what comes after it, and all it takes. stop: asked now and then, True gives up.
+    def plan(self, item, goals, price, stamp=0, base_cost=BASE, stop=lambda: False, early=None, budget=0):
+        """What to do now, what comes after it, and all it takes. stop: asked now and then, True gives up. budget: what the
+        player can spend, in Exalted Orbs; when it is not enough, p.within says what it is enough for.
         early: gets the plan before the cheaper ways are looked for, which takes longest."""
-        p = Plan(item, goals, base_cost=base_cost)
+        p = Plan(item, goals, base_cost=base_cost, budget=budget)
         pool, self.stop = self.pool(item.base), stop if early else None
         if item.locked:
             p.trouble = f"This item is {item.locked.lower()}: nothing on it can be changed any more."
@@ -1093,6 +1124,15 @@ class Adviser:
             self._route(p, m, node, price, stamp)
             if early:
                 early(replace(p, ways=list(p.ways)))      # what is on the screen does not change any more
+            if not stop():                              # what the player waits for first: whether it has failed
+                mine = dict(self.makers)                # these questions are not asked again: nothing of them is kept
+                self._odds(p, item, goals, price, stamp, base_cost, stop, lambda: early and not stop() and early(replace(p, ways=list(p.ways), odds=replace(p.odds))))
+                if budget and p.total > budget and not stop():
+                    say = lambda: early and not stop() and early(replace(p, ways=list(p.ways), within=list(p.within)))
+                    say()
+                    self._within(p, item, goals, price, stamp, base_cost, budget, stop, say)
+                    say()
+                self.makers = mine
             clicks = max(p.clicks, 1)
             for name, click, keep in (("Fewer clicks", min(max(3 * p.total / clicks, 4), 400), False), ("Keep this item", CLICK, True)):
                 if stop() or keep and (item.rarity == "Normal" or p.own > .97) or not keep and clicks < 12:
@@ -1112,11 +1152,9 @@ class Adviser:
         p.notes += self._last(item, pool, goals, p)
         return p
 
-    def _route(self, p, m, node, price, stamp):
-        """Fills in the way from a state: the steps, the branches and all it takes."""
-        self._now, self._now_flux = p.there, p.flux
+    def _sum_up(self, p, m, node, price, stamp):
+        """Fills in all it takes from a state, on average."""
         item, goals = p.item, p.goals
-        p.steps = self._steps(m, node, item, p)
         times, p.bases, p.own = m.visits(node)
         needs, p.clicks = self._count(m, times), self._clicks(m, times)
         if m.fresh is not None and p.own < .9999:        # new bases are worked out on their own
@@ -1128,6 +1166,13 @@ class Adviser:
                 needs[k] = needs.get(k, 0) + v * (1 - p.own)
         p.needs = sorted(needs.items(), key=lambda n: -(price(n[0]) or 0) * n[1])
         p.total = sum((price(n) or 0) * k for n, k in p.needs) + p.bases * p.base_cost
+
+    def _route(self, p, m, node, price, stamp):
+        """Fills in the way from a state: the steps, the branches and all it takes."""
+        self._now, self._now_flux = p.there, p.flux
+        item, goals = p.item, p.goals
+        p.steps = self._steps(m, node, item, p)
+        self._sum_up(p, m, node, price, stamp)
         # what else is good to do now
         at = m.best.get(node)
         if at is None:
@@ -1162,6 +1207,176 @@ class Adviser:
                 many = use.count if k == 0 or use.kind == "flux" else 1
                 needs[name] = needs.get(name, 0) + n * many
         return needs
+
+    def _odds(self, p, item, goals, price, stamp, base_cost, stop, tell):
+        """Whether this item can still get there; if not, whether it can become something worth half of that, and what is
+        the closest it can get. Fills in p.odds and calls tell() whenever something new is known."""
+        def new(wishes):
+            """What one with these wishes is worth: what it costs from a new base, clicks and all."""
+            f = self._maker(item.base, item.level, wishes, price, stamp, base_cost)
+            return f, None if f.trouble or f.V[f.zero] >= CAP * .9 else base_cost + float(f.V[f.zero])
+        f, whole = new(goals)
+        if not whole:
+            return
+        times, again, _ = f.visits(f.zero)
+        full = sum((price(n) or 0) * k for n, k in self._count(f, times).items()) + (1 + again) * base_cost
+        saved = max(full - p.total, 0)          # what a new one costs more than going on with this one
+        o = Odds(p.own, now=saved, full=full)
+        if item.rarity == "Normal":
+            o.state, o.now, p.odds = "new", base_cost, o
+            return tell()
+        pool, n, tried = self.pool(item.base), len(goals), []
+        # one wish fewer, or two of four; never one that is on the item already
+        fewer = [c for many in ((1, 2) if n == 4 else (1,)) if n > many for c in itertools.combinations([i for i in range(n) if i not in p.there], many)]
+        for gone in fewer:
+            if stop():
+                return
+            less = [g for i, g in enumerate(goals) if i not in gone]
+            _, worth = new(less)
+            if not worth:
+                continue
+            m, node, *_ = self.look(item, less, price, stamp, base_cost)
+            if m.trouble or node is None or node < 0:
+                continue
+            left = 0 if node == m.done else float(m.V[node])
+            if worth - left > base_cost:            # else a new base would do as well: that is no merit of this item
+                tried.append((1.0 if node == m.done else m.visits(node)[2], min(worth / whole, 1), gone, less))
+        names = lambda gone: [tiny(goals[i], pool) for i in gone]
+        half = max((t for t in tried if t[1] >= HALF), key=lambda t: (round(t[0], 2), t[1]), default=None)
+        if half:
+            o.half, o.share, o.without = half[0], half[1], names(half[2])
+        o.half = max(o.half, o.own)
+        near = max(tried, key=lambda t: t[0] * t[1], default=None)
+        if near and near[0] * near[1] > o.own * 1.15 and near[0] >= POOR:
+            o.near = (near[0], near[1], names(near[2]), near[3])
+        saves = saved > base_cost and p.steps[:1] and p.steps[0].kind != "restart"
+        o.state = "goal" if o.own >= POOR or saves and o.own >= GONE else "half" if o.half >= POOR else "near" if o.near else "goal" if saves else "failed"
+        if p.there:                             # as it is it is worth what its good modifiers cost, too
+            o.now = max(saved, full * min((new([g for i, g in enumerate(goals) if i in p.there])[1] or 0) / whole, 1))
+        p.odds = o
+        tell()
+        if p.there and not stop():
+            o.risks = self._risks(p, item, goals, price, stamp, base_cost, whole, new)
+            tell()
+
+    def _within(self, p, item, goals, price, stamp, base_cost, budget, stop, tell):
+        """What the budget is enough for on average: all wishes but weaker, fewer of them, or one fewer and the rest
+        weaker. What is on the item already is never given up. When nothing fits, the least that has to be spent. Fills in
+        p.within and calls tell() for each."""
+        pool, known, rows, least = self.pool(item.base), {}, {}, [budget]
+        name = lambda wishes: tuple((g.keys, g.tier) for g in wishes)
+
+        def cost(wishes):
+            """What has to be paid from this item on."""
+            k = name(wishes)
+            if k not in known:
+                m, node, there, flux = self.look(item, wishes, price, stamp, base_cost)
+                q = Plan(item, wishes, there, flux, base_cost=base_cost)
+                if stop() or m.trouble or node is None or node < 0 or node != m.done and m.V[node] >= CAP * .9:
+                    return 1e18
+                if node != m.done:
+                    q.total = float(m.V[node])          # with the clicks: far too dear stays too dear, and that is known at once
+                    if q.total < 3 * budget or not rows and q.total < 3 * least[0]:
+                        self._sum_up(q, m, node, price, stamp)
+                    least[0] = min(least[0], q.total)
+                known[k] = float(q.total)
+            return known[k]
+
+        def often(g, tier):
+            """How much of what can come on that side is this good."""
+            return sum(m.weight for m in g.ladders(pool)[0].mods if m.tier <= tier and m.level <= item.level) or 1e-9
+        open_ = [i for i in range(len(goals)) if i not in p.there]
+
+        def weaker(wishes):
+            """Step by step one tier less, each time where it helps most."""
+            path, now = [], list(wishes)
+            while True:
+                best = None
+                for k, g in enumerate(now):
+                    first = next((o for o in goals if o.keys == g.keys), g)
+                    if goals.index(first) in p.there or len(g.keys) > 1 or g.tier >= min(len(g.ladders(pool)[0].mods), first.tier + 4):
+                        continue
+                    gain = np.log(often(g, g.tier + 1) / often(g, g.tier)) / (1 + .25 * (g.tier - first.tier))
+                    if best is None or gain > best[0]:
+                        best = (gain, k)
+                if best is None:
+                    return path
+                g = now[best[1]]
+                now = now[:best[1]] + [Goal(g.keys, g.tier + 1, 0, g.text)] + now[best[1] + 1:]
+                path.append(now)
+
+        def first_that_fits(path):
+            """Costs fall along the way, so it is found by halving."""
+            if not path or cost(path[-1]) > budget:
+                return None
+            lo, hi = 0, len(path) - 1
+            while lo < hi and not stop():
+                mid = (lo + hi) // 2
+                lo, hi = (lo, mid) if cost(path[mid]) <= budget else (mid + 1, hi)
+            return path[hi]
+        less = lambda gone: [g for i, g in enumerate(goals) if i not in gone]
+
+        def offer(wishes):
+            """One more that can be shown."""
+            if not wishes or name(wishes) in rows or stop():
+                return
+            tiers = {g.keys: g.tier for g in wishes}
+            differs = [tiny(next(g for g in wishes if g.keys == o.keys), pool) for o in goals if tiers.get(o.keys, o.tier) != o.tier]
+            gone = [re.sub(r" T\d+\+?$", "", tiny(o, pool)) for o in goals if o.keys not in tiers]
+            kept = sum(max(1 - .12 * (tiers[o.keys] - o.tier), .4) for o in goals if o.keys in tiers)
+            rows[name(wishes)] = (kept, cost(wishes), wishes, ", ".join(differs + ["without " + " and ".join(gone)] * bool(gone)))
+            p.within = [r[1:] for r in sorted(rows.values(), key=lambda r: -r[0])]
+            tell()
+        ones = [(i,) for i in open_] if len(goals) > 1 else []
+        fits = [c for c in ones if cost(less(c)) <= budget]
+        if not fits and len(goals) > 2:
+            fits = [c for c in itertools.combinations(open_, 2) if cost(less(c)) <= budget]
+        if fits:                                    # the dearest that fits keeps most of the value
+            offer(less(max(fits, key=lambda c: cost(less(c)))))
+        offer(first_that_fits(weaker(goals)))
+        if ones and (not fits or len(fits[0]) > 1):
+            offer(first_that_fits(weaker(less(min(ones, key=lambda c: cost(less(c)))))))
+        now = less(min(itertools.combinations(open_, 2), key=lambda c: cost(less(c)))) if len(open_) > 1 and len(goals) > 2 else goals
+        while not rows and not stop():              # still too dear: one wish after the other goes, and what is left may be weaker
+            offer(now if cost(now) <= budget else first_that_fits(weaker(now)))
+            left = [g for g in now if goals.index(g) in open_]
+            if rows or len(now) < 2 or not left:
+                break
+            now = min(([g for g in now if g is not x] for x in left), key=cost)
+        if not rows and not stop():
+            offer(min((w for w in (now, *weaker(now)[-1:]) if w), key=cost))
+        p.looked = True
+
+    def _risks(self, p, item, goals, price, stamp, base_cost, whole, new):
+        """What the orbs that can ruin something would do to this item now: [Risk]."""
+        m, node, *_ = self.look(item, goals, price, stamp, base_cost)
+        out = []
+        if node is None or node < 0 or node == m.done:
+            return out
+        had, kept = int(m.M[node]), {0: 0.0}
+
+        def worth(b):
+            """What the item is worth in a state: what it saves, or what its good modifiers cost to make."""
+            if b in (m.done, m.again):
+                return whole if b == m.done else 0
+            mask = int(m.M[b])
+            if mask not in kept:
+                kept[mask] = min(new([g for i, g in enumerate(goals) if mask >> i & 1])[1] or 0, whole)
+            return max(whole - float(m.V[b]), kept[mask])
+        lo, hi = np.searchsorted(m.pa, [node, node + 1])
+        for r in range(lo, hi):
+            use = m.uses[m.pu[r]]
+            if use.items not in (("Orb of Annulment",), ("Chaos Orb",)):
+                continue
+            lose = after = 0.0
+            for q, b in m.outcomes(node, r):
+                lose += q * (b != m.done and (b == m.again or bool(had & ~int(m.M[b]))))
+                after += q * worth(b)
+            out.append(Risk(use.items[0], lose, p.odds.full * after / whole))
+        # after a Vaal Orb nothing can be added any more: then only what is on it counts
+        worth(node)
+        out.append(Risk("Vaal Orb", 1.0, p.odds.full * kept[had] / whole, True))
+        return sorted(out, key=lambda x: x.name)
 
     def _cheaper(self, p, item, goals, price, stamp, base_cost, stop):
         """What a little less would cost: one tier lower, or one wish fewer."""
@@ -1329,6 +1544,26 @@ ARMOUR = ("Body Armours", "Helmets", "Gloves", "Boots", "Tower Shields", "Targes
 CATALYST = {"life": "Flesh Catalyst", "mana": "Neural Catalyst", "defences": "Carapace Catalyst", "attribute": "Adaptive Catalyst", "fire": "Xoph's Catalyst", "cold": "Tul's Catalyst",
             "lightning": "Esh's Catalyst", "chaos": "Chayula's Catalyst", "physical": "Uul-Netol's Catalyst", "attack": "Reaver Catalyst", "caster": "Sibilant Catalyst",
             "speed": "Skittering Catalyst", "minion": "Necrotic Catalyst"}
+
+
+def verdict(p):
+    """(whether the item of a plan has failed, in very few words; good, bad or neither: 1, -1, 0). Empty while it is not known."""
+    if p is None or p.trouble or not p.done and not p.steps or p.steps and p.steps[0].kind in ("reveal", "reforge"):
+        return "", 0
+    if p.done:
+        return "Finished", 1
+    o = p.odds
+    if o is None:
+        return ("", 0) if p.item is None or p.item.rarity == "Normal" else ("Looking what is left in it …" if p.own < POOR else f"Goal {percent(p.own)}", 0)
+    if o.state == "new":
+        return f"1 in {max(1, round(1 + p.bases)):,} gets there", 0
+    if o.state == "failed":
+        return "Failed: no better than a new base", -1
+    if o.state == "half":
+        return "Goal failed  ·  half value " + ("for sure" if o.half > .995 else percent(o.half)), -1
+    if o.state == "near":
+        return f"Goal failed  ·  {o.near[1]:.0%} of the value {percent(o.near[0])}", -1
+    return f"Goal {percent(o.own)}" + (f"  ·  half value {'for sure' if o.half > .995 else percent(o.half)}" if o.half > o.own + .03 else ""), 1 if o.own > .5 else 0
 
 
 def percent(p):

@@ -52,11 +52,13 @@ class Job:
     result: object = None                           # the Plan
     busy: bool = False                              # it is being worked out, or waits for that
     whole: bool = False                             # the other ways and the cheaper wishes are there too
+    stale: bool = False                             # the plan is from before the last step; it stays until the new one is there
     way: str = "Cheapest"                           # what the player looks at: a way,
     alt: int = -1                                   # another first step,
     branch: bool = False                            # what comes after bad luck
     frame: object = None                            # the frame on the item in the game
     frame_at: tuple = None                          # where that is, and what the item looks like
+    seen: float = 0                                 # when it was seen there last
     work: list = field(default_factory=list)        # what was done to it so far
 
     def step(self):
@@ -87,6 +89,18 @@ class Job:
         return next((q for name, q in self.result.ways if name == self.way), self.result) if self.result else None
 
 
+def budget_of(text, divine):
+    """A sum in Divine Orbs that somebody wrote: "50 div", "budget 50", "2000 ex". None: it is something else."""
+    m = re.fullmatch(r"\s*(my |max\w* |up to )?(budget)?\s*:?\s*([\d.,]+)\s*(k?)\s*(d|divs?|divines?|ex|exalts?|exalteds?)?\s*(budget|max\w*)?\s*", text, re.I)
+    if not m or not (m[4 + 1] or m[2] or m[6]):
+        return None
+    try:
+        n = float(m[3].replace(",", "")) * (1000 if m[4] else 1)
+    except ValueError:
+        return None
+    return round(n / divine, 2) if (m[5] or "").lower().startswith("e") else n
+
+
 def _of_the_job(name):
     return property(lambda w: getattr(w.job, name), lambda w, value: setattr(w.job, name, value))
 
@@ -104,6 +118,7 @@ class CraftWindow(Board):
     named = Signal(str)             # a base typed by its name
     copied = Signal(str)
     base_price = Signal()
+    spend = Signal(float)           # what the player can spend, in Divine Orbs; 0: any
 
     def __init__(self, facts, adviser):
         super().__init__()
@@ -112,6 +127,9 @@ class CraftWindow(Board):
         self.jobs, self.several, self.all = [self.job], False, False    # all: the view of all items together
         self.more = False                           # the other ways are unfolded
         self.price, self.total, self.worth = lambda name, times=1: None, lambda ex: f"{ex:,.0f} ex", lambda name: 0
+        self.divine = lambda: crafting.USUAL["Divine Orb"]          # its price in Exalted Orbs
+        self.budget = 0.0                           # in Divine Orbs
+        self.follows = lambda: False                # whether the item is looked at again by itself after a click on it
         self.setAcceptDrops(True)
         self.field.pasted.connect(self.dropped)
         self.field.textChanged.connect(self._typed)
@@ -141,10 +159,12 @@ class CraftWindow(Board):
         self.field.setGeometry(round(16 * s), round((52 + self.LEAD) * s + off), round((self.WIDE - 32 - 46) * s), round(36 * s))
 
     # ---------- what is shown ----------
-    def show_item(self, item, goals, spare=()):
+    def show_item(self, item, goals, spare=(), keep=False):
+        """keep: the same item after a step; what was shown stays, dimmed, until the new way is there."""
+        before = self.result if keep and self.result and not self.result.trouble and self.result.steps else None
         if not self.item or item.cls != self.item.cls or spare:
             self.spare = list(spare)
-        self.item, self.goals, self.result, self.busy = item, goals, None, False
+        self.item, self.goals, self.result, self.busy, self.job.stale = item, goals, before, False, bool(before)
         pool = self.pool()
         self.spare = [g for g in self.spare if pool and all(k in pool.ladders for k in g.keys)]
         self.alt, self.branch = -1, False
@@ -152,13 +172,13 @@ class CraftWindow(Board):
 
     def show_plan(self, plan, job=None):
         if job and job is not self.job:             # an item in the background
-            job.result, job.busy = plan, False
+            job.result, job.busy, job.stale = plan, False, False
             self.fit()
             return
         first = lambda q: [(s.kind, s.items, s.count) for s in q.steps[:1]] if q else None
         if first(self.result) != first(plan):
             self.alt, self.branch = -1, False
-        self.result, self.busy = plan, False
+        self.result, self.busy, self.job.stale = plan, False, False
         self.fit()
 
     def add_job(self):
@@ -275,9 +295,11 @@ class CraftWindow(Board):
             v = next((q for name, q in r.ways if name == self.way), r)
             steps = v.other[self.alt][1] if 0 <= self.alt < len(v.other) else v.steps
             y = self._did(p, pad, y, w)
+            y = self._verdict(p, pad, y, w, r)
             y = self._now(p, pad, y, w, steps[0])
             y = self._after(p, pad, y, w, steps[1:], v.missed if self.alt < 0 else [])
             y = self._needs(p, pad, y, w, v)
+            y = self._budget(p, pad, y, w, r)
             y = self._fold(p, pad, y, w, r, v)
             if self.more:
                 y = self._ways(p, pad, y, w, r)
@@ -298,6 +320,8 @@ class CraftWindow(Board):
             return 0, "Point at an item in your bag or stash and press Alt+C."
         if not self.goals:
             return 1, "What do you want on it? Click it below, write it, or show a picture."
+        if self.job.stale:
+            return 2, "Checking what that brought …"
         if r and r.done:
             return 3, "Finished. Point at the next item and press Alt+C."
         if r and r.trouble:
@@ -306,8 +330,10 @@ class CraftWindow(Board):
             return 2, "Working out the best way …"
         if step.kind == "restart":
             return 2, f"Take a new white {self.item.base}. Then point at it and press Alt+C."
+        if r and r.odds and r.odds.state == "failed":
+            return 2, f"This one has failed. Take a new white {self.item.base}; going on with it costs just as much."
         what = f"{step.title}." if not step.items else f"Use {step.items[0]}" + (" with " + " and ".join(step.items[1:]) if step.items[1:] else "") + " on it."
-        return 2, what + " Then point at it and press Alt+C again."
+        return 2, what + (" Then keep the mouse on it for a moment." if self.follows() and self.job.frame_at else " Then point at it and press Alt+C again.")
 
     def _guide(self, p, left, y, w):
         """Three steps, the one the player is at lit, and what to do in one sentence."""
@@ -360,6 +386,57 @@ class CraftWindow(Board):
             x += side + 9 * s
         self._text(p, QRectF(left, y + 32 * s, box.width() - 12 * s, side), text, 12.5, DIM, RIGHT)
         return y + 74 * s
+
+    def _verdict(self, p, left, y, w, r):
+        """Whether this item can still get there or has failed, how close it can get, and what could ruin it."""
+        o, s = r.odds, self.s
+        if o is None:
+            return y
+        red = QColor(48, 16, 21)
+        lead, color, back = {"new": (f"A new base: about 1 in {max(1, round(1 + r.bases)):,} gets there", BRIGHT, TILE),
+                             "goal": ("This item can still get there", GOOD if o.own > .5 else BRIGHT, TILE),
+                             "half": ("The whole goal has failed, but not half the value", WARN, red),
+                             "near": ("The whole goal has failed, but it can get close", WARN, red),
+                             "failed": ("Failed: it is no better than a new base", WARN, red)}[o.state]
+        bars, x0 = o.state not in ("new", "failed"), left + 12 * s
+        tall = 32 + (28 if bars else 0) + (34 if o.near else 0) + (44 if o.risks else 0)
+        box = QRectF(left, y + 2 * s, w - 2 * left, tall * s)
+        p.setPen(QPen(color if o.state != "new" else TILE_EDGE, 1.2))
+        p.setBrush(back)
+        p.drawRoundedRect(box, 7 * s, 7 * s)
+        self._zone(QRectF(box.left(), box.top(), box.width(), 30 * s), "", "Worth means what it costs on average to craft one that far, at today's prices. It is not an offer from the trade site.")
+        self._text(p, QRectF(x0, y + 5 * s, box.width() - 24 * s, 24 * s), lead, 14.5, color, bold=True)
+        if bars:
+            self._text(p, QRectF(left, y + 5 * s, box.width() - 12 * s, 24 * s), f"worth {self.total(o.now)} now, finished {self.total(o.full)}", 12.5, DIM, RIGHT)
+        at = y + 31 * s
+        if bars:
+            half = f"without {' and '.join(o.without)} it is still worth {o.share:.0%} of a finished one" if o.without else "nothing less than all of it is worth that much"
+            for k, (name, chance, tip) in enumerate((("Goal", o.own, "The chance that this very item gets everything you want, without taking a new base."),
+                                                     ("Half the value", o.half, "The chance that it becomes something worth about half of a finished one, or more: " + half + "."))):
+                x, wide = x0 + k * 262 * s, 262 * s
+                self._zone(QRectF(x, at - s, wide, 28 * s), "", tip)
+                long = self._long(name, 13) + 10 * s
+                self._text(p, QRectF(x, at, long, 24 * s), name, 13, SOFT)
+                bar = QRectF(x + long, at + 5 * s, wide - long - 78 * s, 14 * s)
+                hue = self._chance(p, bar, chance)
+                self._text(p, QRectF(bar.right() + 8 * s, at, 60 * s, 24 * s), crafting.percent(chance), 14, hue, bold=True)
+            at += 28 * s
+        if o.near:
+            chance, share, gone, _ = o.near
+            self._chip(p, x0, at, f"Closest it can get: without {' and '.join(gone)}  ·  {crafting.percent(chance)}  ·  {share:.0%} of the value  →", "near",
+                       "Click to go for that instead. What is left out stays below, and a click brings it back.", BRIGHT, wide=box.width() - 24 * s, px=13)
+            at += 34 * s
+        if o.risks:
+            self._text(p, QRectF(x0, at + 6 * s, 78 * s, 28 * s), "If you use", 12.5, DIM)
+            wide = (box.width() - 24 * s - 74 * s) / len(o.risks)
+            for k, risk in enumerate(o.risks):
+                x = x0 + 74 * s + k * wide
+                self._zone(QRectF(x, at, wide, 40 * s), "", f"{risk.name}: " + (f"afterwards nothing can be changed any more. Then only what is on it now counts, about {self.total(risk.after)}. It can also change the modifiers." if risk.final
+                           else f"{crafting.percent(risk.lose)} that something you want goes. On average it is worth {self.total(risk.after)} then, now {self.total(o.now)}."))
+                self._picture(p, QRectF(x, at + 6 * s, 28 * s, 28 * s), risk.name)
+                self._text(p, QRectF(x + 34 * s, at + 1 * s, wide - 36 * s, 20 * s), "no way back" if risk.final else f"{crafting.percent(risk.lose)} loses a wish", 12.5, WARN if risk.final or risk.lose > .3 else SOFT, bold=True)
+                self._text(p, QRectF(x + 34 * s, at + 19 * s, wide - 36 * s, 18 * s), f"worth {self.total(risk.after)}, no more" if risk.final else f"{self.total(o.now)} → {self.total(risk.after)}", 12, DIM)
+        return y + (tall + 12) * s
 
     def _fold(self, p, left, y, w, r, v):
         """The other ways stay folded until somebody asks for them."""
@@ -562,7 +639,7 @@ class CraftWindow(Board):
                 self._chip(p, x, y, name, "add:" + lad.key, lad.text)
                 x += wide + 7 * s
             return y + 36 * s
-        there, flux = (self.result.there, self.result.flux) if self.result else (self.adviser.match(self.item, self.goals)[0], {})
+        there, flux = (self.result.there, self.result.flux) if self.result and not self.job.stale else (self.adviser.match(self.item, self.goals)[0], {})
         for i, g in enumerate(self.goals):
             have = i in there or i in flux
             name = crafting.tiny(g, pool)
@@ -790,6 +867,45 @@ class CraftWindow(Board):
             self._text(p, box, f"+{len(more)}", 16, DIM, CENTER, True)
         return y + side + 26 * s
 
+    SUMS = (5, 10, 25, 50, 100, 250)
+
+    def _budget(self, p, left, y, w, r):
+        """What the player can spend, and the best versions of the item that this is enough for."""
+        if not self.budget and r.total < self.SUMS[0] * self.divine():
+            return y
+        s = self.s
+        y = self._head(p, left, y, w, "MY BUDGET", "" if self.budget in (0, *self.SUMS) else f"{self.budget:g} div")
+        x, sums = left, (*self.SUMS, 0)
+        wide = (w - 2 * left - 6 * s * (len(sums) - 1)) / len(sums)
+        for n in sums:
+            on = n == self.budget
+            self._chip(p, x, y, f"{n} div" if n else "any", f"spend:{n}", f"I look for what {n} div are enough for, on average. You can also write a sum above, such as 60 div." if n else "Money does not matter.",
+                       BRIGHT if on else SOFT, LIVE if on else None, wide=wide, px=13)
+            x += wide + 6 * s
+        y += 35 * s
+        if not self.budget:
+            return y
+        limit = r.budget or self.budget * self.divine()
+        if r.total <= limit:
+            self._text(p, QRectF(left, y, w - 2 * left, 22 * s), f"It fits: about {self.total(r.total)} on average. Bad luck can cost more.", 13, GOOD)
+            return y + 26 * s
+        fits = [o for o in r.within if o[0] <= limit]
+        text = f"For {self.budget:g} div you can get, on average:" if fits else f"Nothing close to it fits {self.budget:g} div. The least is:" if r.looked and r.within else "" if r.looked else f"Looking for what {self.budget:g} div are enough for …"
+        if text:
+            self._text(p, QRectF(left, y, w - 2 * left, 22 * s), text, 13, SOFT if fits or not r.looked else WARN)
+            y += 25 * s
+        for k, (cost, _, differs) in enumerate(r.within[:3]):
+            says = differs[:1].upper() + differs[1:]
+            box = QRectF(left, y, w - 2 * left, 30 * s)
+            hot = self._zone(box, f"within:{k}", f"{says}: about {self.total(cost)} instead of {self.total(r.total)}. Click to go for that; what is left out stays above to be taken back.")
+            p.setPen(QPen(LIVE if hot else BLOOD if not k else TILE_EDGE, 1))
+            p.setBrush(HOT if hot else TILE)
+            p.drawRoundedRect(box, 6 * s, 6 * s)
+            self._text(p, box.adjusted(10 * s, 0, -96 * s, 0), says, 13, BRIGHT if not k else TEXT)
+            self._text(p, box.adjusted(0, 0, -10 * s, 0), self.total(cost), 13.5, GOOD if cost <= limit else WARN, RIGHT, True)
+            y += 35 * s
+        return y
+
     def _less(self, p, left, y, w, r):
         if not r.cheaper:
             return y
@@ -818,6 +934,10 @@ class CraftWindow(Board):
             z = next((z for z in self.zones if z[1].startswith("base:")), None)
             if z:
                 self._do(z[1])
+            return
+        if (sum_ := budget_of(text, self.divine())) is not None:
+            self.field.clear()
+            self._do(f"spend:{sum_:g}")
             return
         goals, lost = wish(text, pool, self.item.level)
         if goals:
@@ -926,6 +1046,22 @@ class CraftWindow(Board):
                 self.tell("Now point at the item you want to change and press Alt+C.")
             self.fit()
             self.asked.emit()
+        elif what == "spend":
+            self.budget = float(rest)
+            self.fit()
+            self.spend.emit(self.budget)
+        elif what == "within":
+            keep = self.result.within[int(rest)][1]
+            self.spare = [g for g in self.goals if not any(g.keys == k.keys for k in keep)] + self.spare[:6]
+            self.goals, self.result = list(keep), None
+            self.fit()
+            self.asked.emit()
+        elif what == "near":
+            keep = self.result.odds.near[3]
+            self.spare = [g for g in self.goals if g not in keep] + self.spare[:6]
+            self.goals, self.result = list(keep), None
+            self.fit()
+            self.asked.emit()
         elif what == "less":
             self.goals = list(self.result.cheaper[int(rest)][2])
             self.result = None
@@ -954,14 +1090,15 @@ class CraftWindow(Board):
 
 
 class ItemFrame(Glass):
-    """The frame on the item itself, with the next step on its corner. For a few seconds after each look it says it in
-    words too. Clicks go through it to the game."""
-    PAD, SIDE = 46, 190         # room around the item for the corner and the words
+    """The frame on the item itself, with the next step on its corner, and above it whether this item has failed or what
+    it is still good for. For a few seconds after each look it says the next step in words too. Clicks go through it to
+    the game."""
+    PAD, SIDE = 74, 190         # room around the item for the corner and the words
 
     def __init__(self, icons):
         super().__init__(False)
         self.icons, self.s, self.item, self.step, self.state, self.quiet, self.faint = icons, 1.0, QRectF(), None, "", False, False
-        self.words, self.room = "", (0, 1e9)
+        self.words, self.room, self.verdict, self.waits = "", (0, 1e9), ("", 0), False
         self.fade = QTimer(self, singleShot=True, interval=7000)
         self.fade.timeout.connect(lambda: self.speak(""))
 
@@ -975,10 +1112,17 @@ class ItemFrame(Glass):
         self.update()
 
     def tell(self, plan, goals=()):
-        """What the corner shows: the next step, a tick when it is finished, nothing while it is worked out."""
+        """What the corner shows: the next step, a tick when it is finished. While a new one is worked out the one before
+        stays, only the verdict makes room for the news."""
+        self.waits = not plan and bool(goals)
+        if self.waits and self.state:
+            self.speak("Checking …")
+            return
         self.state = "" if not plan else "done" if plan.done else "stuck" if plan.trouble else "go"
         self.step = plan.steps[0] if plan and plan.steps else None
-        self.speak("What do you want on it?" if not goals else "" if not plan else "Finished" if plan.done else "Change what you want" if plan.trouble
+        self.verdict = ("", 0) if self.state == "done" else crafting.verdict(plan)
+        lost = plan and plan.odds and plan.odds.state == "failed"          # then the verdict says all there is to say
+        self.speak("What do you want on it?" if not goals else "" if lost else "" if not plan else "Finished" if plan.done else "Change what you want" if plan.trouble
                    else "Take a new base" if self.step.kind == "restart" else "Use " + self.step.items[0] if self.step.items else self.step.title)
 
     def speak(self, words):
@@ -988,35 +1132,48 @@ class ItemFrame(Glass):
         self.update()
 
     def hush(self, quiet, faint=False):
-        """Under the mouse only the frame stays: the game's own item box opens there. faint: another item is open."""
+        """quiet: the mouse is on it, and the game's own item box opens above; the verdict then stands below the item.
+        faint: another item is open, or something lies over this one."""
         if (quiet, faint) != (self.quiet, self.faint):
             self.quiet, self.faint = quiet, faint
             self.update()
+
+    def _tag(self, p, box, bottom, words, px, color, edge):
+        """A line of words above the item."""
+        s, f = self.s, font(px * self.s, True)
+        wide = QFontMetricsF(f).horizontalAdvance(words) + 20 * s
+        tag = QRectF(min(max(box.center().x() - wide / 2, self.room[0] + 4 * s), self.room[1] - wide - 4 * s), bottom - 25 * s, wide, 25 * s)
+        p.setPen(QPen(edge, 1.3))
+        p.setBrush(QColor(12, 12, 14, 246))
+        p.drawRoundedRect(tag, 6 * s, 6 * s)
+        p.setFont(f)
+        p.setPen(color)
+        p.drawText(tag, CENTER, words)
 
     def paintEvent(self, _):
         p = QPainter(self)
         p.setRenderHints(QPainter.RenderHint.Antialiasing | QPainter.RenderHint.SmoothPixmapTransform)
         s, box = self.s, self.item
-        color = {"done": GOOD, "stuck": WARN}.get(self.state, LIVE)
+        says, how = self.verdict
+        failed = how < 0 and says.startswith("Failed")
+        color = WARN if failed else {"done": GOOD, "stuck": WARN}.get(self.state, LIVE)
         p.setBrush(Qt.BrushStyle.NoBrush)
         for wide, strong in ((9, 38), (5, 80), (2.4, 255)) if not self.faint else ((1.8, 190),):         # a soft light around a clear line
             c = QColor(color)
             c.setAlpha(strong)
             p.setPen(QPen(c, wide * s))
             p.drawRoundedRect(box.adjusted(-1, -1, 1, 1), 4 * s, 4 * s)
-        if self.words and not self.quiet and not self.faint:
-            f = font(14 * s, True)
-            wide = QFontMetricsF(f).horizontalAdvance(self.words) + 22 * s
-            left = min(max(box.center().x() - wide / 2, self.room[0] + 4 * s), self.room[1] - wide - 4 * s)
-            tag = QRectF(left, box.top() - 36 * s, wide, 27 * s)
-            p.setPen(QPen(color, 1.3))
-            p.setBrush(QColor(12, 12, 14, 246))
-            p.drawRoundedRect(tag, 6 * s, 6 * s)
-            p.setFont(f)
-            p.setPen(TEXT)
-            p.drawText(tag, CENTER, self.words)
-            if not self.fade.isActive():
-                self.fade.start()
+        if self.quiet and not self.faint and (says or self.waits):
+            self._tag(p, box, box.bottom() + 34 * s, "Checking …" if self.waits else says, 13, TEXT if self.waits else WARN if how < 0 else GOOD if how else BRIGHT, color)
+        if not self.quiet and not self.faint:
+            top = box.top() - 9 * s
+            if says and not self.waits:         # stays as long as the frame does
+                self._tag(p, box, top, says, 13, WARN if how < 0 else GOOD if how else BRIGHT, color)
+                top -= 28 * s
+            if self.words:
+                self._tag(p, box, top, self.words, 14, TEXT, color)
+                if not self.fade.isActive():
+                    self.fade.start()
             p.setBrush(Qt.BrushStyle.NoBrush)
         if self.quiet or not self.state or self.state == "stuck":
             return

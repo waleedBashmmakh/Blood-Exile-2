@@ -39,9 +39,9 @@ class Helper:
     def __init__(self, answered):
         self.answered, self.process, self.turn = answered, None, 0
 
-    def ask(self, turn, item, goals, prices, stamp, base_cost):
+    def ask(self, turn, item, goals, prices, stamp, base_cost, budget=0):
         self.turn = turn
-        question = (turn, item, goals, prices, stamp, base_cost)
+        question = (turn, item, goals, prices, stamp, base_cost, budget)
         for _ in range(2):              # it may just have gone to sleep
             if self.process is None or self.process.poll() is not None:
                 self._start()
@@ -109,12 +109,12 @@ def main():
                 return
             continue
         there.clear()
-        turn, item, goals, prices, stamp, base_cost = asked[0]
+        turn, item, goals, prices, stamp, base_cost, budget = asked[0]
 
         def say(plan, last=False):
             send(pipe_out, (turn, plan.packed(), last))
         try:
-            say(adviser.plan(item, goals, prices.get, stamp, base_cost, there.is_set, say), True)
+            say(adviser.plan(item, goals, prices.get, stamp, base_cost, there.is_set, say, budget), True)
         except crafting.Stopped:
             pass
         except Exception as e:

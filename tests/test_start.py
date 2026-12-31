@@ -29,10 +29,10 @@ class TheStart(unittest.TestCase):
         cls.overlay, cls.hello = overlay, hello
         cls.patches = [mock.patch.object(overlay, "STORE", Path(cls.dir.name)), mock.patch.object(overlay.Watcher, "start"), mock.patch.object(overlay.Watcher, "stop"),
                        mock.patch.object(overlay.HotKeys, "claim"), mock.patch.object(overlay.App, "refresh_prices"), mock.patch.object(overlay.App, "look_for_update"),
-                       mock.patch.object(overlay.App, "_read_log"), mock.patch.object(history, "log_file", lambda: None), mock.patch.object(overlay.screen, "game_open", lambda: cls.open)]
+                       mock.patch.object(overlay.App, "_read_log"), mock.patch.object(history, "log_file", lambda: None), mock.patch.object(history, "small_map", lambda: cls.map), mock.patch.object(overlay.screen, "game_open", lambda: cls.open)]
         for p in cls.patches:
             p.start()
-        cls.open = False
+        cls.open, cls.map = False, True
         cls.qt = overlay.QApplication.instance() or overlay.QApplication([])
         cls.app = overlay.App(cls.qt)
 
@@ -91,6 +91,18 @@ class TheStart(unittest.TestCase):
         self.app.cfg.update(crystals=[14, 60], run_paid=True)
         w.tell()
         self.assertIn("3 runs, 14 of 60", w.known.text())
+        self.assertNotIn("Read at", w.known.text())     # an older version did not note when
+        self.app.on_crystals(12, 60, False)
+        self.app.on_crystal_won()
+        w.tell()
+        for part in ("2 runs, 13 of 60", "1 counted in maps since", "log was not found"):      # so that somebody can say what is wrong
+            self.assertIn(part, w.known.text())
+        self.assertFalse(any(part in w.known.text() for part in ("picked one", "switched off")))
+        before = w.height()
+        with mock.patch.object(type(self), "map", False), mock.patch.object(self.app.place, "login", time.time() + 60):
+            w.tell()
+            self.assertTrue("picked one" in w.known.text() and "switched off" in w.known.text())
+            self.assertGreater(w.height(), before)
         w.count.click()
         self.assertFalse(self.app.cfg["show_crystals"] or w.count.isChecked())
         w.count.click()

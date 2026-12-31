@@ -489,6 +489,8 @@ class PriceWindow(Board):
         self.fit()
 
     def wheelEvent(self, e):
+        if self._sized_by_wheel(e):
+            return
         if self.tab == "list":
             self.first = max(0, self.first + (3 if e.angleDelta().y() < 0 else -3))
             self.fit()

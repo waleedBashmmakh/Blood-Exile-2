@@ -24,9 +24,9 @@ SAYS = {"deadly": "Danger", "careful": "Careful", "fine": "Fine", "good": "Good"
 NAVY = np.array((4, 4, 26), np.float32)     # the backdrop of the small pictures
 
 
-def scale(height):
-    """How large the reading windows are drawn: with the game, but never too small to read."""
-    return min(max(height / 1600, .82) * look.zoom(), height / 900)
+def scale(height, size=None):
+    """How large the reading windows are drawn: with the game, but never too small to read. size: what the player made of it, 1 is as usual."""
+    return min(max(height / 1600, .82) * (size or look.zoom()), height / 900)
 
 
 def flow(text, f, color, width, marks=()):
@@ -975,14 +975,15 @@ class SheetWindow(Board):
         # the last line: what the mouse points at, or how fresh all this is
         y = h - self.FOOT * s
         self._rule(p, self.SIDE * s, y, w - 2 * self.SIDE * s)
-        box = QRectF(w - 40 * s, y + 7 * s, 28 * s, 28 * s)
+        box = QRectF(w - 52 * s, y + 7 * s, 28 * s, 28 * s)
         hot = self._zone(box, "help", "Keys and tips\nWhat the overlay can do, and the keys for it")
         p.setPen(QPen(LIVE if hot else TILE_EDGE, 1))
         p.setBrush(HOT if hot else TILE)
         p.drawEllipse(box.adjusted(3 * s, 3 * s, -3 * s, -3 * s))
         self._text(p, box, "?", 13, BRIGHT if hot else SOFT, CENTER, True)
+        self._draw_corner(p)
         tip = next((z[2] for z in self.zones if z is self.over), "") if self.over else ""
-        x, room = 16 * s, w - 62 * s
+        x, room = 16 * s, w - 74 * s
         if self.say and not tip:
             self._text(p, QRectF(x, y, room, self.FOOT * s), self.say, 13, WARN if self.say_bad else BRIGHT)
         elif tip:
@@ -1079,6 +1080,8 @@ class SheetWindow(Board):
         self._follow()
 
     def wheelEvent(self, e):
+        if self._sized_by_wheel(e):
+            return
         self._scroll(self.goal - e.angleDelta().y() / 120 * 98 * self.s)
 
     def mousePressEvent(self, e):
