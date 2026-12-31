@@ -31,6 +31,7 @@ import crystals
 import hello
 import history
 import itemtext
+import look
 import mapreader
 import market
 import price_view
@@ -151,7 +152,8 @@ class Labels(Glass):
 
     def draw(self, p):
         st, s = self.state, self.state["scale"]
-        big = font(19 * s, True)
+        z = min(look.zoom(), 1.25)                      # more has no room in a slot
+        big = font(19 * z * s, True)
         for i, price in self.missing.items():
             if i in self.under:
                 continue
@@ -159,12 +161,12 @@ class Labels(Glass):
             p.setBrush(Qt.BrushStyle.NoBrush)
             x, y, w, h = reader.slot_rect(st["slots"][i], st["origin"], s)
             p.drawRoundedRect(QRectF(x + 2 * s, y + 2 * s, w - 4 * s, h - 4 * s), 4 * s, 4 * s)
-            self._fit(p, QRectF(x + 5 * s, y + h - 25 * s, w - 10 * s, 21 * s), price, big, self.MISSING)
+            self._fit(p, QRectF(x + 5 * s, y + h - (4 + 21 * z) * s, w - 10 * s, 21 * z * s), price, big, self.MISSING)
         for i, (name, count, each, stack) in self.rows.items():
             if each is None or stack is None or not st["clear"][i] or i in self.under:
                 continue
             x, y, w, h = reader.slot_rect(st["slots"][i], st["origin"], s)
-            m, tall = 3 * s, 21 * s
+            m, tall = 3 * s, 21 * z * s
             box = QRectF(x + m, y + h - tall - m, w - 2 * m, tall)
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(QColor(8, 7, 9, 205))
@@ -578,7 +580,7 @@ class CrystalView(Glass):
             self.update()
 
     def across(self, s):
-        return max(self.SIZE * s, self.LEAST)
+        return max(self.SIZE * s, self.LEAST) * look.zoom()
 
     def paintEvent(self, _):
         p = QPainter(self)
@@ -875,7 +877,7 @@ class App(QObject):
         super().__init__()
         self.qt = qt
         STORE.mkdir(parents=True, exist_ok=True)
-        self.cfg = {"unit": "divine", "labels": True, "league": None, "temple": True, "map": True, "crystals": None, "run_paid": False, "temple_seed": 0, "show_crystals": True, "share": False, "updates": True, "track": True, "overall": False, "missing": True,
+        self.cfg = {"unit": "divine", "labels": True, "league": None, "temple": True, "map": True, "crystals": None, "run_paid": False, "temple_seed": 0, "show_crystals": True, "share": False, "large": False, "updates": True, "track": True, "overall": False, "missing": True,
                     "sheet": True, "sheet_key": None, "sheet_at": None, "marks": {},
                     "craft_at": None, "wishes": {}, "base_ex": crafting.BASE, "craft_frame": True, "craft_several": False, "craft_more": False, "greeted": False, "prices": True, "ask_prices": True, "alt_e": True, "price_at": None}
         try:
@@ -897,7 +899,7 @@ class App(QObject):
         self.labels, self.bar = Labels(), Bar()
         self.view, self.view_bar = TempleView(), TempleBar()
         self.temple = self.planner = None
-        screen.shared = self.cfg["share"]
+        screen.shared, look.large = self.cfg["share"], self.cfg["large"]
         self.map_view = MapView()
         self.vault_view, self.vaults, self.unique_prices = VaultView(), [], None
         self.asking = False
@@ -1060,7 +1062,9 @@ class App(QObject):
         add("Worth on the slots\tCtrl+Alt+H", lambda: self.hotkey("labels"), self.cfg["labels"])
         add("Mark items I don't own", self.toggle_missing, self.cfg["missing"])
         add("Temple proposals", self.toggle_temple, self.cfg["temple"])
-        add("Visible in screen share", self.toggle_share, self.cfg["share"])
+        shown = m.addMenu("Streaming")
+        add("Show the overlay to my viewers", self.toggle_share, self.cfg["share"], None, shown)
+        add("Larger letters", self.toggle_large, self.cfg["large"], None, shown)
         add("Temple tries in the ring by the minimap", self.toggle_crystals, self.cfg["show_crystals"])
         add("Missing bonuses on the campaign map", self.toggle_map, self.cfg["map"])
         add("What am I missing\tCtrl+Alt+M", self.show_missing)
@@ -1093,6 +1097,25 @@ class App(QObject):
         for w in self.qt.topLevelWidgets():
             if isinstance(w, (Glass, Planner)) and w.isVisible():
                 screen.hide_from_capture(w.winId())
+
+    def toggle_large(self):
+        """Larger letters at once, also in what is open."""
+        self.flip("large")
+        look.large = self.cfg["large"]
+        area = self.rect or self.qt.primaryScreen().availableGeometry().getRect()
+        for w, aside in ((self.sheet_window, self.sheet_back), (self.price_window, self.price_back), (self.craft_window, self.craft_back)):
+            if w and (w.isVisible() or aside):
+                w.style(sheet_view.scale(area[3]), area)
+                w.fit()
+        self.labels.update()
+        self.draw_crystals()
+
+    def stream(self, on):
+        """The one tick in the start window: both at once."""
+        if self.cfg["share"] != on:
+            self.toggle_share()
+        if self.cfg["large"] != on:
+            self.toggle_large()
 
     def hotkey(self, what):
         if what == "unit":
@@ -1178,7 +1201,9 @@ class App(QObject):
     def greet(self, note=""):
         """The window with the keys, and whether the game was found."""
         if not self.hello:
-            self.hello = hello.Hello(update.version(), self.icon(), self.game_state, self.main_keys)
+            self.hello = hello.Hello(update.version(), self.icon(), self.game_state, self.main_keys, lambda: self.cfg["share"], self.runs_known)
+            self.hello.streamed.connect(self.stream)
+            self.hello.counted.connect(lambda on: on != self.cfg["show_crystals"] and self.toggle_crystals())
         self.hello.open(note if isinstance(note, str) else "")
         if not self.cfg["greeted"]:
             self.cfg["greeted"] = True
@@ -1205,8 +1230,15 @@ class App(QObject):
         return [k for k, on in ((("Ctrl+Alt+G", "Cheat sheet: what helps where you are"), self.cfg["sheet"]),
                                 (("Alt+E", "On an item: what it costs"), self.cfg["prices"] and self.cfg["alt_e"]),
                                 (("Alt+C", "On an item: how to craft it, in your hideout and in towns"), True),
-                                (("Ctrl+Alt+S", "What your stash is worth. Open a currency tab first"), True),
-                                (("Temple", "Open the Temple Console once: then the core by the minimap counts your runs"), self.cfg["show_crystals"])) if on]
+                                (("Ctrl+Alt+S", "What your stash is worth. Open a currency tab first"), True)) if on]
+
+    def runs_known(self):
+        """(whether the blood core is shown, what the app knows for it)."""
+        got = self.cfg["crystals"]
+        if not got:
+            return self.cfg["show_crystals"], "Open the Temple Console in the game once, for a few seconds: there the app reads how many crystals you have. Then the core appears."
+        runs = got[0] // crystals.PER_RUN + self.cfg["run_paid"]
+        return self.cfg["show_crystals"], f"Last seen: {runs} run{'' if runs == 1 else 's'}, {got[0]} of {got[1]} crystals. The core hides while the stash, the bag or the world map is open."
 
     # ---------- updates: found by itself, installed only when asked ----------
     def toggle_updates(self):

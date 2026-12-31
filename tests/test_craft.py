@@ -859,7 +859,9 @@ Item Level: 82
         item = itemtext.parse(RING, FACTS)
         plan = crafting.Adviser(FACTS).plan(item, wishes, PRICES.get, 1, early=lambda p: None)
         self.assertTrue(plan.ways and plan.cheaper)                                         # the fullest window there is
-        for h in (600, 720, 900, 1080, 1440, 2160):
+        self.addCleanup(setattr, self.overlay.look, "large", False)
+        for h, large in ((600, False), (720, False), (900, False), (1080, False), (1440, False), (2160, False), (720, True), (1080, True), (1440, True)):
+            self.overlay.look.large = large                     # larger letters, for a stream
             self.app.on_game((0, 0, h * 16 // 9, h))
             with mock.patch.object(self.app.helper, "ask"):
                 self.copy(RING, held=True)

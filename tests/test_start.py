@@ -81,6 +81,35 @@ class TheStart(unittest.TestCase):
         self.assertFalse({"Ctrl+Alt+G", "Alt+E"} & set(self.words()))
         self.assertFalse(self.app.hello.grab().isNull())
 
+    def test_the_blood_core(self):
+        """It says what is missing for it, and can be turned on right there."""
+        self.addCleanup(lambda: self.app.cfg.update(crystals=None, run_paid=False, show_crystals=True))
+        self.app.greet()
+        w = self.app.hello
+        self.assertTrue(w.count.isChecked())
+        self.assertIn("Open the Temple Console", w.known.text())
+        self.app.cfg.update(crystals=[14, 60], run_paid=True)
+        w.tell()
+        self.assertIn("3 runs, 14 of 60", w.known.text())
+        w.count.click()
+        self.assertFalse(self.app.cfg["show_crystals"] or w.count.isChecked())
+        w.count.click()
+        self.assertTrue(self.app.cfg["show_crystals"] and w.count.isChecked())
+        self.assertFalse(w.grab().isNull())
+
+    def test_one_tick_for_a_stream(self):
+        self.app.greet()
+        tick = self.app.hello.stream
+        self.assertFalse(tick.isChecked() or self.overlay.screen.shared)
+        with mock.patch.object(self.overlay.screen, "hide_from_capture"):
+            tick.click()
+            self.assertTrue(self.app.cfg["share"] and self.app.cfg["large"] and self.overlay.screen.shared and self.overlay.look.large)
+            self.app.hello.close()
+            self.app.greet()
+            self.assertTrue(tick.isChecked())
+            tick.click()
+            self.assertFalse(self.app.cfg["share"] or self.app.cfg["large"] or self.overlay.screen.shared or self.overlay.look.large)
+
     def test_a_click_on_the_icon_opens_it(self):
         why = self.overlay.QSystemTrayIcon.ActivationReason
         self.app.tray.activated.emit(why.Context)               # the right button opens the menu

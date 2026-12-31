@@ -5,7 +5,7 @@ import hashlib
 from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
-from PySide6.QtWidgets import QGridLayout, QLabel, QPushButton, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QCheckBox, QGridLayout, QLabel, QPushButton, QVBoxLayout, QWidget
 
 STYLE = """
 QWidget { background: #0c0c0e; color: #f1f1f3; font-family: 'Segoe UI'; font-size: 15px; }
@@ -14,18 +14,25 @@ QLabel#key { background: #18181c; border: 1px solid #a51320; border-radius: 4px;
 QLabel#dim { color: #9d9da6; font-size: 14px; }
 QLabel#note { color: #ff858d; }
 QWidget#line { background: #a51320; }
+QCheckBox { spacing: 10px; }
+QCheckBox::indicator { width: 18px; height: 18px; border: 1px solid #a51320; border-radius: 4px; background: #18181c; }
+QCheckBox::indicator:hover { border-color: #e5283a; }
+QCheckBox::indicator:checked { background: #e5283a; border-color: #ffffff; }
 QPushButton { background: #6c121d; border: 1px solid #e5283a; border-radius: 4px; padding: 8px 26px; font-weight: 600; color: #ffffff; }
 QPushButton:hover { background: #8a1725; }
 """
 
 
 class Hello(QWidget):
-    """state() -> (whether the game is there, words); keys() -> [(key, what it does)]."""
+    """state() -> (whether the game is there, words); keys() -> [(key, what it does)]; streams() -> whether viewers see the overlay;
+    runs() -> (whether the temple runs are shown, words)."""
     closed = Signal()
+    streamed = Signal(bool)
+    counted = Signal(bool)
 
-    def __init__(self, version, icon, state, keys):
+    def __init__(self, version, icon, state, keys, streams=lambda: False, runs=lambda: (True, "")):
         super().__init__(None, Qt.WindowType.Window | Qt.WindowType.WindowCloseButtonHint)
-        self.state, self.keys = state, keys
+        self.state, self.keys, self.streams, self.runs = state, keys, streams, runs
         self.setWindowTitle("Blood Exile 2")
         self.setWindowIcon(icon)
         self.setStyleSheet(STYLE)
@@ -56,6 +63,15 @@ class Hello(QWidget):
         self.grid.setColumnStretch(1, 1)
         box.addLayout(self.grid)
         line()
+        self.count = QCheckBox("Blood core: show my temple runs beside the minimap")
+        self.count.clicked.connect(lambda on: (self.counted.emit(on), self.tell()))
+        box.addWidget(self.count)
+        self.known = label("dim")
+        self.stream = QCheckBox("I stream: show the overlay to my viewers, in larger letters")
+        self.stream.clicked.connect(lambda on: self.streamed.emit(on))
+        box.addWidget(self.stream)
+        label("dim", "Share your whole screen for that (OBS: Display Capture, Discord: the entire screen). When only the game's window is shared, nobody sees an overlay.")
+        line()
         label("dim", "The game must run in Windowed Fullscreen or Windowed.")
         label("dim", "This app has no window of its own. Its icon, a D in a red ring, sits by the clock; Windows may hide it behind the ^. "
                      "Right-click it for the options and Quit, click it to see this again.")
@@ -70,6 +86,9 @@ class Hello(QWidget):
     def tell(self):
         there, words = self.state()
         self.game.setText(("✓  " if there else "○  ") + words)
+        on, words = self.runs()
+        self.count.setChecked(on)
+        self.known.setText(words)
         self.game.setStyleSheet(f"color: {'#8fc98a' if there else '#ffffff'}")
 
     def open(self, note=""):
@@ -85,6 +104,7 @@ class Hello(QWidget):
             k.setAlignment(Qt.AlignmentFlag.AlignCenter)
             self.grid.addWidget(k, i, 0)
             self.grid.addWidget(t, i, 1)
+        self.stream.setChecked(self.streams())
         self.note.setText(note)
         self.note.setVisible(bool(note))
         self.tell()

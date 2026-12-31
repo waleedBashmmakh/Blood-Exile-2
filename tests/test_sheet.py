@@ -338,6 +338,29 @@ class TheApp(unittest.TestCase):
         w._do("open:" + w._key(r))
         return r
 
+    def test_larger_letters_for_a_stream(self):
+        """At once, in every open window and beside the minimap, and always whole on the screen."""
+        app = self.app
+        self.addCleanup(lambda: (app.cfg.update(crystals=None, large=False), setattr(self.overlay.look, "large", False), app.price_window.close(), app.draw_crystals()))
+        app.cfg["crystals"] = [14, 60]
+        for w, h in ((1280, 720), (1920, 1080), (2560, 1440)):
+            app.on_game((0, 0, w, h))
+            app.open_sheet()
+            app.open_prices().show_list()
+            app.draw_crystals()
+            windows = (app.sheet_window, app.price_window, app.crystal_view)
+            before = [x.width() for x in windows]
+            app.toggle_large()
+            for x, wide in zip(windows, before):
+                self.assertGreaterEqual(x.width(), wide * (1.2 if h > 720 else 1), (h, type(x).__name__))      # windows have no more room at 720
+                self.assertTrue(x.isVisible() and x.x() >= 0 and x.y() >= 0 and x.x() + x.width() <= w and x.y() + x.height() <= h, (h, type(x).__name__, x.geometry()))
+                self.assertFalse(x.grab().isNull())
+            self.assertGreaterEqual(self.overlay.sheet_view.scale(h) * 15 * 720 / h, 10)       # usual letters, in a stream of 720p
+            app.toggle_large()
+            self.assertEqual([x.width() for x in windows], before)
+            app.sheet_window.close()
+            app.price_window.close()
+
     def test_opens_where_the_player_is(self):
         self.app.toggle_sheet()
         w = self.app.sheet_window

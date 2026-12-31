@@ -19,6 +19,13 @@ FLAGS = (Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint 
          | Qt.WindowType.WindowDoesNotAcceptFocus | Qt.WindowType.NoDropShadowWindowHint)
 
 
+large = False       # chosen by the player: larger letters, for those who watch a stream of it
+
+
+def zoom():
+    return 1.5 if large else 1.0
+
+
 def font(px, bold=False):
     f = QFont("Segoe UI")
     f.setPixelSize(max(9, round(px)))

@@ -15,6 +15,7 @@ from PySide6.QtGui import QColor, QIcon, QImage, QKeySequence, QPainter, QPainte
 
 from board import CENTER, GOOD, RIGHT, Board, Words
 from look import BACK, BRIGHT, DIM, EDGE, HOT, LIVE, PRESSED, SOFT, TAGS, TEXT, TILE, TILE_EDGE, WARN, font
+import look
 from price_view import moved
 from sheet import ITEM, TABS, Boss, Chips, Pics, Row, Topics, brief, tries
 
@@ -25,7 +26,7 @@ NAVY = np.array((4, 4, 26), np.float32)     # the backdrop of the small pictures
 
 def scale(height):
     """How large the reading windows are drawn: with the game, but never too small to read."""
-    return min(max(height / 1600, .82), height / 900)
+    return min(max(height / 1600, .82) * look.zoom(), height / 900)
 
 
 def flow(text, f, color, width, marks=()):
