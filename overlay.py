@@ -1201,7 +1201,7 @@ class App(QObject):
     def greet(self, note=""):
         """The window with the keys, and whether the game was found."""
         if not self.hello:
-            self.hello = hello.Hello(update.version(), self.icon(), self.game_state, self.main_keys, lambda: self.cfg["share"], self.runs_known)
+            self.hello = hello.Hello(update.version(), self.icon(), self.game_state, self.main_keys, lambda: self.cfg["share"] and self.cfg["large"], self.runs_known)
             self.hello.streamed.connect(self.stream)
             self.hello.counted.connect(lambda on: on != self.cfg["show_crystals"] and self.toggle_crystals())
         self.hello.open(note if isinstance(note, str) else "")

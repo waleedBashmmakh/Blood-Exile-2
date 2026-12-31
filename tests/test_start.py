@@ -102,6 +102,9 @@ class TheStart(unittest.TestCase):
         tick = self.app.hello.stream
         self.assertFalse(tick.isChecked() or self.overlay.screen.shared)
         with mock.patch.object(self.overlay.screen, "hide_from_capture"):
+            self.app.toggle_share()                             # shown already, but in small letters: the tick still has something to do
+            self.app.greet()
+            self.assertFalse(tick.isChecked())
             tick.click()
             self.assertTrue(self.app.cfg["share"] and self.app.cfg["large"] and self.overlay.screen.shared and self.overlay.look.large)
             self.app.hello.close()

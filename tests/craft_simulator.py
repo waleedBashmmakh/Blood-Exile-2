@@ -141,13 +141,14 @@ class Bench:
             else:
                 raise ValueError(use.kind)
 
-    def compare(self, seconds, most=100000):
-        """(what was promised, what it really cost on average, how sure that is, how many items)"""
+    def compare(self, seconds, least=0, most=100000):
+        """(what was promised, what it really cost on average, how sure that is, how many items). A slow computer takes
+        longer, until it has made the least number of items."""
         m = self.adviser._maker(self.base, self.level, self.goals, PRICES.get, 0, crafting.BASE)
         if m.trouble:
             raise ValueError(m.trouble)
         promised, got, end = float(m.V[m.zero]), [], time.time() + seconds
-        while time.time() < end and len(got) < most:
+        while len(got) < most and (time.time() < end or len(got) < least and time.time() < end + 9 * seconds):
             got.append(self.once())
         mean = sum(got) / len(got)
         return promised, mean, (sum((x - mean) ** 2 for x in got) / max(1, len(got) - 1) / len(got)) ** .5, len(got)

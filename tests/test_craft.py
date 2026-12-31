@@ -412,7 +412,7 @@ class Promises(unittest.TestCase):
     """What the adviser says it costs, against items really rolled one modifier at a time."""
 
     def check(self, base, text, level, most):
-        said, real, sure, n = Bench(FACTS, base, text, level).compare(12)
+        said, real, sure, n = Bench(FACTS, base, text, level).compare(12, least=101)
         self.assertGreater(n, 100)
         self.assertLess(abs(said - real), real * most + 3 * sure, f"{base} [{text}]: promised {said:.0f}, really {real:.0f} ± {sure:.0f} ({n} items)")
 

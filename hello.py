@@ -24,7 +24,7 @@ QPushButton:hover { background: #8a1725; }
 
 
 class Hello(QWidget):
-    """state() -> (whether the game is there, words); keys() -> [(key, what it does)]; streams() -> whether viewers see the overlay;
+    """state() -> (whether the game is there, words); keys() -> [(key, what it does)]; streams() -> whether viewers see the overlay in larger letters;
     runs() -> (whether the temple runs are shown, words)."""
     closed = Signal()
     streamed = Signal(bool)
