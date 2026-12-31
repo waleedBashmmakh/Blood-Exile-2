@@ -1,4 +1,4 @@
-# PoE2 Stash Overlay
+# Blood Exile 2
 
 Live prices for Path of Exile 2 over the game, on your currency stash tabs and for single items, a crafting adviser that leads you step by step, your temple runs at a glance, and proposals for the rooms of the Vaal temple. It works by looking at the screen and at the game's log.
 
@@ -12,7 +12,9 @@ Ctrl+Alt+F opens it ready to type. The search looks through everything at once, 
 
 **Prices.** Point at an item and press Alt+E, or Ctrl+C. Gear and uniques show what people ask for one like it on the official trade site: the green signs are what an offer must have, and a click switches each on or off. Currency and everything else from the Currency Exchange shows its price, a chart of the days before, the change in 7 days and how much was traded. A click on an offer opens it where it stands, with all its modifiers; the ones your item has too are ticked. The wheel goes on to dearer offers. "Trade site ↗" opens the same search on the official trade website in your browser. The window stays until you close it, with ✕ or Ctrl+Alt+P; it never goes by itself. Only while another program covers the game does it step aside. ‹ leads back to the item before.
 
-"My items" (Ctrl+Alt+P) is your own list: what you starred and what you looked up lately, with today's price and how it moved, and a search over all exchange items and uniques. The tray menu has a switch for each of the two keys. In maps Alt+E is taken only while your bag is open, because E is a skill as well. Ctrl+E, the key of PoE Overlay II, counts as the same question: both windows open, and ours stays. To see only ours, take the key away there.
+"My items" (Ctrl+Alt+P) is your own list: what you starred and what you looked up lately, with today's price and how it moved, and a search over all exchange items and uniques. "Item prices" in the tray menu has a switch for each of the two keys. In maps Alt+E is taken only while your bag is open, because E is a skill as well. Ctrl+E, the key of PoE Overlay II, counts as the same question: both windows open, and ours stays. To see only ours, take the key away there.
+
+Do you use another app for prices? Turn off "Show item prices" in the tray menu, under "Item prices". The window goes, Alt+E, Ctrl+Alt+P and what you copy are left to the other app, and nothing is asked of the trade site. The crafting adviser stays and opens with Alt+C only, because other price apps copy items with Ctrl+Alt+C as well. The numbers on the stash slots have their own switch, Ctrl+Alt+H.
 
 **Crafting adviser.** Point at an item and press Alt+C (or Ctrl+Alt+C). A line at the top always says what to do next. Say what you want on it: write it ("life, 2 res, 35% movement speed"), click it, or show a picture of an item you like (the camera button, Ctrl+V, or drop a file). What the picture shows appears as small signs: take away what you don't need with ×, make it weaker or stronger with a click on the tier; weak modifiers are read too, but left out until you click them.
 
@@ -46,7 +48,7 @@ The tracker updates a tab when you open it. It leaves out the guild stash, items
 
 ## Install and run
 
-1. Download `PoE2-Stash-Overlay.zip` from the [latest release](../../releases/latest).
+1. Download `Blood-Exile-2.zip` from the [latest release](../../releases/latest).
 2. Unzip it to a folder of your own, for example in Documents. Nothing has to be installed.
 3. Double-click `Start.cmd`. A tray icon appears; right-click it for the league, the options and Quit.
 
@@ -102,6 +104,8 @@ Grinding Gear Games does not approve any third-party tool. This project is not a
 ## Updates
 
 Once a day the app asks this repository for its latest release. If there is a newer one, the tray menu shows "Update to … and restart"; nothing is installed until you click it. "Look for updates once a day" in the same menu turns the question off.
+
+Up to version 1.3.0 this app was called PoE2 Stash Overlay. Copies that old do not find the new address by themselves: download the package once more. Your settings, prices and stash history are kept.
 
 ## Run from source
 

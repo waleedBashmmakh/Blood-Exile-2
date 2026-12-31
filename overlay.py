@@ -1,4 +1,4 @@
-"""PoE2 Stash Overlay: live currency values on the stash, and temple proposals on the console.
+"""Blood Exile 2: live currency values on the stash, and temple proposals on the console.
 
 Start it with Start.cmd (or: pythonw overlay.py). It sits in the tray and shows itself only
 while Path of Exile 2 is the active window.
@@ -778,6 +778,7 @@ class HotKeys(QObject, QAbstractNativeEventFilter):
     """Ctrl+Alt shortcuts, claimed only while the game is in front."""
     hit = Signal(str)
     SHEET = (7, 8)  # these two open the cheat sheet
+    PRICES = 11     # this one the prices of single items
     KEYS = {1: ("U", "unit"), 2: ("H", "labels"), 3: ("T", "planner"), 4: ("S", "tracker"), 5: ("M", "missing"), 6: ("R", "refresh"),
             7: ("G", "sheet"), 8: ("F", "find"), 10: ("A", "adviser"), 11: ("P", "prices")}
     ASK = 12        # the number of Alt+E, which asks what the item under the mouse costs
@@ -787,13 +788,20 @@ class HotKeys(QObject, QAbstractNativeEventFilter):
     def __init__(self):
         QObject.__init__(self)
         QAbstractNativeEventFilter.__init__(self)
-        self.on, self.single, self.asking, self.crafting, self.sheet = False, None, False, False, False     # sheet: whether there is one
+        self.on, self.single, self.asking, self.crafting, self.sheet, self.prices = False, None, False, False, False, True     # sheet, prices: whether there are any
 
     def with_sheet(self, on):
         """Without the cheat sheet its shortcuts are left to others."""
         was = self.on
         self.claim(False)
         self.sheet = on
+        self.claim(was)
+
+    def with_prices(self, on):
+        """Without the prices of items their shortcuts are left to others."""
+        was = self.on
+        self.claim(False)
+        self.prices = on
         self.claim(was)
 
     def pick(self, key):
@@ -804,7 +812,7 @@ class HotKeys(QObject, QAbstractNativeEventFilter):
 
     def ask(self, on):
         """Alt+E is taken from the game only while it can mean an item: E is a skill as well."""
-        on = on and self.on
+        on = on and self.on and self.prices
         if on != self.asking:
             self.asking = on
             if on:
@@ -834,7 +842,7 @@ class HotKeys(QObject, QAbstractNativeEventFilter):
         elif self.single and self.sheet:
             screen.user.RegisterHotKey(None, self.ONE, 0x4000, 0x6F + int(self.single[1:]))
         for n, (key, _) in self.KEYS.items():
-            if n in self.SHEET and not self.sheet:
+            if n in self.SHEET and not self.sheet or n == self.PRICES and not self.prices:
                 continue
             if on:
                 screen.user.RegisterHotKey(None, n, 0x0001 | 0x0002 | 0x4000, ord(key))
@@ -868,7 +876,7 @@ class App(QObject):
         STORE.mkdir(parents=True, exist_ok=True)
         self.cfg = {"unit": "divine", "labels": True, "league": None, "temple": True, "map": True, "crystals": None, "run_paid": False, "temple_seed": 0, "show_crystals": True, "share": False, "updates": True, "track": True, "overall": False, "missing": True,
                     "sheet": True, "sheet_key": None, "sheet_at": None, "marks": {},
-                    "craft_at": None, "wishes": {}, "base_ex": crafting.BASE, "craft_frame": True, "craft_several": False, "craft_more": False, "ask_prices": True, "alt_e": True, "price_at": None}
+                    "craft_at": None, "wishes": {}, "base_ex": crafting.BASE, "craft_frame": True, "craft_several": False, "craft_more": False, "prices": True, "ask_prices": True, "alt_e": True, "price_at": None}
         try:
             self.cfg.update(json.loads((STORE / "settings.json").read_text(encoding="utf-8")))
         except (OSError, ValueError):
@@ -912,6 +920,7 @@ class App(QObject):
         self.ask_look.timeout.connect(self.mind_alt_e)
         self.craft_book = 0                 # the age of the prices the adviser works with
         self.keys_down = 0.0                # when Ctrl and Alt were last held together: a quick tap is over before the copy arrives
+        self.craft_asked = 0.0              # until when a copied item is the answer to Alt+C
         self.keys_look = QTimer(self, interval=40)
         self.keys_look.timeout.connect(self.look_at_keys)
         self.craft_over, self.craft_kept = False, None      # the item, while the adviser is switched off
@@ -953,7 +962,7 @@ class App(QObject):
         self.update_loaded.connect(self.on_update_loaded)
 
         self.keys = HotKeys()
-        self.keys.single, self.keys.sheet = self.cfg["sheet_key"], self.cfg["sheet"]
+        self.keys.single, self.keys.sheet, self.keys.prices = self.cfg["sheet_key"], self.cfg["sheet"], self.cfg["prices"]
         qt.installNativeEventFilter(self.keys)
         self.keys.hit.connect(self.hotkey)
 
@@ -1028,9 +1037,12 @@ class App(QObject):
         m.addSeparator()
         add("Crafting adviser\tCtrl+Alt+A", self.toggle_adviser)
         add("Frame on the item I craft", self.toggle_frame, self.cfg["craft_frame"])
-        add("Prices and my items\tCtrl+Alt+P", self.toggle_prices)
-        add("Price of the item under the mouse\tAlt+E", self.toggle_alt_e, self.cfg["alt_e"])
-        add("Prices of what I copy with Ctrl+C", self.toggle_ask_prices, self.cfg["ask_prices"])
+        cost = m.addMenu("Item prices")
+        add("Show item prices (turn it off if you use another price app)", self.use_prices, self.cfg["prices"], None, cost)
+        if self.cfg["prices"]:
+            add("Prices and my items\tCtrl+Alt+P", self.toggle_prices, None, None, cost)
+            add("Price of the item under the mouse\tAlt+E", self.toggle_alt_e, self.cfg["alt_e"], None, cost)
+            add("Prices of what I copy with Ctrl+C", self.toggle_ask_prices, self.cfg["ask_prices"], None, cost)
         book = m.addMenu("Cheat sheet")
         add("Use the cheat sheet", self.use_sheet, self.cfg["sheet"], None, book)
         if self.cfg["sheet"]:
@@ -1091,7 +1103,7 @@ class App(QObject):
             self.refresh_temple()
         elif what == "missing":
             self.show_missing()
-        elif what in ("sheet", "find") and not self.cfg["sheet"]:
+        elif what in ("sheet", "find") and not self.cfg["sheet"] or what in ("prices", "ask") and not self.cfg["prices"]:
             pass
         elif what == "sheet":
             self.toggle_sheet()
@@ -1106,7 +1118,7 @@ class App(QObject):
             wait = self.copy_item()     # the game copies the item, and on_clipboard asks for its price
             QTimer.singleShot(600 + wait, lambda: self.nothing_there(asked))
         elif what == "craft":
-            self.price_asked, self.keys_down = 0.0, time.monotonic() + .7
+            self.price_asked, self.keys_down, self.craft_asked = 0.0, time.monotonic() + .7, time.monotonic() + 1.4
             self.keys_down += self.copy_item() / 1000       # with Alt held the game names every modifier, and on_clipboard opens the adviser
         else:
             self.open_planner()
@@ -1186,7 +1198,7 @@ class App(QObject):
             self.build_menu()
             say = say and f"Version {found['version']} is available: right-click the icon to update"
         if say:
-            self.tray.showMessage("PoE2 Stash Overlay", say, self.icon())
+            self.tray.showMessage("Blood Exile 2", say, self.icon())
 
     def get_update(self):
         if self.updating:
@@ -1212,7 +1224,7 @@ class App(QObject):
         if ready is False:
             QDesktopServices.openUrl(QUrl(f"https://github.com/{update.repository()}/releases/latest"))
             wrong = "This update needs the full download. Its page is open in your browser."
-        self.tray.showMessage("PoE2 Stash Overlay", wrong, self.icon())
+        self.tray.showMessage("Blood Exile 2", wrong, self.icon())
 
     # ---------- prices ----------
     def refresh_prices(self, now=False):
@@ -1822,6 +1834,15 @@ class App(QObject):
         if not self.cfg["sheet"] and self.sheet_window:
             self.sheet_window.close()
 
+    def use_prices(self):
+        """Switched off there is no window, no shortcut and no question to the trade site: another app can do it."""
+        self.keys.with_prices(not self.cfg["prices"])
+        self.flip("prices")
+        self.price_back = False
+        if not self.cfg["prices"] and self.price_window:
+            self.price_window.close()
+        self.mind_alt_e()
+
     def set_sheet_key(self, key):
         self.cfg["sheet_key"] = key
         self.save()
@@ -2074,7 +2095,7 @@ class App(QObject):
         if self.craft_window and self.craft_window.isVisible():
             self.craft_window.close()
         elif not self.may_craft():
-            self.tray.showMessage("PoE2 Stash Overlay", "The crafting adviser works in your hideout, in towns and in other friendly places.", self.icon())
+            self.tray.showMessage("Blood Exile 2", "The crafting adviser works in your hideout, in towns and in other friendly places.", self.icon())
         else:
             self.open_adviser()
             self.advise()           # the prices may have changed
@@ -2114,10 +2135,13 @@ class App(QObject):
         if not self.rect:
             return
         now = time.monotonic()
-        # Alt+E asks for a price, also when another program with the same key did the copying
-        cost = now - self.price_asked < 1.2 or self.cfg["alt_e"] and (now - self.e_down < .7 or screen.held(0x12, 0x45) or screen.held(0x11, 0x45))
-        advice = not cost and (now - self.keys_down < .5 or screen.held(0x11, 0x12))
-        if not (cost or advice and self.may_craft() or self.cfg["ask_prices"]):
+        if self.cfg["prices"]:
+            # Alt+E asks for a price, also when another program with the same key did the copying
+            cost = now - self.price_asked < 1.2 or self.cfg["alt_e"] and (now - self.e_down < .7 or screen.held(0x12, 0x45) or screen.held(0x11, 0x45))
+            advice = not cost and (now - self.keys_down < .5 or screen.held(0x11, 0x12))
+        else:                               # another app does the prices and may copy with Ctrl+Alt+C itself: only our own Alt+C counts
+            cost, advice = False, now < self.craft_asked
+        if not (cost or advice and self.may_craft() or self.cfg["prices"] and self.cfg["ask_prices"]):
             return
         text = clip.text()
         if cost and text and text == self.last_copy[1] and now - self.last_copy[0] < 1.5 and self.price_window and self.price_window.isVisible():
@@ -2427,7 +2451,7 @@ class App(QObject):
         if bag != self.bag:
             self.bag = bag
             self.draw_crystals()
-        self.keys.ask(bool(self.rect) and self.cfg["alt_e"] and (bag or self.may_craft()))
+        self.keys.ask(bool(self.rect) and self.cfg["prices"] and self.cfg["alt_e"] and (bag or self.may_craft()))
         self.keys.craft(bool(self.rect) and self.may_craft())
 
     def bag_hidden(self):
@@ -2626,7 +2650,7 @@ def main():
     import temple
     temple.register_scheme()
     qt = QApplication(sys.argv)
-    qt.setApplicationName("PoE2 Stash Overlay")
+    qt.setApplicationName("Blood Exile 2")
     qt.setQuitOnLastWindowClosed(False)
     STORE.mkdir(parents=True, exist_ok=True)
     lock = QLockFile(str(STORE / "running.lock"))

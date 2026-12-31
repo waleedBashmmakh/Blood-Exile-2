@@ -14,6 +14,8 @@ pub struct HotKeys {
     pub crafting: bool = false
     /// Whether there is a cheat sheet.
     pub sheet: bool = false
+    /// Whether there are prices of single items.
+    pub prices: bool = true
 }
 
 pub const HotKeys.KEYS: [Shortcut; 10] = [
@@ -25,6 +27,8 @@ pub const HotKeys.KEYS: [Shortcut; 10] = [
 ]
 /// These two open the cheat sheet.
 pub const HotKeys.SHEET: [i32; 2] = [7, 8]
+/// This one the prices of single items.
+pub const HotKeys.PRICES: i32 = 11
 /// The number of the single key for the sheet, if the player picked one.
 pub const HotKeys.ONE: i32 = 9
 /// The number of Alt+E, which asks what the item under the mouse costs.
@@ -44,6 +48,14 @@ pub fn HotKeys.with_sheet(mut k: HotKeys, on: bool) needs { Desktop } {
     k.claim(was)
 }
 
+/// Without the prices of items their shortcuts are left to others.
+pub fn HotKeys.with_prices(mut k: HotKeys, on: bool) needs { Desktop } {
+    let was = k.on
+    k.claim(false)
+    k.prices = on
+    k.claim(was)
+}
+
 /// One key, F1 to F11, that opens the sheet as well (Windows keeps F12). None: only Ctrl+Alt+G.
 pub fn HotKeys.pick(mut k: HotKeys, move key: Option<str>) needs { Desktop } {
     let was = k.on
@@ -54,7 +66,7 @@ pub fn HotKeys.pick(mut k: HotKeys, move key: Option<str>) needs { Desktop } {
 
 /// Alt+E is taken from the game only while it can mean an item: E is a skill as well.
 pub fn HotKeys.ask(mut k: HotKeys, on: bool) needs { Desktop } {
-    let now = on && k.on
+    let now = on && k.on && k.prices
     if now == k.asking { return }
     k.asking = now
     if now { Desktop.claim_key(k.hwnd, HotKeys.ASK, ALT | ONCE, 'E') } else { Desktop.free_key(k.hwnd, HotKeys.ASK) }
@@ -81,6 +93,7 @@ pub fn HotKeys.claim(mut k: HotKeys, on: bool) needs { Desktop } {
     k.on = on
     for s in HotKeys.KEYS {
         if !k.sheet && (s.id == HotKeys.SHEET[0] || s.id == HotKeys.SHEET[1]) { continue }
+        if !k.prices && s.id == HotKeys.PRICES { continue }
         if on { Desktop.claim_key(k.hwnd, s.id, ALT | CTRL | ONCE, s.key.to_u32()) } else { Desktop.free_key(k.hwnd, s.id) }
     }
 }

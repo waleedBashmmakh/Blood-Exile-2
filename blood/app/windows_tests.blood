@@ -170,6 +170,7 @@ test "the settings of the Python version are understood, and ours come back the 
     assert s.unit == "exalted" && s.league == "Test" && !s.alt_e && s.base_ex == 20.0 && s.price_at == .None && s.craft_at == .Some((0.39, 0.12))
     let again = app.settings.Settings.from_json(s.to_json())
     assert again.to_json() == s.to_json()
+    assert s.prices && !app.settings.Settings.from_json("{\"prices\": false}").prices && !app.settings.Settings.from_json(app.settings.Settings { prices: false }.to_json()).prices
     let kept = again.wishes.get_cloned("Rings") ?? []
     assert kept.len() == 1
     let g = items.Goal.from_saved(kept[0])?

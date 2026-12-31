@@ -1,6 +1,6 @@
 """Builds the two release files in dist/:
 
-    PoE2-Stash-Overlay.zip   everything, runs without installing anything
+    Blood-Exile-2.zip        everything, runs without installing anything
     app.zip                  only the app itself, for the update inside the app
 
     python tools/build.py [owner/name]      the repository to look for updates in
@@ -15,7 +15,7 @@ import zipfile
 from pathlib import Path
 
 SRC = Path(__file__).resolve().parent.parent
-OUT, DIST = SRC / "build" / "PoE2-Stash-Overlay", SRC / "dist"
+OUT, DIST = SRC / "build" / "Blood-Exile-2", SRC / "dist"
 PYTHON = "3.14.4"
 PYTHON_SHA256 = "cda80a9b1e75c0f1b4f9872ca1b417f0d19bce32facc811aea9180e70fad5fb9"
 APP = ["overlay.py", "crafting.py", "craft_view.py", "craft_worker.py", "board.py", "market.py", "price_view.py", "itemtext.py", "spot.py", "crystals.py", "history.py", "look.py", "mapreader.py", "prices.py", "reader.py", "screen.py", "sheet.py", "sheet_view.py", "temple.py", "tracker.py", "tracker_view.py", "uniques.py", "update.py", "watcher.py", "temple_bridge.js",
@@ -88,7 +88,7 @@ def main():
     libraries(runtime)
     for name in ("start.py", "Start.cmd"):
         shutil.copy(SRC / "tools" / "package" / name, OUT)
-    pack(OUT, "PoE2-Stash-Overlay.zip", "PoE2-Stash-Overlay/")
+    pack(OUT, "Blood-Exile-2.zip", "Blood-Exile-2/")
 
 
 main()

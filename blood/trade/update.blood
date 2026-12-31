@@ -62,13 +62,38 @@ pub fn newer(release: std.json.Value, repo: str, now: str) -> Option<Newer> {
     .None
 }
 
+/// Where GitHub leads when a repository got another name: to its number.
+priv fn by_number(to: str) -> bool {
+    let (front, back) = ("https://api.github.com/repositories/", "/releases/latest")
+    if !to.starts_with(front) || !to.ends_with(back) || to.len() <= front.len() + back.len() { return false }
+    after_digits(to, front.len()) == to.len() - back.len()
+}
+
+/// The name the repository has now, if it still belongs to the same owner.
+priv fn renamed(release: std.json.Value, repo: str) -> str fails { Wrong } {
+    let link: str = "${word(release, "html_url")}"
+    let at = link.split("/")            // https: / / github.com / owner / name / releases / …
+    if at.len() > 6 && at[0] == "https:" && at[1].is_empty() && at[2] == "github.com" && at[5] == "releases" {
+        let name = "${at[3]}/${at[4]}"
+        if repo_name(name) && std.text.eq_ignore_ascii_case(at[3], repo.split("/")[0]) { return name }
+    }
+    fail Wrong { why: "the repository belongs to someone else now" }
+}
+
 /// The newer version, or `.None`.
 pub fn check(here: str) -> Option<Newer> needs { Net, std.sys.Fs } fails { Offline, Wrong, std.sys.IoError, std.Malformed } {
     let .Some(repo) = repository(here) else { return .None }
+    latest(repo, version(here)?)?
+}
+
+priv fn latest(repo: str, now: str) -> Option<Newer> needs { Net } fails { Offline, Wrong } {
     let r = Net.send(Request { url: "https://api.github.com/repos/$repo/releases/latest" })?
+    let moved = r.status >= 301 && r.status <= 308 && by_number(r.header("Location"))
+    if moved { let to = r.header("Location"); r = Net.send(Request { url: to })? }
     if r.status == 404 { return .None }                      // no release yet
     if r.status != 200 { fail Wrong { why: "GitHub answered ${r.status}" } }
-    newer(r.json()?, repo, version(here)?)
+    let release = r.json()?
+    newer(release, if moved { renamed(release, repo)? } else { repo.clone() }, now)
 }
 
 priv fn fetch_file(url: str) -> Vec<u8> needs { Net } fails { Offline, Wrong } {

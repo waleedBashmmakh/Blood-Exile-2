@@ -46,6 +46,32 @@ test "GitHub is asked for its latest release" {
     }
 }
 
+/// GitHub's answer about version 9, from a project of this owner.
+priv fn there(owner: str) -> str {
+    let zeros = "0000000000000000000000000000000000000000000000000000000000000000"
+    "{\"tag_name\":\"v9.0.0\",\"html_url\":\"https://github.com/$owner/new/releases/tag/v9.0.0\",\"assets\":[{\"browser_download_url\":\"https://github.com/a/new/releases/download/v9.0.0/app.zip\",\"digest\":\"sha256:$zeros\"}]}"
+}
+
+test "a new name of the same owner is followed, and nothing else" {
+    let by_id = "https://api.github.com/repositories/7/releases/latest"
+    provide { FakeNet } {
+        Script.says(reply(301, [("Location", by_id.clone())], ""))
+        Script.says(reply(200, [], there("a")))
+        assert (latest("a/b", "1.1.0")? ?? fail NotFound {}).url == "https://github.com/a/new/releases/download/v9.0.0/app.zip"
+        assert Script.asked()[1].url == by_id
+        Script.says(reply(301, [("Location", by_id.clone())], ""))
+        Script.says(reply(200, [], there("thief")))
+        let other: Option<Option<Newer>> = try latest("a/b", "1.1.0")
+        assert other.is_none()
+        for to in ["https://example.com/repositories/7/releases/latest", "https://api.github.com/repositories/x/releases/latest", "https://api.github.com/repositories//releases/latest"] {
+            let before = Script.asked().len()
+            Script.says(reply(301, [("Location", to.clone())], ""))
+            let away: Option<Option<Newer>> = try latest("a/b", "1.1.0")
+            assert away.is_none() && Script.asked().len() == before + 1        // it never goes there
+        }
+    }
+}
+
 test "an update is unpacked as in Python, or not at all" {
     provide { std.sys.Host } {
         for z in list(case_file("update.json")?, "zips") {

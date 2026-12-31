@@ -644,6 +644,22 @@ class Updates(unittest.TestCase):
         self.assertIsNone(update.newer(self.release(url="https://example.com/app.zip"), "a/b", "1.0.0"))
         self.assertIsNone(update.newer(self.release(digest=None), "a/b", "1.0.0"))
 
+    def test_it_follows_a_new_name_of_the_same_owner(self):
+        def answers(html, to="https://api.github.com/repositories/7/releases/latest"):
+            there = {**self.release("v9.0.0", "https://github.com/a/new/releases/download/v9.0.0/app.zip"), "html_url": html}
+            return [mock.Mock(status_code=301, headers={"Location": to}), mock.Mock(status_code=200, json=lambda: there)]
+        with mock.patch.object(update, "repository", lambda: "a/b"), mock.patch.object(update.requests, "get") as get:
+            get.side_effect = answers("https://github.com/a/new/releases/tag/v9.0.0")
+            self.assertEqual(update.check()["url"], "https://github.com/a/new/releases/download/v9.0.0/app.zip")
+            get.side_effect = answers("https://github.com/thief/new/releases/tag/v9.0.0")
+            with self.assertRaises(RuntimeError):
+                update.check()
+            get.reset_mock()
+            get.side_effect = answers("https://github.com/a/new/releases/tag/v9.0.0", "https://example.com/repositories/7/releases/latest")
+            with self.assertRaises(RuntimeError):
+                update.check()
+            self.assertEqual(get.call_count, 1)                 # it never goes there
+
     def test_source_copy_never_asks(self):
         self.assertIsNone(update.repository())
         self.assertIsNone(update.check())

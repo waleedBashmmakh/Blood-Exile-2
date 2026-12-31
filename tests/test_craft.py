@@ -506,6 +506,7 @@ class TheWindow(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         cls.app.steps.stop()
+        cls.qt.clipboard().dataChanged.disconnect(cls.app.on_clipboard)        # the next test class has an app of its own
         for p in cls.patches:
             p.stop()
 

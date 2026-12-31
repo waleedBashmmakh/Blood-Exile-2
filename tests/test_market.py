@@ -184,6 +184,27 @@ class TheList(unittest.TestCase):
         self.assertIsNone(market.change([[now, 15]]))
 
 
+class Shortcuts(unittest.TestCase):
+    def test_no_shortcut_without_the_prices(self):
+        import overlay
+        with mock.patch.object(overlay.screen, "user") as user:
+            keys = lambda call: {chr(c.args[3]) if len(c.args) > 3 else c.args[1] for c in call.call_args_list}
+            k = overlay.HotKeys()
+            k.claim(True)
+            k.ask(True)
+            self.assertTrue({"P", "E"} <= keys(user.RegisterHotKey))
+            user.reset_mock()
+            k.with_prices(False)                                # Ctrl+Alt+P and Alt+E are free for others
+            k.ask(True)
+            self.assertTrue({11, 12} <= keys(user.UnregisterHotKey))
+            self.assertFalse(keys(user.RegisterHotKey) & {"P", "E"})
+            self.assertTrue({"A", "S", "U"} <= keys(user.RegisterHotKey))
+            user.reset_mock()
+            k.with_prices(True)
+            k.ask(True)
+            self.assertTrue({"P", "E"} <= keys(user.RegisterHotKey))
+
+
 class TheWindow(unittest.TestCase):
     """The window for prices in the whole app, without the game, the screen, the shortcuts or the internet."""
 
@@ -214,6 +235,7 @@ class TheWindow(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         cls.app.steps.stop()
+        cls.qt.clipboard().dataChanged.disconnect(cls.app.on_clipboard)        # the next test class has an app of its own
         for p in cls.patches:
             p.stop()
 
@@ -473,6 +495,54 @@ class TheWindow(unittest.TestCase):
         with mock.patch.object(self.app.place, "code", "MapMausoleum"):         # the adviser rests here: with tiers it is a price too
             self.assertTrue(self.copy(RING).isVisible())
             self.assertIsNone(self.app.craft_window)
+
+    def entries(self):
+        """What the tray menu offers for prices."""
+        sub = next(a.menu() for a in self.app.menu.actions() if a.text() == "Item prices")
+        return [a.text().split("\t")[0] for a in sub.actions()]
+
+    def test_switched_off_for_another_price_app(self):
+        """No window, no key, no question to the trade site; only the player's own Alt+C still means us."""
+        app, screen = self.app, self.overlay.screen
+        w = self.copy(PLAIN)
+        self.assertTrue(w.isVisible())
+        self.assertEqual(len(self.entries()), 4)
+        for p in (mock.patch.object(self.overlay.spot, "bag_open", lambda *a: True), mock.patch.object(screen, "to_game", lambda: False), mock.patch.object(app.place, "code", "HideoutDivine")):
+            p.start()
+            self.addCleanup(p.stop)
+        with mock.patch.object(app.keys, "ask") as key, mock.patch.object(app, "ask_offers") as asked, mock.patch.object(app, "craft_item") as craft:
+            app.mind_alt_e()
+            self.assertTrue(key.call_args[0][0])
+            app.use_prices()
+            try:
+                self.assertFalse(w.isVisible())
+                self.assertEqual(len(self.entries()), 1)
+                self.assertFalse(app.keys.prices)
+                self.assertFalse(key.call_args[0][0])
+                for held in ((), (0x12, 0x45), (0x11, 0x45), (0x11, 0x12)):         # Ctrl+C, and what other price apps press
+                    self.held = held
+                    app.look_at_keys()
+                    self.copy(RING)
+                    self.copy(ORB)
+                for key in ("ask", "prices"):
+                    with mock.patch.object(app, "copy_item", return_value=0) as pressed:
+                        app.hotkey(key)
+                    pressed.assert_not_called()
+                app.on_game(None)
+                app.on_game((0, 0, 1920, 1080))                 # it does not come back with the game
+                self.assertFalse(w.isVisible())
+                asked.assert_not_called()
+                craft.assert_not_called()
+                with mock.patch.object(screen, "copy_item", side_effect=lambda: self.qt.clipboard().setText(RING)):
+                    self.held = ()
+                    app.hotkey("craft")                         # Alt+C is ours as before
+                    self.qt.processEvents()
+                craft.assert_called_once()
+            finally:
+                app.craft_asked = app.keys_down = 0.0           # the next test is not about crafting
+                app.use_prices()
+        self.assertTrue(app.cfg["prices"])
+        self.assertTrue(self.copy(PLAIN).isVisible())
 
     def test_alt_e_asks_for_the_price(self):
         """The game copies the item with its tiers; that must not open the crafting adviser."""

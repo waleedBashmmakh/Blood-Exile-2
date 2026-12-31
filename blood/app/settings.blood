@@ -16,6 +16,8 @@ pub struct Settings {
     pub base_ex: f64 = 5.0
     pub craft_several: bool = false
     pub craft_more: bool = false
+    /// whether there are prices of single items at all; without them another app has the keys
+    pub prices: bool = true
     pub ask_prices: bool = true
     pub alt_e: bool = true
     pub share: bool = false
@@ -67,6 +69,7 @@ pub fn Settings.from_json(text: str) -> Settings {
     out.base_ex = match v.get_view("base_ex") { .Some(x) => x.as_f64() ?? 5.0, .None => 5.0 }
     out.craft_several = truth(v, "craft_several", false)
     out.craft_more = truth(v, "craft_more", false)
+    out.prices = truth(v, "prices", true)
     out.ask_prices = truth(v, "ask_prices", true)
     out.alt_e = truth(v, "alt_e", true)
     out.share = truth(v, "share", false)
@@ -102,7 +105,7 @@ pub fn Settings.to_json(s: Settings) -> str {
     for k in s.seen.keys_view() { seen.push("${std.json.encode(k)}:${std.json.encode(s.seen.get_cloned(k) ?? Map.new())}") }
     let base = ""
     base.push_f64_shortest(s.base_ex)
-    "{\"unit\":${std.json.encode(s.unit)},\"league\":${std.json.encode(s.league)},$at\"base_ex\":$base,\"craft_several\":${s.craft_several},\"craft_more\":${s.craft_more},\"ask_prices\":${s.ask_prices},\"alt_e\":${s.alt_e},\"share\":${s.share},${match s.crystals { .Some(c) => "\"crystals\":[${c.0},${c.1}],", .None => "" }}\"run_paid\":${s.run_paid},\"temple_seed\":${s.temple_seed},\"show_crystals\":${s.show_crystals},\"labels\":${s.labels},\"missing\":${s.missing},\"track\":${s.track},\"overall\":${s.overall},\"map\":${s.map},\"temple\":${s.temple},\"craft_frame\":${s.craft_frame},\"seen\":{${std.text.join(seen, ",")}},\"wishes\":{${std.text.join(wishes, ",")}}}"
+    "{\"unit\":${std.json.encode(s.unit)},\"league\":${std.json.encode(s.league)},$at\"base_ex\":$base,\"craft_several\":${s.craft_several},\"craft_more\":${s.craft_more},\"prices\":${s.prices},\"ask_prices\":${s.ask_prices},\"alt_e\":${s.alt_e},\"share\":${s.share},${match s.crystals { .Some(c) => "\"crystals\":[${c.0},${c.1}],", .None => "" }}\"run_paid\":${s.run_paid},\"temple_seed\":${s.temple_seed},\"show_crystals\":${s.show_crystals},\"labels\":${s.labels},\"missing\":${s.missing},\"track\":${s.track},\"overall\":${s.overall},\"map\":${s.map},\"temple\":${s.temple},\"craft_frame\":${s.craft_frame},\"seen\":{${std.text.join(seen, ",")}},\"wishes\":{${std.text.join(wishes, ",")}}}"
 }
 
 priv fn place(key: str, at: Option<(f64, f64)>) -> str {

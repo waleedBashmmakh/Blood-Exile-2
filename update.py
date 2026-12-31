@@ -21,6 +21,7 @@ ROOT = HERE.parent
 EVERY = 24 * 3600
 LIMIT = 60_000_000      # an app.zip is a few MB
 HEADERS = {"User-Agent": "poe2-stash-overlay"}
+MOVED = r"https://api\.github\.com/repositories/\d+/releases/latest"      # where GitHub leads when a repository got another name
 
 
 def _anonymous(request):
@@ -61,18 +62,31 @@ def newer(release, repo, now):
     return None
 
 
+def renamed(release, repo):
+    """The name the repository has now, if it still belongs to the same owner."""
+    m = re.match(r"https://github\.com/([\w-]+/[\w-][\w.-]*)/releases/", release.get("html_url") or "", re.ASCII)
+    if not m or m[1].split("/")[0].lower() != repo.split("/")[0].lower():
+        raise RuntimeError("the repository belongs to someone else now")
+    return m[1]
+
+
 def check():
     """The newer version as a dict, or None."""
     repo = repository()
     if not repo:
         return None
-    r = requests.get(f"https://api.github.com/repos/{repo}/releases/latest", headers=HEADERS, timeout=15,
-                     allow_redirects=False, auth=_anonymous)
+
+    def ask(url):
+        return requests.get(url, headers=HEADERS, timeout=15, allow_redirects=False, auth=_anonymous)
+    r, moved = ask(f"https://api.github.com/repos/{repo}/releases/latest"), False
+    if r.status_code in (301, 302, 307, 308) and re.fullmatch(MOVED, r.headers.get("Location", ""), re.ASCII):
+        r, moved = ask(r.headers["Location"]), True
     if r.status_code == 404:
         return None         # no release yet
     if r.status_code != 200:
         raise RuntimeError(f"GitHub answered {r.status_code}")
-    return newer(r.json(), repo, version())
+    release = r.json()
+    return newer(release, renamed(release, repo) if moved else repo, version())
 
 
 def _get(url, hops=1):

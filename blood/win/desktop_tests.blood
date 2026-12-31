@@ -111,6 +111,16 @@ test "shortcuts are claimed and given back as in Python" {
         assert few.len() == 8 && !few.contains("claim 5 7 16387 71") && !few.contains("claim 5 8 16387 70") && !few.contains("claim 5 9 16384 116")
         k.with_sheet(true)
         assert said(stage).len() == 9 + 11 && k.on
+        k.ask(true)
+        let _ = said(stage)
+        k.with_prices(false)        // no prices: Alt+E and Ctrl+Alt+P are left to others
+        k.ask(true)
+        let gone = said(stage)
+        assert !k.asking && gone.contains("free 5 12") && gone.contains("free 5 11") && gone.contains("claim 5 10 16387 65") && !gone.contains("claim 5 11 16387 80") && !gone.contains("claim 5 12 16385 69")
+        k.with_prices(true)
+        k.ask(true)
+        let back = said(stage)
+        assert back.contains("claim 5 11 16387 80") && back.contains("claim 5 12 16385 69")
         k.claim(false)
     } }
     std.hot.box_drop<Stage>(stage)

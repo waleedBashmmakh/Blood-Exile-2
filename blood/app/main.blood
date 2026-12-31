@@ -15,6 +15,7 @@ const MENU_ALT_E: u32 = 3
 const MENU_COPIED: u32 = 4
 const MENU_UNIT: u32 = 10            // and the two after it
 const MENU_FRAME: u32 = 5
+const MENU_USE_PRICES: u32 = 6
 const MENU_LABELS: u32 = 20          // and the six after it
 const MENU_TRACKER: u32 = 30         // and the two after it
 const MENU_SHEET: u32 = 40           // and the two after it
@@ -80,7 +81,7 @@ fn shell(a: App, mut sh: ui.app.Shell<Win, Msg>) {
             sh.window_with(.TempleBar, "Temple", ui.app.WindowSpec { kind: .FloatingPanel { size: points(a, b.w, b.h), origin: .Some(point(a, r.x.to_f64() + b.x, r.y.to_f64() + b.y)) }, screen_share_private: !a.set.share })
         }
     }
-    for w in a.hud.panes() { sh.window_with(window_of(w.pane), "PoE2 Overlay", w.spec(a.monitor, a.set.share)) }
+    for w in a.hud.panes() { sh.window_with(window_of(w.pane), "Blood Exile 2", w.spec(a.monitor, a.set.share)) }
     if a.track.open {
         let base = spec(app.tracker.WIDE, app.tracker.TALL, a.track_at, a)
         sh.window_with(.Tracker, "Stash tracker", ui.app.WindowSpec { capacity: app.tracker.NODES, ..base })
@@ -495,10 +496,11 @@ priv fn copy_item(mut k: Kit) needs { win.Windows } {
 
 priv fn taken(mut a: App, mut k: Kit, text: str, desk: win.Desk) needs { win.Windows, std.sys.Env, std.sys.Fs, std.sys.Clock } {
     let now = ms()
-    let cost = k.priced > 0 && now - k.priced < 1200 || a.set.alt_e && (win.held([0x12, 0x45]) || win.held([0x11, 0x45]))        // Ctrl+E is PoE Overlay II's key for the same question
-    let advice = !cost && (k.crafted > 0 && now - k.crafted < 1200 || win.held([0x11, 0x12]))
+    let on = a.set.prices                                   // off: another app does it, and may copy with Ctrl+Alt+C itself; only our own Alt+C counts
+    let cost = on && (k.priced > 0 && now - k.priced < 1200 || a.set.alt_e && (win.held([0x12, 0x45]) || win.held([0x11, 0x45])))        // Ctrl+E is PoE Overlay II's key for the same question
+    let advice = !cost && (k.crafted > 0 && now - k.crafted < 1200 || on && win.held([0x11, 0x12]))
     let may = may_craft(a.code, k.friendly, k.areas)
-    if !(cost || advice && may || a.set.ask_prices) { return }
+    if !(cost || advice && may || on && a.set.ask_prices) { return }
     if cost && text == k.copied.1 && now - k.copied.0 < 1500 && a.cost.open {
         k.copied.0 = now
         return                                              // both programs copied it
@@ -513,6 +515,7 @@ priv fn taken(mut a: App, mut k: Kit, text: str, desk: win.Desk) needs { win.Win
 }
 
 priv fn hit(mut a: App, mut k: Kit, what: str, mut desk: win.Desk) needs { win.Windows, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    if !a.set.prices && (what == "ask" || what == "prices") { return }
     match what {
         "ask" => {
             k.priced = ms()
@@ -536,7 +539,7 @@ priv fn hit(mut a: App, mut k: Kit, what: str, mut desk: win.Desk) needs { win.W
                 a.bench.open = true
                 a.bench.ask_again()
                 ask_way(mut a, k)
-            } else { desk.tell("PoE2 Overlay", "The crafting adviser works in your hideout, in towns and in other friendly places.") }
+            } else { desk.tell("Blood Exile 2", "The crafting adviser works in your hideout, in towns and in other friendly places.") }
         }
         "labels" => {
             a.set.labels = !a.set.labels
@@ -574,10 +577,14 @@ priv fn menu(a: App, mut desk: win.Desk) {
     for i in 0..3u64 { m.choice(MENU_UNIT + i.to_u32(), "Show in ${names[i]} Orbs", a.set.unit == trade.UNITS[i]) }
     m.line()
     m.add(MENU_ADVISER, "Crafting adviser\tCtrl+Alt+A")
-    m.add(MENU_PRICES, "Prices and my items\tCtrl+Alt+P")
-    m.tick(MENU_ALT_E, "Price of the item under the mouse\tAlt+E", a.set.alt_e)
     m.tick(MENU_FRAME, "Frame on the item I craft", a.set.craft_frame)
-    m.tick(MENU_COPIED, "Prices of what I copy with Ctrl+C", a.set.ask_prices)
+    m.line()
+    m.tick(MENU_USE_PRICES, "Show item prices (turn it off if you use another price app)", a.set.prices)
+    if a.set.prices {
+        m.add(MENU_PRICES, "Prices and my items\tCtrl+Alt+P")
+        m.tick(MENU_ALT_E, "Price of the item under the mouse\tAlt+E", a.set.alt_e)
+        m.tick(MENU_COPIED, "Prices of what I copy with Ctrl+C", a.set.ask_prices)
+    }
     m.line()
     m.tick(MENU_LABELS, "Worth on the slots\tCtrl+Alt+H", a.set.labels)
     m.tick(MENU_LABELS + 1, "Worth of all tabs beside the stash", a.set.overall)
@@ -608,6 +615,12 @@ priv fn picked(mut a: App, mut k: Kit, id: u32, mut desk: win.Desk) needs { win.
         4 => { a.set.ask_prices = !a.set.ask_prices; a.set.save() }
         10 | 11 | 12 => set_unit(mut a, trade.UNITS[(id - MENU_UNIT).to_u64()])
         5 => { a.set.craft_frame = !a.set.craft_frame; a.set.save() }
+        6 => {
+            a.set.prices = !a.set.prices
+            a.set.save()
+            desk.keys.with_prices(a.set.prices)
+            if !a.set.prices { a.cost.open = false }
+        }
         20 => { a.set.labels = !a.set.labels; chosen(mut a, k) }
         21 => { a.set.overall = !a.set.overall; chosen(mut a, k) }
         22 => { a.set.track = !a.set.track; chosen(mut a, k) }
@@ -884,9 +897,10 @@ pub fn run(data: str, move trial: Option<Trial>) needs { std.sys.Env, std.sys.Fs
     let crafts = std.sys.Thread.spawn(app.work.Craft.new(move questions, results.sink(), desk.bell(), data), std.sys.Thread.Options {}, { move c => app.work.crafting(move c) })
     let eyes_ = std.sys.Thread.spawn(app.watch.Watch.new(move orders, seen.sink(), desk.bell(), data, a.set.share), std.sys.Thread.Options {}, { move w => app.watch.watch(move w) })
     desk.keys.with_sheet(a.set.sheet)
+    desk.keys.with_prices(a.set.prices)
     desk.keys.pick(a.set.sheet_key.clone())
     menu(a, mut desk)
-    desk.show_program_icon("PoE2 Overlay (Blood)")
+    desk.show_program_icon("Blood Exile 2")
     if a.set.league.is_empty() { let _ = k.asks.send(.Leagues) }
     let runner = ui.app.Runner.open<Win, Msg>()
     let looked: u64 = 0
