@@ -43,8 +43,12 @@ pub shareable extern service Os {
     ) -> u64 = "CreateWindowExW"
     fn destroy_window(hwnd: u64) -> i32 = "DestroyWindow"
     fn usual_answer(hwnd: u64, msg: u32, w: u64, l: i64) -> i64 = "DefWindowProcW"
+    fn set_title(hwnd: u64, @ptr title: [u16]) -> i32 = "SetWindowTextW"
     fn window_word(hwnd: u64, at: i32) -> u64 = "GetWindowLongPtrW"
     fn set_window_word(hwnd: u64, at: i32, v: u64) -> u64 = "SetWindowLongPtrW"
+    fn set_procedure(hwnd: u64, at: i32, f: std.ffi.CFn<fn(u64, u32, u64, i64) -> i64>) -> u64 = "SetWindowLongPtrW"
+    fn class_word(hwnd: u64, at: i32) -> u64 = "GetClassLongPtrW"
+    fn call_procedure(procedure: u64, hwnd: u64, msg: u32, w: u64, l: i64) -> i64 = "CallWindowProcW"
     fn peek_message(mut m: Message, hwnd: u64, first: u32, last: u32, how: u32) -> i32 = "PeekMessageW"
     fn translate(m: Message) -> i32 = "TranslateMessage"
     fn dispatch(m: Message) -> i64 = "DispatchMessageW"
@@ -67,7 +71,11 @@ pub shareable extern service Os {
     fn client_rect(hwnd: u64, mut r: Box4) -> i32 = "GetClientRect"
     fn client_to_screen(hwnd: u64, mut p: Point) -> i32 = "ClientToScreen"
     fn window_process(hwnd: u64, mut pid: u32) -> u32 = "GetWindowThreadProcessId"
+    fn show(hwnd: u64, how: i32) -> i32 = "ShowWindow"
+    fn allow_front(pid: u32) -> i32 = "AllowSetForegroundWindow"
+    fn send_timeout(hwnd: u64, msg: u32, w: u64, l: i64, how: u32, ms: u32, mut answer: u64) -> u64 = "SendMessageTimeoutW"
     fn next_window(parent: u64, after: u64, @ptr class: [u16], title: u64) -> u64 = "FindWindowExW"
+    fn named_window(@ptr class: [u16], @ptr title: [u16]) -> u64 = "FindWindowW"
     fn window_at(move p: Point) -> u64 = "WindowFromPoint"
     fn set_affinity(hwnd: u64, kind: u32) -> i32 = "SetWindowDisplayAffinity"
     @c_symbol("win_desk_proc") fn desk_proc() -> std.ffi.CFn<fn(u64, u32, u64, i64) -> i64>
@@ -96,6 +104,12 @@ pub shareable extern service Os {
     fn clipboard_data(format: u32) -> u64 = "GetClipboardData"
     fn set_clipboard_data(format: u32, h: u64) -> u64 = "SetClipboardData"
     fn has_format(format: u32) -> i32 = "IsClipboardFormatAvailable"
+
+    // files dropped onto a window
+    fn accept_files(hwnd: u64, on: i32) = "DragAcceptFiles"
+    fn dropped_file(h: u64, at: u32, @ptr mut to: [u16], n: u32) -> u32 = "DragQueryFileW"
+    fn drop_done(h: u64) = "DragFinish"
+    @c_symbol("win_drop_proc") fn drop_proc() -> std.ffi.CFn<fn(u64, u32, u64, i64) -> i64>
 
     // menu and icon
     fn create_menu() -> u64 = "CreatePopupMenu"
@@ -127,6 +141,11 @@ pub shareable extern service Os {
     fn draw_dib(
         dc: u64, x: i32, y: i32, w: u32, h: u32, fx: i32, fy: i32, first: u32, lines: u32, bits: u64, head: u64, usage: u32,
     ) -> i32 = "SetDIBitsToDevice"
+
+    // messages without a window of ours, see say.blood
+    fn message_box(hwnd: u64, @ptr text: [u16], @ptr title: [u16], how: u32) -> i32 = "MessageBoxW"
+    fn std_handle(which: i32) -> u64 = "GetStdHandle"
+    fn set_std_handle(which: i32, h: u64) -> i32 = "SetStdHandle"
 
     // the shell and the text reader
     fn shell_execute(hwnd: u64, @ptr verb: [u16], @ptr what: [u16], params: u64, folder: u64, show: i32) -> u64 = "ShellExecuteW"

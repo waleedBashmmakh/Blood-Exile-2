@@ -6,13 +6,13 @@
 //                                                         under its key: there the key drops
 //   ## heading
 //   - title | text | right side                           a row; {Item Name} shows the item with its live price, \n begins a new line
-//   = name argument                                       rows made from the game's own data (see sheet.py)
+//   = name argument                                       rows made from the game's own data (see blood/book/rows.blood)
 //   + name argument                                       the same as pictures with prices, the dearest first
 //   ~ name argument                                       the same as chips
 //
 // Right side: a short text, or go=page or go=page/part, copy=text, item=Name, tag=good/fine/careful/deadly; more than one with ;
 // For bosses: need=the keys for one try (+ and, / or), warn=what to look out for, in a word or two.
-// The picture of a topic is that of an item or a unique, or one of the drawn signs of sheet_view.py.
+// The picture of a topic is that of an item or a unique, or one of the drawn signs of blood/app/look.blood.
 // Facts are from the game files. What the files do not say (keys, drops, advice) was checked against at
 // least two player sources for patch 1.0 and 1.0.1.
 

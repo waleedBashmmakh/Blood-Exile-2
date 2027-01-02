@@ -1,0 +1,21 @@
+/// What a program without a console says when it has no window of its own.
+namespace win
+
+/// A plain message of Windows. bad: with the sign of an error.
+pub fn say(text: str, bad: bool) needs { Os } {
+    let _ = Os.message_box(0, wide(text), wide("Blood Exile 2"), (if bad { 0x10 } else { 0x40 }) | 0x10000)
+}
+
+/// From now on what the program would write on a console goes into this file, where somebody who helps can read it. A
+/// program that has a place for it already, in a test or at a build, keeps that.
+pub fn log_to(path: str) needs { Os } {
+    let now = Os.std_handle(-12)
+    if now != 0 && now != std.u64.MAX { return }
+    let file = shared_log(path)
+    if file == std.u64.MAX { return }
+    let _ = Os.set_std_handle(-12, file)
+    let _ = Os.set_std_handle(-11, file)
+}
+
+/// The file, opened so that all it gets lands at its end, and others may write to it as well: `app.log` does.
+pub fn shared_log(path: str) -> u64 needs { Os } { Os.create_file(wide(path), 0x0004, 7, 0, 4, 0x80, 0) }

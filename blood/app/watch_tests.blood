@@ -1,0 +1,159 @@
+/// The watcher's whole thread in front of a made-up desktop: pictures in memory stand for the screen, and nobody sees it.
+namespace app.watch
+
+/// What is on the made-up screen now, and what was asked of it.
+struct Stage {
+    /// the drawing contexts of the pictures, and which of them is the screen
+    pictures: Vec<u64>
+    now: u64 = 0
+    /// the game is in front
+    game: bool = true
+    /// copies of the whole game's window, and of the screen
+    prints: u64 = 0
+    copies: u64 = 0
+    /// what happens at which look, and how many looks there were
+    plan: Vec<(u64, Then)>
+    looks: u64 = 0
+}
+
+@derive(Copy) enum Then { Picture { n: u64 }, Game { on: bool } }
+
+const WIDE: i64 = 1280
+const HIGH: i64 = 720
+/// A picture of a real tab, which stays on the player's own PC.
+const TAB: str = "fixtures/currency_a.png"
+
+layer Play(stage: u64): win.Desktop needs { win.Os } {
+    fn stack() -> Vec<win.Layer> { [] }
+    fn foreground() -> u64 { std.hot.with_box<Stage, u64>(stage) { s => if s.game { 7 } else { 8 } } }
+    fn class_of(hwnd: u64) -> str { if hwnd == 7 { "POEWindowClass" } else { "Other" } }
+    fn title_of(hwnd: u64) -> str { if hwnd == 7 { "Path of Exile 2" } else { "Other" } }
+    fn client(_hwnd: u64) -> Option<win.Rect> { .Some(win.Rect { x: 0, y: 0, w: WIDE, h: HIGH }) }
+    fn pointer() -> Option<(i64, i64)> {                  // the watcher asks once in every look
+        std.hot.with_box_mut<Stage, ()>(stage) { mut s =>
+            s.looks += 1
+            for p in s.plan.clone() {
+                if p.0 == s.looks { match p.1 { .Picture { n } => s.now = n, .Game { on } => s.game = on } }
+            }
+        }
+        .Some((WIDE - 10, 10))
+    }
+    fn down(_key: i32) -> bool { false }
+    fn press(_keys: [win.Press]) -> u32 { 0 }
+    fn front(_hwnd: u64) -> bool { false }
+    fn claim_key(_hwnd: u64, _id: i32, _mods: u32, _key: u32) {}
+    fn free_key(_hwnd: u64, _id: i32) {}
+    fn affinity(_hwnd: u64, _kind: u32) -> bool { true }
+    fn screen() -> u64 { std.hot.with_box_mut<Stage, u64>(stage) { mut s => s.copies += 1; s.pictures[s.now] } }
+    fn leave_screen(_dc: u64) {}
+    fn print(_hwnd: u64, dc: u64) -> bool {
+        let from_ = std.hot.with_box_mut<Stage, u64>(stage) { mut s => s.prints += 1; s.pictures[s.now] }
+        win.Os.blit(dc, 0, 0, WIDE.to_i32(), HIGH.to_i32(), from_, 0, 0, 0x00CC0020) != 0
+    }
+}
+
+/// A picture in memory that Windows can copy from. It stays until the tests are over.
+fn painted(shot: eyes.Shot) -> u64 needs { win.Os } {
+    let dc = win.Os.memory_dc(0)
+    let bits: u64 = 0
+    let made = win.Os.create_dib(dc, win.BitmapHead { w: WIDE.to_i32(), h: -HIGH.to_i32() }, 0, mut bits, 0, 0)
+    assert dc != 0 && made != 0
+    let _ = win.Os.select(dc, made)
+    let all = eyes.scene_screen(shot.picture())
+    win.Os.copy_in(bits, all.bytes, all.bytes.len())
+    dc
+}
+
+/// A short word for each piece of news.
+fn told(s: Seen) -> str {
+    match s {
+        .Bag { on } => "bag $on"
+        .Say { text } => "say $text"
+        .News { n } => match n {
+            .Game { rect } => "game ${rect.is_some()}"
+            .Stash { state } => match state { .Some(st) => "stash ${st.tab}", .None => "stash gone" }
+            .StashOpen { on } => "open $on"
+            .Panel { on } => "panel $on"
+            .ConsoleOpen { on } => "console $on"
+            .Crystals { stock } => "crystals ${stock.crystals}/${stock.limit}"
+            .Console { picture, .. } => "picture ${picture.width}"
+            _ => "other"
+        }
+    }
+}
+
+/// Hears what the watcher tells, and ends its work when the game has left for the last time.
+linear struct Ear { seen: std.sync.Channel<Seen>, orders: std.sync.Sink<Order>, leaves: u64 }
+
+fn listen(move ear: Ear) -> Vec<str> {
+    let Ear { seen, orders, leaves } = move ear
+    let words: Vec<str> = []
+    let left: u64 = 0
+    while left < leaves {
+        let got = seen.recv_timeout(20_000_000_000)
+        let .Ok(s) = move got else { words.push("nothing more came"); break }
+        words.push(told(s))
+        if words[words.len() - 1] == "game false" { left += 1 }
+    }
+    orders.close()
+    orders.release()
+    seen.release()
+    words
+}
+
+/// A picture that `eyes` is tested with.
+fn scene(e: eyes.Eyes, file: str, n: u64) -> eyes.Shot needs { std.sys.Fs } fails { eyes.BadData, eyes.BadScene, std.sys.IoError, std.json.Bad, std.Malformed } {
+    let cases = std.json.Value.parse(std.sys.Fs.read_text("eyes/cases/$file.json")?)?
+    if cases.get_view("scenes") is .Some(all) && all.at_view(n) is .Some(row) && row.at_view(3) is .Some(strokes) { return e.scene(WIDE.to_u64(), HIGH.to_u64(), strokes, "fixtures", .None)? }
+    fail eyes.BadData { what: file.clone() }
+}
+
+/// Lets the watcher run until the game has left so often. Returns what it told, and how often the game's window and the screen were copied.
+fn watched(plan: [(u64, Then)], leaves: u64, before: [Order]) -> (Vec<str>, u64, u64) needs { std.sys.Fs, std.sys.Clock, win.Windows } fails { eyes.BadData, eyes.BadScene, std.sys.IoError, std.json.Bad, std.Malformed, win.Failed } {
+    let e = eyes.Eyes.load("../data")?
+    let bag = scene(e, "spots", 3)?
+    let console = scene(e, "watch", 8)?
+    let wild = e.scene(WIDE.to_u64(), HIGH.to_u64(), std.json.Value.parse("[[\"rough\",8,10,1]]")?, "fixtures", .None)?
+    let shown = if std.sys.Fs.exists(TAB) ?? false { ",[\"png\",\"currency_a\",443,535,0,0]" } else { "" }
+    let tab = e.scene(WIDE.to_u64(), HIGH.to_u64(), std.json.Value.parse("[[\"rough\",8,10,1]$shown]")?, "fixtures", .None)?
+    let desk = win.Desk.open()?
+    let bell = desk.bell()
+    desk.close()                                            // nobody has to hear it
+    let orders = std.sync.Channel.unbounded<Order>()
+    let seen = std.sync.Channel.unbounded<Seen>()
+    for o in before { let _ = orders.try_send(o.clone()) }
+    let stage = std.hot.box_new<Stage>(Stage { pictures: [painted(wild), painted(bag), painted(tab), painted(console)], plan: plan.to_vec() })
+    let out = seen.sink()
+    let ear = std.sys.Thread.spawn(Ear { seen: move seen, orders: orders.sink(), leaves }, std.sys.Thread.Options {}, { move e => listen(move e) })
+    provide { Play(stage) } { watch(Watch.new(move orders, move out, bell, "../data", false)) }
+    let words = match move ear { .Ok(t) => std.sys.Thread.join(move t), .Err(e) => listen(move e.arg) }
+    let counts = std.hot.with_box<Stage, (u64, u64)>(stage) { s => (s.prints, s.copies) }
+    (words, counts.0, counts.1)
+}
+
+@timeout(ms: 120000) test "the bag comes and goes, and is still open when the game comes back" {
+    provide { std.sys.Host, win.Windows } {
+        let (words, prints, _) = watched([(3, .Picture { n: 1 }), (6, .Game { on: false }), (8, .Game { on: true }), (10, .Picture { n: 0 }), (14, .Game { on: false })], 2, [])?
+        std.test.assert_eq("$words", words == ["game true", "bag true", "game false", "game true", "bag false", "game false"], true)
+        assert prints == 0
+    }
+}
+
+@timeout(ms: 120000) test "a tab is told with its name, and with a screen share only the game's window is copied" {
+    provide { std.sys.Host, win.Windows } {
+        if !(std.sys.Fs.exists(TAB) ?? false) { std.sys.Stdio.eprintln("left out: there is no blood/$TAB"); return }
+        let (words, prints, copies) = watched([(2, .Picture { n: 2 }), (5, .Picture { n: 0 }), (8, .Game { on: false })], 1, [.Share { on: true }, .Campaign { on: false }])?
+        std.test.assert_eq("$words", words.contains("stash Currency") && words.contains("open true") && words.contains("open false"), true)
+        assert prints > 3 && copies > 3                     // the small look at the bag is one at the screen, all others are not
+        assert copies <= 8
+    }
+}
+
+@timeout(ms: 120000) test "the console is read with the planner and without it" {
+    provide { std.sys.Host, win.Windows } {
+        for planner in [true, false] {
+            let (words, _, _) = watched([(2, .Picture { n: 3 }), (14, .Game { on: false })], 1, [.Console { on: planner }])?
+            std.test.assert_eq("$planner $words", words.contains("console true") && words.contains("panel true") && words.contains("crystals 3/60") && words.contains("picture $WIDE") == planner, true)
+        }
+    }
+}

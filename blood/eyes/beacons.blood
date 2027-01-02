@@ -7,7 +7,12 @@ namespace eyes
 priv const ICON: f64 = 24.444444444444443       // 22 / 0.9: how large the game draws an icon, in the units of reader.blood
 priv const CORNER: (f64, f64) = (211.1, 210.0)  // where the player stands on the small map, from the right and from the top
 priv const WHOLE: f64 = 775.6                   // the same on the large one, from the top
-priv const THERE: f64 = 0.80                    // a real icon has more than 0.81, anything else on the map less than 0.77
+priv const RIM: f64 = 160.0                    // one that is off the small map stays drawn at its edge, 170 from the player
+priv const THERE: f64 = 0.80                    // a real icon has more than 0.81, anything else on the map less than 0.80
+priv const GOLDEN: f64 = 0.84                     // sparks and other golden signs come near a golden one, which has more than 0.85
+priv const ENOUGH: f64 = 0.9                    // the scale of a 1440 screen shows an icon well enough; a larger picture only takes longer
+priv const SURE_OF: f64 = 0.88                  // above this one look is enough, below two have to agree
+priv const KEEP: f64 = 10.0                     // seconds without a sight of it until a beacon is forgotten
 
 /// Which of the game's two maps.
 @derive(Copy, Eq, Show)
@@ -18,6 +23,14 @@ priv fn _reach_of(w: Where) -> f64 {
     match w {
         .Corner => 80.0,
         .Whole => 150.0,
+    }
+}
+
+/// How far a beacon is followed: the whole small map.
+priv fn _view_of(w: Where) -> f64 {
+    match w {
+        .Corner => 196.0,
+        .Whole => 290.0,
     }
 }
 
@@ -122,10 +135,26 @@ pub struct Beacon { pub score: f64, pub full: bool, pub x: f64, pub y: f64 }
 
 /// The beacons on a piece of the game's picture, and whether their crystal is still there.
 pub fn Eyes.beacons(mut e: Eyes, part: Picture, s: f64) -> Vec<Beacon> {
+    if s > 1.15 * ENOUGH && part.width > 0 && part.height > 0 {
+        let (wide, tall) = (part.width.to_f64(), part.height.to_f64())
+        let (w, h) = (std.num.max(1, _round(wide * ENOUGH / s)).to_u64(), std.num.max(1, _round(tall * ENOUGH / s)).to_u64())
+        let ch = part.order.size()
+        let bytes = if part.stride == part.width * ch { _resize(part.bytes, part.width, part.height, ch, w, h, .Box, .None) } else { _resize(_close(part), part.width, part.height, ch, w, h, .Box, .None) }
+        let small = Shot { width: w, height: h, stride: w * ch, order: part.order, bytes }
+        return [Beacon { x: b.x * wide / w.to_f64(), y: b.y * tall / h.to_f64(), ..b } for b in e.beacons(small.picture(), ENOUGH)]
+    }
     let size = std.num.max(8, _round(ICON * s)).to_u64()
     if std.num.min(part.width, part.height) <= size { return [] }
     let at = _search_at(mut e.marks, size, part.width, part.height)
     _beacons(mut e.marks.searches[at], part)
+}
+
+/// The bytes of a picture with no gaps between its rows.
+priv fn _close(p: Picture) -> Vec<u8> {
+    let n = p.width * p.order.size()
+    let out: Vec<u8> = Vec.with_capacity(n * p.height)
+    for y in 0..p.height { out.push_bytes(p.bytes[y * p.stride..y * p.stride + n]) }
+    out
 }
 
 /// Where the search for this size is, made anew if need be. A few are kept, like in Python.
@@ -327,19 +356,24 @@ priv fn _blot(mut a: [f32], stride: u64, tall: u64, x: u64, y: u64, around: u64)
     }
 }
 
-/// Whether the triangle is golden: more red than blue.
+/// Whether the triangle still shines: its red against its blue, measured by how lively the whole icon is. So a pale or
+/// dark picture, as from a screen with HDR, tells the same.
 priv fn _golden(part: Picture, s: Search, x: u64, y: u64) -> bool {
-    let (sum, on): (f32, f32) = (0.0, 0.0)
+    let (warm, light, squares, on): (f64, f64, f64, f64) = (0.0, 0.0, 0.0, 0.0)
     for yy in 0..s.size {
         for xx in 0..s.size {
             if s.mask[yy * s.size + xx] > 0.0 {
-                let (r, _, b) = part.at(x + xx, y + yy)
-                sum += r.to_f32() - b.to_f32()
+                let (r, g, b) = part.at(x + xx, y + yy)
+                let v = (r.to_f64() + g.to_f64() + b.to_f64()) / 3.0
+                warm += r.to_f64() - b.to_f64()
+                light += v
+                squares += v * v
                 on += 1.0
             }
         }
     }
-    sum / on > 32.0
+    let mean = light / on
+    warm / on > 0.54 * std.f64.max(squares / on - mean * mean, 0.0).sqrt()
 }
 
 /// How well each place matches the better of both icons.
@@ -357,18 +391,38 @@ priv fn _score(sums: [f32], squares: [f32], gold: [f32], plain: [f32], n: f32, e
     }
 }
 
-/// Which map the last golden beacon was seen on, when, and where from the player.
+/// One beacon on the map: where it is beside the player, in units, and what is known of it.
 @derive(Copy)
-priv struct Gold { when: f64, on: Where, x: f64, y: f64 }
-
-/// Watches the beacon beside the player: golden first, and grey a moment later, means one crystal more.
-pub struct Beacons {
-    priv gold: Option<Gold> = .None,        // the last look at one that still has its crystal
-    priv times: u64 = 0,
-    priv grey: u64 = 0,
+priv struct Known {
+    full: bool, x: f64, y: f64, when: f64,
+    gold: u64, grey: u64,       // what speaks for it having its crystal, and for that being taken
+    reach: f64,                 // how far the player was from it when it was golden for the last time
+    since: f64,                 // and how long before the first grey look that was
+    missed: u64,
 }
 
+priv fn _known(b: Beacon, now: f64) -> Known {
+    let weight = _weight_of(b)
+    Known { full: b.full, x: b.x, y: b.y, when: now, gold: if b.full { weight } else { 0 }, grey: if b.full { 0 } else { weight }, reach: std.f64.INFINITY, since: 0.0, missed: 0 }
+}
+
+priv fn _weight_of(b: Beacon) -> u64 { if b.score > SURE_OF { 2 } else { 1 } }
+
+/// One doubtful grey look can be anything.
+priv fn Known.sure(b: Known) -> bool { b.full || b.grey > 1 }
+
+/// How far it is from the player to the right or down, whichever is more: the small map is a square.
+priv fn _out(x: f64, y: f64) -> f64 { std.f64.max(x.abs(), y.abs()) }
+
+/// Follows the beacons on the game's map: one that was golden beside the player and turns grey means one crystal more.
+/// The player goes on running and looks are rare on a slow PC, so each is followed over the whole map: the game never
+/// takes the icon of a beacon away, it stays at the edge. So a golden one that is gone while a grey one came is the same.
+pub struct Beacons { priv seen: Vec<Known> = [], priv where_: Option<Where> = .None }
+
 pub fn Beacons.new() -> Beacons { Beacons {} }
+
+/// Whether a beacon can be used just now, so that looking often matters.
+pub fn Beacons.busy(b: Beacons, now: f64) -> bool { b.seen.any({ k => k.full && k.reach <= _reach_of(.Corner) && now - k.when < 3.0 }) }
 
 /// grab(x, y, wide, tall): that piece of the game's picture, or .None. Returns how many crystals were won.
 pub fn Beacons.look(mut b: Beacons, mut e: Eyes, grab: (i64, i64, i64, i64) -> Option<Shot>, w: u64, h: u64, now: f64) -> u64 {
@@ -379,49 +433,118 @@ pub fn Beacons.look(mut b: Beacons, mut e: Eyes, grab: (i64, i64, i64, i64) -> O
             .Corner => (w.to_f64() - CORNER.0 * s, CORNER.1 * s),
             .Whole => (w.to_f64() / 2.0, WHOLE * s),
         }
-        let r = _reach_of(on) * s
-        let half = _round(r + ICON * s / 2.0)
+        let r = if on == .Corner || b.where_ == Option.Some(on) { _view_of(on) } else { _reach_of(on) }     // the large map costs more to search
+        let half = _round((r + ICON / 2.0) * s)
         let (left, top) = (std.num.max(0, _round(cx) - half), std.num.max(0, _round(cy) - half))
         let near: Vec<Beacon> = []
         if grab(left, top, std.num.min(2 * half, wide - left), std.num.min(2 * half, tall - top)) is .Some(part) {
             for f in e.beacons(part.picture(), s) {
-                let (x, y) = (left.to_f64() + f.x - cx, top.to_f64() + f.y - cy)
-                if std.f64.hypot(x, y) <= r { near.push(Beacon { x, y, ..f }) }
+                if f.score >= GOLDEN || !f.full { near.push(Beacon { x: (left.to_f64() + f.x - cx) / s, y: (top.to_f64() + f.y - cy) / s, ..f }) }
             }
         }
-        if near.len() > 0 { return _follow(mut b, on, near, s, now) }
+        if near.len() > 0 { return _follow(mut b, on, near, now) }
     }
+    b.seen = [k for k in b.seen if now - k.when <= KEEP]
     0
 }
 
-priv fn _follow(mut b: Beacons, on: Where, near: [Beacon], s: f64, now: f64) -> u64 {
-    let closest: Option<Beacon> = .None
-    let away: f64 = 0.0
-    for n in near {
-        let d = std.f64.hypot(n.x, n.y)
-        if n.full && (closest.is_none() || d < away) {
-            closest = .Some(n)
-            away = d
+/// near: where they are in units beside the player.
+priv fn _follow(mut b: Beacons, on: Where, near: [Beacon], now: f64) -> u64 {
+    let old: Vec<Known> = [k for k in b.seen if now - k.when <= KEEP]
+    let same_map = b.where_ == Option.Some(on)
+    let pairs = _pairs(old, near, same_map, now)
+    let won: u64 = 0
+    let left: Vec<bool> = Vec.filled(near.len(), true)
+    for i in 0..old.len() { old[i].missed += 1 }
+    for (k, i) in pairs {
+        let (o, n) = (old[k], near[i])
+        o.missed = 0
+        let weight = _weight_of(n)
+        left[i] = false
+        if n.full {
+            o.gold += weight
+            o.grey = 0
+        } else if o.full {
+            if o.grey == 0 { o.since = now - o.when }
+            o.grey += weight
+            if o.grey < 2 {             // as long as that is open, it counts as golden and where it was
+                old[k] = o
+                continue
+            }
+            if o.gold > 1 && o.reach <= _reach_of(on) + 50.0 * o.since { won += 1 }         // it is used by hand, so the player was there
+            o.full = false
+        } else { o.grey += weight }
+        o.x = n.x
+        o.y = n.y
+        o.when = now
+        old[k] = o
+    }
+    // one that can't be seen although others can is another that was taken for it
+    b.seen = [k for k in old if k.missed < (if k.sure() { 3u64 } else { 1u64 })]
+    for i in 0..near.len() { if left[i] { b.seen.push(_known(near[i], now)) } }
+    b.where_ = .Some(on)
+    for i in 0..b.seen.len() {
+        let k = b.seen[i]
+        if k.full && k.when == now { b.seen[i].reach = if _out(k.x, k.y) < RIM || on == .Whole { std.f64.hypot(k.x, k.y) } else { std.f64.INFINITY } }
+    }
+    won
+}
+
+/// Whether the one that was seen can be the one that is seen: a grey one never turns golden again, and one that was off
+/// the map is not beside the player at once.
+priv fn _can_be(b: Known, n: Beacon, now: f64) -> bool {
+    (b.full || !n.full) && (_out(b.x, b.y) < RIM || std.f64.hypot(n.x, n.y) > RIM - (60.0 + 110.0 * (now - b.when)))
+}
+
+/// Which beacon of the last looks is which now: (its number in old, its number in near). The player's own steps move all
+/// of them alike; the two maps differ in scale.
+priv fn _pairs(old: [Known], near: [Beacon], same_map: bool, now: f64) -> Vec<(u64, u64)> {
+    let best: (u64, u64, f64) = (0, 0, 0.0)
+    let chosen: Vec<(u64, u64)> = []
+    for i in 0..old.len() {
+        let a = old[i]
+        let walked = 60.0 + 110.0 * (now - a.when)
+        let far = if same_map { walked } else { 60.0 + walked + std.f64.hypot(a.x, a.y) }
+        for k in 0..near.len() {
+            let (dx, dy) = (near[k].x - a.x, near[k].y - a.y)
+            let step = std.f64.hypot(dx, dy)
+            if !_can_be(a, near[k], now) || step > far { continue }
+            let got: Vec<(u64, u64)> = [(i, k)]
+            let free: Vec<bool> = Vec.filled(near.len(), true)
+            free[k] = false
+            for j in 0..old.len() {
+                if j == i { continue }
+                let b = old[j]
+                let (at, least): (Option<u64>, f64) = (.None, 0.0)
+                for n in 0..near.len() {
+                    if !free[n] || !_can_be(b, near[n], now) { continue }
+                    let off = std.f64.hypot(near[n].x - b.x - dx, near[n].y - b.y - dy)
+                    let may = if _out(near[n].x, near[n].y) > RIM { far } else if same_map { 9.0 } else { 40.0 }
+                    if off <= may && (at.is_none() || off < least) {
+                        at = .Some(n)
+                        least = off
+                    }
+                }
+                if at is .Some(n) {
+                    free[n] = false
+                    got.push((j, n))
+                }
+            }
+            let (sure, same): (u64, u64) = (0, 0)
+            for (j, n) in got {
+                if old[j].sure() {
+                    sure += 1
+                    if old[j].full == near[n].full { same += 1 }
+                }
+            }
+            let more = if sure != best.0 { sure > best.0 } else if same != best.1 { same > best.1 } else { -step > best.2 }
+            if more || chosen.len() == 0 {
+                best = (sure, same, -step)
+                chosen = got
+            }
         }
     }
-    if closest is .Some(c) {
-        let again = if b.gold is .Some(g) { now - g.when < 10.0 } else { false }
-        b.times = if again { b.times + 1 } else { 1 }
-        b.gold = .Some(Gold { when: now, on, x: c.x, y: c.y })
-        b.grey = 0
-        return 0
-    }
-    let .Some(g) = b.gold else { return 0 }
-    if b.times < 2 || now - g.when > 10.0 { return 0 }
-    // the player goes on running, but another beacon would be farther away; the two maps differ in scale
-    let far = (40.0 + 90.0 * (now - g.when)) * s
-    if g.on == on && near.all({ n => std.f64.hypot(n.x - g.x, n.y - g.y) > far }) { return 0 }
-    b.grey += if near.any({ n => n.score > 0.88 }) { 2 } else { 1 }
-    if b.grey < 2 { return 0 }
-    b.gold = .None
-    b.times = 0
-    b.grey = 0
-    1
+    chosen
 }
 
 // ---------- a panel over the whole screen ----------

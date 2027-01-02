@@ -1,0 +1,101 @@
+/// What the windows share that the player sizes: the cheat sheet, the prices and the crafting adviser. Each is drawn in
+/// units of its own, and everything in it grows with the corner. `ui` scales a window itself, but only within limits;
+/// what is left the root of the window does, see `app.sizes.split`.
+namespace app.board
+
+/// What the corner says, and Ctrl with the wheel.
+@derive(Copy, Eq, Show) pub enum Pull { Corner { phase: app.Phase }, Usual, Notch { up: bool } }
+
+/// How a window is drawn.
+@derive(Copy, Eq, Show)
+pub struct Fit {
+    /// its size in units: how wide never changes, how tall comes from what it has to say
+    pub wide: f32
+    pub tall: f32
+    /// pixels for one unit; 0: nobody said so yet, and the window is not shown
+    pub scale: f64 = 0.0
+    /// what of it the window does itself, in thousandths, and what its root adds
+    pub milli: u64 = 1000
+    pub rest: f32 = 1.0
+    /// the corner is being dragged
+    pub pulled: bool = false
+}
+
+/// How the window comes to this scale. True: that is new.
+pub fn Fit.to(mut f: Fit, scale: f64, dots: f64) -> bool {
+    let (milli, rest) = app.sizes.split(scale, dots)
+    let new = Fit { scale, milli, rest: if (rest - 1.0).abs() < 0.001 { 1.0 } else { rest.to_f32() }, ..f }
+    if new == f { return false }
+    f = new
+    true
+}
+
+/// Its size in pixels of the screen.
+pub fn Fit.pixels(f: Fit) -> (f64, f64) { (f.wide.to_f64() * f.scale, f.tall.to_f64() * f.scale) }
+
+/// Too tall for the screen: smaller letters. room: how high the game or the screen is.
+pub fn whole(scale: f64, tall: f64, room: f64) -> f64 {
+    let most = room - 16.0
+    if tall * scale > most && scale > app.sizes.LEAST { std.f64.max(app.sizes.LEAST, most / tall * 0.98) } else { scale }
+}
+
+// ---------- drawing ----------
+/// The root of such a window: its place in the window, and its look. `ui` makes a root as large as the window unless it is told both ends.
+pub fn root<M>(f: Fit, mut v: ui.View<M>) -> ui.Box {
+    let style = v.style(ui.Style {
+        bg: .Some(app.look.back()), border: .Some(app.look.blood()), border_w: 1.0, radius: 9.0, font: app.look.face(14.0), color: .Some(app.look.text()), clip_children: true
+        scale: f.rest, anchor_x: 0.0, anchor_y: 0.0
+    })
+    if f.rest == 1.0 { ui.Box { h: .Fill, style } } else { ui.Box { w: .Fixed(f.wide), h: .Fixed(f.tall), min_w: f.wide, max_w: f.wide, min_h: f.tall, max_h: f.tall, style } }
+}
+
+pub const TIP: str = "Drag this corner to change the size. Double-click it for the usual size."
+const GRIP: f32 = 20.0
+
+/// Where the window is taken to make it larger or smaller: the lower right of the box it is put into, which is `wide` and
+/// `tall`. Returns whether the mouse is on it.
+pub fn corner<M>(f: Fit, mut v: ui.View<M>, wide: f32, tall: f32, say: Pull -> M) -> bool {
+    let id = v.scope_id().child("corner").child("grip")
+    let hot = v.is_hovered(id) || f.pulled
+    v.stack("corner", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: wide - GRIP, top: tall - GRIP } }) { mut v =>
+        v.stack("grip", ui.Box { w: .Fixed(GRIP), h: .Fixed(GRIP) }) { mut v =>
+            v.canvas("lines", ui.Size.new(GRIP, GRIP)) { mut c, _t =>
+                let st = ui.canvas.StrokeStyle { width: 1.6, ink: if hot { app.look.live() } else { app.look.soft() }, caps: ui.CAP_ROUND }
+                for k in [6.0f32, 10.5, 15.0] { c.line(ui.canvas.Pt.new(GRIP - k, GRIP - 4.0), ui.canvas.Pt.new(GRIP - 4.0, GRIP - k), st) }
+            }
+        }
+        v.on_input_masked(ui.InputMask.of(.Down)) { move ev => match ev.kind { .Down { clicks, .. } if clicks == 2 => .Send(say(.Usual)), _ => .Pass } }
+        v.on_drag { e => .Some(say(.Corner { phase: app.phase(e) })) }
+    }
+    hot
+}
+
+/// The bottom of such a window: a line, the words for what the mouse is on, or what there is to say, and the corner.
+/// It lies over all of the window, so it has to be the last part of a stack. hint: while there is nothing else.
+pub fn foot<M>(f: Fit, mut v: ui.View<M>, tip: str, news: str, bad: bool, hint: str, say: Pull -> M) {
+    let words = if f.pulled { TIP } else if !tip.is_empty() { tip } else { news }
+    if corner(f, mut v, f.wide, f.tall, say) { words = TIP }
+    let wide = f.wide - 32.0
+    v.col("line", ui.Box { w: .Fixed(f.wide), h: .Hug, pad: ui.Insets { left: 10.0, top: f.tall - 62.0, right: 10.0 } }) { mut v => app.look.rule(mut v, "r") }
+    if words.is_empty() {
+        v.col("hint", ui.Box { w: .Fixed(f.wide), h: .Hug, pad: ui.Insets { left: 16.0, top: f.tall - 60.0, right: 16.0 } }) { mut v => app.sheet.line(mut v, "t", hint, 13.0, app.look.dim(), .Fill, 56.0, false, .Center) }
+        return
+    }
+    let ink = if words != news { app.look.soft() } else if bad { app.look.warn() } else { app.look.bright() }
+    if lines(mut v, words, wide) <= 3 {
+        v.col("tip", ui.Box { w: .Fixed(f.wide), h: .Fixed(f.tall - 5.0), justify: .Center, pad: ui.Insets { left: 16.0, top: f.tall - 57.0 } }) { mut v => app.sheet.words(mut v, "t", words, 13.0, ink, wide) }
+        return
+    }
+    // more than there is room for: it covers what is above
+    let st = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x121215u32, 1.0)), border: .Some(app.look.blood()), border_w: 1.0, radius: 7.0 })
+    v.col("tip", ui.Box { w: .Fixed(f.wide), h: .Fixed(f.tall - 6.0), justify: .End, pad: ui.Insets { left: 6.0, right: 6.0 } }) { mut v =>
+        v.col("box", ui.Box { pad: ui.Insets { left: 10.0, top: 5.0, bottom: 5.0 }, style: st }) { mut v => app.sheet.words(mut v, "t", words, 13.0, ink, wide) }
+    }
+}
+
+/// About so many lines these words take.
+priv fn lines<M>(mut v: ui.View<M>, words: str, wide: f32) -> u64 {
+    let n: u64 = 0
+    for part in words.split("\n") { n += std.f32.ceil(std.num.max<f32>(1.0, app.sheet.long(mut v, part, 13.0) * 1.04) / wide).to_u64() }
+    n
+}

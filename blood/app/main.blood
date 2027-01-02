@@ -5,26 +5,23 @@ namespace app
 
 /// How long the windows can sleep at most, in milliseconds; also how late a change of the window in front is noticed.
 const LONGEST: u32 = 200
-/// Prices are asked for again after so many seconds.
-const FRESH: f64 = 600.0
+/// The same where things are crafted: a tap on a key and a click are noticed.
+const KEYS: u32 = 40
 
-/// The numbers of the menu.
-const MENU_ADVISER: u32 = 1
-const MENU_PRICES: u32 = 2
-const MENU_COPIED: u32 = 4
-const MENU_UNIT: u32 = 10            // and the two after it
-const MENU_FRAME: u32 = 5
-const MENU_USE_PRICES: u32 = 6
-const MENU_LABELS: u32 = 20          // and the six after it
-const MENU_TRACKER: u32 = 30         // and the two after it
-const MENU_SHEET: u32 = 40           // and the two after it
-const MENU_QUIT: u32 = 99
+/// The names of the windows, by which it is also known which of them has the keyboard.
+const SHEET_TITLE: str = "Cheat sheet"
+const COST_TITLE: str = "Prices"
+const BENCH_TITLE: str = "Crafting adviser"
+const TRACKER_TITLE: str = "Stash tracker"
 
 /// What a click asks of the main loop: drawing and the windows' own functions cannot reach Windows or the workers.
-enum Do { Cost { w: app.cost.Wish }, Bench { w: app.bench.Wish }, Drag { win: Win, phase: Phase }, Temple { press: temple.view.Press }, Hud { m: app.hud.Msg }, Tracker { w: app.tracker.Wish }, Sheet { w: app.sheet.Wish } }
+enum Do { Cost { w: app.cost.Wish }, Bench { w: app.bench.Wish }, Drag { win: Win, phase: Phase }, Board { win: Win, m: app.board.Pull }, Temple { press: temple.view.Press }, Hud { m: app.hud.Msg }, Tracker { w: app.tracker.Wish }, Sheet { w: app.sheet.Wish }, Hello { w: app.hello.Wish }, Side { w: app.side.Wish } }
 
 /// A window that is being moved: where the mouse and the window were at the start.
-struct Moving { win: Win, mouse: (i64, i64), from_: (f64, f64) }
+struct Moving { win: Win, mouse: (i64, i64), from_: (f64, f64), going: bool = false }
+
+/// A line of ours was clicked: its window, when to look whether it has the keyboard, and how often still. In milliseconds.
+struct Wanted { hwnd: u64, at: u64, left: u64 }
 
 pub struct App {
     pub cost: app.cost.Cost = app.cost.Cost {}
@@ -49,30 +46,56 @@ pub struct App {
     pub pane_pics: Vec<app.icons.Shown> = []
     /// the stash tracker
     pub track: app.tracker.Window = app.tracker.Window {}
-    pub track_at: (f64, f64)
+    pub track_in: Beside = Beside {}
+    /// it was opened from within the game, which gets the keyboard back
+    priv track_new: bool = false
     /// the cheat sheet
     pub sheet: app.sheet.Window
     pub sheet_at: (f64, f64)
+    /// the window that says the app is running
+    pub hello: app.hello.Hello = app.hello.Hello {}
+    pub hello_in: Beside = Beside {}
+    pub hello_on: win.Monitor
     /// the screen the game is on
     pub monitor: win.Monitor
+    /// that screen is gone, and the game was not in front since
+    pub lost: bool = false
     /// the temple planner's proposal
     pub planner: app.planner.Sight = app.planner.Sight {}
     pub temple_pics: Map<str, ui.ImageId> = Map.new()
     /// another program covers the game: our windows step aside until it is gone
     pub aside: bool = false
+    /// the windows that another package adds
+    pub side: app.side.Live = app.side.Live {}
+    /// what was told and seen last, see `looks_turn`
+    pub looks: Looks = Looks {}
     pub quit: bool = false
+    /// what the menu of the icon says besides the settings, and the numbers of its entries
+    pub more: app.tray.State = app.tray.State {}
+    pub numbers: app.tray.Numbers = app.tray.Numbers.new()
     priv todo: Vec<Do> = []
     priv moving: Option<Moving> = .None
+    /// the window that shall have the keyboard, until it has it
+    priv wanted: Option<Wanted> = .None
+    /// the corner of one of them is being dragged
+    priv pulling: Option<Pulling> = .None
+    /// the sized windows that have their size already
+    priv drawn: Set<Win> = Set.new()
 }
 
-pub fn App.new(move shop: app.shop.Shop, move set: app.settings.Settings, move sheet: book.Sheet) -> App { App { shop: move shop, set: move set, sheet: app.sheet.Window.new(move sheet), sheet_at: (24.0, 140.0), cost_at: (60.0, 120.0), bench_at: (600.0, 120.0), track_at: (400.0, 160.0), monitor: win.Monitor { area: win.Rect { x: 0, y: 0, w: 1920, h: 1080 }, work: win.Rect { x: 0, y: 0, w: 1920, h: 1080 }, scale: 1.0, primary: true } } }
+const SCREEN: win.Monitor = win.Monitor { area: win.Rect { x: 0, y: 0, w: 1920, h: 1080 }, work: win.Rect { x: 0, y: 0, w: 1920, h: 1080 }, scale: 1.0, primary: true }
+
+pub fn App.new(move shop: app.shop.Shop, move set: app.settings.Settings, move sheet: book.Sheet) -> App { App { shop: move shop, set: move set, sheet: app.sheet.Window.new(move sheet), sheet_at: (24.0, 140.0), cost_at: (60.0, 120.0), bench_at: (600.0, 120.0), hello_on: SCREEN, monitor: SCREEN } }
 
 /// Large with the game, but never too small to read.
 pub fn zoom_for(height: i64) -> f64 { std.f64.min(std.f64.max(height.to_f64() / 1600.0, 0.82), height.to_f64() / 900.0) }
 
 fn shell(a: App, mut sh: ui.app.Shell<Win, Msg>) {
-    if a.aside { return }
-    if a.rect is .Some(r) {
+    if a.hello.open {                                       // an ordinary window beside the game: it never steps aside
+        sh.window_with(.Hello, app.hello.TITLE, hello_spec(a))
+        sh.on_close(.Hello { m: .Close })
+    }
+    if a.rect is .Some(r) && !a.aside {
         let s = eyes.scale_for(r.h.to_u64())
         if a.planner.view { sh.window_with(.Temple, "Temple proposal", over(a, r.x.to_f64(), r.y.to_f64(), r.w.to_f64(), r.h.to_f64())) }
         if a.planner.bar {
@@ -82,38 +105,31 @@ fn shell(a: App, mut sh: ui.app.Shell<Win, Msg>) {
     }
     for w in a.hud.panes() { sh.window_with(window_of(w.pane), "Blood Exile 2", w.spec(a.monitor, a.set.share)) }
     if a.track.open {
-        let base = spec(app.tracker.WIDE, app.tracker.TALL, a.track_at, a)
-        sh.window_with(.Tracker, "Stash tracker", ui.app.WindowSpec { capacity: app.tracker.NODES, ..base })
+        sh.window_with(.Tracker, TRACKER_TITLE, tracker_spec(a))
         sh.on_close(.Tracker { m: .Close })
     }
-    if a.sheet.open {
-        let base = spec(app.sheet.WIDE, app.sheet.TALL, a.sheet_at, a)
-        sh.window_with(.Sheet, "Cheat sheet", ui.app.WindowSpec { capacity: app.sheet.NODES, ..base })
+    if a.sheet.open && !a.looks.away.sheet {
+        let base = sized_spec(a, .Sheet, a.sheet_at)
+        sh.window_with(.Sheet, SHEET_TITLE, ui.app.WindowSpec { capacity: app.sheet.NODES, ..base })
         sh.on_close(.Sheet { m: .Close })
     }
-    if a.cost.open {
-        sh.window_with(.Cost, "Prices", spec(app.cost.WIDE, app.cost.TALL, a.cost_at, a))
+    if a.cost.open && !a.looks.away.cost {
+        sh.window_with(.Cost, COST_TITLE, sized_spec(a, .Cost, a.cost_at))
         sh.on_close(.Cost { m: .Close })
     }
-    if a.bench.open {
-        sh.window_with(.Bench, "Crafting adviser", spec(app.bench.WIDE, app.bench.TALL, a.bench_at, a))
+    if a.bench.open && !a.looks.away.bench {
+        sh.window_with(.Bench, BENCH_TITLE, sized_spec(a, .Bench, a.bench_at))
         sh.on_close(.Bench { m: .Close })
     }
+    if !a.aside { side_windows(a, mut sh) }
 }
 
 fn points(a: App, w: f64, h: f64) -> ui.Size { ui.Size.new((w / a.dots).to_f32(), (h / a.dots).to_f32()) }
-fn point(a: App, x: f64, y: f64) -> ui.app.Point { ui.app.Point.new((x / a.dots).to_f32(), (y / a.dots).to_f32()) }
+fn point(a: App, x: f64, y: f64) -> ui.app.Point { point_on(a.monitor, x, y) }
 
 /// A window that only shows something over the game; clicks go through it. In pixels of the screen.
 fn over(a: App, x: f64, y: f64, w: f64, h: f64) -> ui.app.WindowSpec {
     ui.app.WindowSpec { kind: .OverlayHud { size: points(a, w, h), origin: .Some(point(a, x, y)), ignores_mouse: true }, screen_share_private: !a.set.share }
-}
-
-fn spec(w: f32, h: f32, at: (f64, f64), a: App) -> ui.app.WindowSpec {
-    ui.app.WindowSpec {
-        kind: .FloatingPanel { size: ui.Size.new(w, h), origin: .Some(ui.app.Point.new((at.0 / a.dots).to_f32(), (at.1 / a.dots).to_f32())) }
-        screen_share_private: !a.set.share
-    }
 }
 
 fn draw(id: Win, a: App, mut v: ui.View<Msg>) {
@@ -122,7 +138,8 @@ fn draw(id: Win, a: App, mut v: ui.View<Msg>) {
         .Bench => app.bench.draw(a.bench, a.shop, a.bench_pics, mut v)
         .Tracker => a.track.draw(from_tracker, mut v)
         .Sheet => a.sheet.draw(a.shop, from_sheet, mut v)
-        .Hud => ()
+        .Hud | .Side { .. } => ()                             // the addition's function draws those, see `run_with`
+        .Hello => app.hello.draw(a.hello, mut v)
         .Stash | .Bar | .Stashes | .Aside | .Map | .Items => if pane_of(id) is .Some(p) && a.pane_pics.len() == 6 { app.hud.draw(a.hud, p, 1.0 / a.monitor.scale, a.pane_pics[pane_number(p)], from_hud, mut v) }
         .Temple => if a.planner.answer is .Some(p) && a.rect is .Some(r) {
             temple.draw.proposal(mut v, "temple", p, r.w.to_f64(), r.h.to_f64(), temple.draw.Scale { s: eyes.scale_for(r.h.to_u64()), dots: a.dots }, a.temple_pics)
@@ -146,18 +163,17 @@ fn update(mut a: App, move m: Msg, mut _c: ui.Cmds<Msg>) {
         if !rows.is_empty() { a.todo.push(.Cost { w: .Look { key: rows[0].key.clone() } }) }
         return
     }
-    if m is .Tracker { m: t } && t is .Drag { phase } {
-        a.todo.push(.Drag { win: .Tracker, phase })
-        return
-    }
     match move m {
         .Cost { m } => a.todo.push(.Cost { w: a.cost.on(move m) })
         .Bench { m } => a.todo.push(.Bench { w: a.bench.on(move m) })
         .Drag { win, phase } => a.todo.push(.Drag { win, phase })
+        .Board { win, m } => a.todo.push(.Board { win, m })
         .Temple { press } => a.todo.push(.Temple { press })
         .Hud { m } => a.todo.push(.Hud { m })
         .Tracker { m } => a.todo.push(.Tracker { w: a.track.on(move m) })
         .Sheet { m } => a.todo.push(.Sheet { w: a.sheet.on(move m, a.shop) })
+        .Side { m } => a.todo.push(.Side { w: a.side.on(move m) })
+        .Hello { m } => a.todo.push(.Hello { w: a.hello.on(m) })
         .Tick => ()
         .Quit => a.quit = true
     }
@@ -196,12 +212,24 @@ linear struct Kit {
     press: u64
     /// questions that wait for more clicks: (when it is time, which)
     soon: Option<(u64, u64)>
-    /// words that are only shown for a moment
+    /// what the windows say at their bottom, and until when
+    said: str
     hush: u64
     /// until then a copied picture is one of an item the player likes
     picture: u64
-    fetching: bool
+    /// the adviser's window as Windows knows it, since it takes files that are dropped onto it
+    dropped: u64
+    /// when Ctrl and Alt were last held together: a quick tap is over before the copy arrives
+    tapped: u64
+    /// what the player does to the item in the game
+    follow: app.follow.Follow
     offered: Set<str>
+    asking: app.asking.Asking
+    /// the folder of the program
+    home: str
+    newer: Option<trade.Newer>
+    /// the newer version is to be started at the end
+    restart: bool
 }
 
 fn ms() -> u64 { std.perf.now_ns() / 1_000_000 }
@@ -213,14 +241,6 @@ pub fn may_craft(code: Option<str>, friendly: Set<str>, areas: Set<str>) -> bool
     if friendly.contains(c) { return true }
     let low = std.text.ascii_lower_str(c)
     !areas.contains(c) && (low.contains("hideout") || low.contains("town"))
-}
-
-priv fn ask_book(a: App, mut k: Kit) {
-    if k.fetching || a.set.league.is_empty() { return }
-    if a.shop.book is .Some(b) && b.league == a.set.league && a.shop.now - b.when < FRESH { return }
-    k.fetching = true
-    let _ = k.asks.send(.Book { league: a.set.league.clone() })
-    let _ = k.asks.send(.Uniques { league: a.set.league.clone() })
 }
 
 /// Asks about the check that is open.
@@ -279,15 +299,34 @@ priv fn do_cost(mut a: App, mut k: Kit, move w: app.cost.Wish, desk: win.Desk) n
             show_price(mut a, mut k, move c, desk)
         }
         .OpenSite { key } => site(a, k, key)
-        .Copy { text } => { let _ = desk.set_clipboard_text(text); k.hush = ms() + 6000 }
-        .Type => keyboard(a.cost_at, a.zoom)
+        .Copy { text } => { let _ = desk.set_clipboard_text(text) }
+        .Type => keyboard(mut a, COST_TITLE)
     }
 }
 
-/// The player clicked into a line to write there: a click alone leaves the keyboard with the game. at: where the window is.
-priv fn keyboard(at: (f64, f64), zoom: f64) needs { win.Windows } {
-    let hwnd = win.window_at((at.0 + 60.0 * zoom).to_i64(), (at.1 + 60.0 * zoom).to_i64())
-    if win.is_ours(hwnd) { let _ = win.bring_to_front(hwnd) }
+/// The player clicked into a line to write there: a click alone leaves the keyboard with the game.
+priv fn keyboard(mut a: App, title: str) needs { win.Windows } {
+    let hwnd = win.window_named(title)
+    if hwnd == 0 { return }
+    let _ = win.tapped(win.LEFT)                            // this click is known; the next one counts
+    give_keyboard(mut a, hwnd, ms())
+}
+
+priv fn give_keyboard(mut a: App, hwnd: u64, now: u64) needs { win.Desktop } {
+    let _ = win.bring_to_front(hwnd)
+    a.wanted = .Some(Wanted { hwnd, at: now + 60, left: 4 })
+}
+
+/// Windows can refuse that, and the game can take the keyboard back at once: then all that is typed would go to the game,
+/// with the caret in our line. So it is looked after for a moment, as in the windows of an addition. left: the player
+/// clicked somewhere else since, and wants to type there.
+priv fn mind_keyboard(mut a: App, now: u64, left: bool) needs { win.Windows } {
+    let .Some(w) = a.wanted else { return }
+    if left { a.wanted = .None; return }
+    if now < w.at { return }
+    if w.left == 0 || win.ours_in_front() { a.wanted = .None; return }
+    let _ = win.bring_to_front(w.hwnd)
+    a.wanted = .Some(Wanted { hwnd: w.hwnd, at: now + 80, left: w.left - 1 })
 }
 
 /// The same when the line has the caret already and only the keyboard went back to the game. was: the button was down there.
@@ -313,43 +352,48 @@ priv fn show_price(mut a: App, mut k: Kit, move c: trade.Check, desk: win.Desk) 
 
 /// Where the window for prices opens: where the player left it, or on the other side of the item, so that both can be seen.
 priv fn put_cost(mut a: App) needs { win.Windows } {
-    let .Some(r) = a.rect else { return }
+    let (g, s) = (a.ground(), a.scale_of(.Cost))
     if a.set.price_at is .Some(p) {
-        a.cost_at = keep(r, r.x.to_f64() + p.0 * r.w.to_f64(), r.y.to_f64() + p.1 * r.h.to_f64(), app.cost.WIDE, app.cost.TALL, a.zoom)
+        a.put(.Cost, g.x.to_f64() + p.0 * g.w.to_f64(), g.y.to_f64() + p.1 * g.h.to_f64())
         return
     }
     let (mx, my) = win.cursor()
-    let wide = app.cost.WIDE.to_f64() * a.zoom
-    let x = if mx > r.x + r.w / 2 { mx.to_f64() - wide - 60.0 * a.zoom } else { mx.to_f64() + 60.0 * a.zoom }
-    a.cost_at = keep(r, x, my.to_f64() - 160.0 * a.zoom, app.cost.WIDE, app.cost.TALL, a.zoom)
-}
-
-/// The place, moved as far as the window needs to be whole inside the game.
-pub fn keep(r: win.Rect, x: f64, y: f64, wide: f32, tall: f32, zoom: f64) -> (f64, f64) {
-    let (left, top) = (r.x.to_f64(), r.y.to_f64())
-    let right = std.f64.max(left, left + r.w.to_f64() - wide.to_f64() * zoom)
-    let low = std.f64.max(top + 4.0, top + r.h.to_f64() - tall.to_f64() * zoom - 4.0)
-    (std.f64.min(std.f64.max(x, left), right), std.f64.min(std.f64.max(y, top + 4.0), low))
+    let x = if mx > g.x + g.w / 2 { mx.to_f64() - app.cost.WIDE.to_f64() * s - 60.0 * s } else { mx.to_f64() + 60.0 * s }
+    a.put(.Cost, x, my.to_f64() - 160.0 * s)
 }
 
 priv fn put_bench(mut a: App) {
-    let .Some(r) = a.rect else { return }
-    let (x, y) = match a.set.craft_at { .Some(p) => (p.0 * r.w.to_f64(), p.1 * r.h.to_f64()), .None => ((r.w.to_f64() - app.bench.WIDE.to_f64() * a.zoom) / 2.0, r.h.to_f64() * 0.12) }
-    a.bench_at = keep(r, r.x.to_f64() + x, r.y.to_f64() + y, app.bench.WIDE, app.bench.TALL, a.zoom)
+    let g = a.ground()
+    let wide = app.bench.WIDE.to_f64() * a.scale_of(.Bench)
+    let (x, y) = match a.set.craft_at { .Some(p) => (p.0 * g.w.to_f64(), p.1 * g.h.to_f64()), .None => ((g.w.to_f64() - wide) / 2.0, g.h.to_f64() * 0.12) }
+    a.put(.Bench, g.x.to_f64() + x, g.y.to_f64() + y)
 }
 
-/// Sends the open item to the adviser, and keeps its wishes for the next one of its kind.
-priv fn ask_way(mut a: App, k: Kit) needs { std.sys.Env, std.sys.Fs } {
+/// Asks for the way of the open item, and keeps its wishes for the next one of its kind.
+fn ask_way(mut a: App, k: Kit) needs { std.sys.Env, std.sys.Fs } {
     let j = a.bench.jobs[a.bench.at]
-    let .Some(it) = j.item else { return }
-    let kept: Vec<str> = [g.save() for g in j.goals]
-    if a.set.wishes.get_cloned(it.cls) != .Some(kept.clone()) {
-        a.set.wishes.insert(it.cls.clone(), kept)
-        a.set.save()
+    if j.item is .Some(it) && j.pool.is_some() {
+        let kept: Vec<str> = [g.save() for g in j.goals]
+        if a.set.wishes.get_cloned(it.cls) != .Some(kept.clone()) {
+            a.set.wishes.insert(it.cls.clone(), kept)
+            a.set.save()
+        }
     }
-    if j.goals.is_empty() || j.pool.is_none() { return }
-    let _ = k.craft.send(.Way { q: app.work.Question { job: a.bench.at, turn: j.turn, item: it.clone(), goals: j.goals.clone(), price: worths(a), stamp: match a.shop.book { .Some(b) => b.when, .None => 0.0 }, base_cost: a.set.base_ex } })
+    a.bench.divine = divine(a)
+    let next = a.bench.ask()
+    send_way(a, k, next)
 }
+
+/// Sends the item at this place of the bench to the adviser.
+priv fn send_way(a: App, k: Kit, which: Option<u64>) {
+    let .Some(i) = which else { return }
+    let j = a.bench.jobs[i]
+    let .Some(it) = j.item else { return }
+    let _ = k.craft.send(.Way { q: app.work.Question { job: j.id, turn: j.turn, item: it.clone(), goals: j.goals.clone(), price: worths(a), stamp: match a.shop.book { .Some(b) => b.when, .None => 0.0 }, base_cost: a.set.base_ex, budget: a.set.budget * divine(a) } })
+}
+
+/// What a Divine Orb costs, in Exalted Orbs.
+priv fn divine(a: App) -> f64 { match a.shop.book { .Some(b) => b.rates.get_cloned("exalted") ?? 380.0, .None => 380.0 } }
 
 /// name -> Exalted Orbs, for the adviser.
 priv fn worths(a: App) -> Map<str, f64> {
@@ -363,30 +407,35 @@ priv fn worths(a: App) -> Map<str, f64> {
 /// Tells the sheet what is known about the moment. walked: the player is in another area.
 priv fn tell_sheet(mut a: App, k: Kit, walked: bool) {
     let panel: Option<str> = if a.hud.console_open { .Some("temple") } else { match a.hud.state { .Some(s) => .Some(s.tab.clone()), .None => .None } }
-    let now = app.sheet.moment(a.code, k.place.level, panel, k.layouts, k.bonuses, k.history.now(), a.set.seen, app.sheet.held_in(k.tracker, a.set.league), a.shop, k.icons)
+    let now = app.sheet.moment(a.code, k.place.level, panel, k.layouts, k.bonuses, k.history.character(), a.set.seen, app.sheet.held_in(k.tracker, a.set.league), a.shop, k.icons)
     a.sheet.here(a.code.clone(), move now, walked, a.shop)
 }
 
 /// New prices, names of uniques or a new version of the game.
-priv fn fresh_sheet(mut a: App, k: Kit) {
+fn fresh_sheet(mut a: App, k: Kit) {
     if !a.sheet.open { return }
     a.sheet.set_foot(k.place.version ?? "", app.hud.price_note(a.shop, 0, false, k.zone))
     a.sheet.extra = app.sheet.unique_rows(a.shop)
     a.sheet.refresh(a.shop)
 }
 
+priv fn put_sheet(mut a: App) {
+    let (x, y) = app.sheet.place(a.ground(), a.set.sheet_at, a.hud.stash_open || a.hud.state.is_some(), a.scale_of(.Sheet))
+    a.put(.Sheet, x, y)
+}
+
 /// find: with what was searched the last time (Ctrl+Alt+F).
 priv fn open_sheet(mut a: App, k: Kit, find: bool) {
     if !a.sheet.open {
         tell_sheet(mut a, k, true)
-        a.sheet_at = app.sheet.place(a.rect ?? a.monitor.work, a.set.sheet_at, a.hud.stash_open || a.hud.state.is_some(), a.zoom)
+        put_sheet(mut a)
     }
     let new = !a.sheet.open
     a.sheet.show(find, a.shop)
     if new { fresh_sheet(mut a, k) }
 }
 
-priv fn do_sheet(mut a: App, move w: app.sheet.Wish, desk: win.Desk) needs { win.Windows, std.sys.Env, std.sys.Fs } {
+priv fn do_sheet(mut a: App, move w: app.sheet.Wish, mut desk: win.Desk) needs { win.Windows, std.sys.Env, std.sys.Fs } {
     match move w {
         .Nothing => ()
         .Copy { text } => { let _ = desk.set_clipboard_text(text) }
@@ -395,9 +444,22 @@ priv fn do_sheet(mut a: App, move w: app.sheet.Wish, desk: win.Desk) needs { win
             a.set.save()
         }
         .Type => {                                          // allowed, for the click or the shortcut just came to this program
-            keyboard(a.sheet_at, a.zoom)
+            keyboard(mut a, SHEET_TITLE)
         }
         .Move { phase } => drag(mut a, .Sheet, phase)
+        .Size { m } => pull_window(mut a, .Sheet, m, mut desk)
+    }
+}
+
+/// A tick in the start window.
+priv fn do_hello(mut a: App, mut k: Kit, w: app.hello.Wish, mut desk: win.Desk) needs { win.Windows, book.Steam, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    match w {
+        .Nothing => ()
+        .Count { on } => if a.set.show_crystals != on { act(mut a, mut k, .Crystals, mut desk) }
+        .Stream { on } => {                                 // one tick for both
+            if a.set.share != on { act(mut a, mut k, .Share, mut desk) }
+            if a.set.large != on { act(mut a, mut k, .Large, mut desk) }
+        }
     }
 }
 
@@ -409,13 +471,29 @@ priv fn do_bench(mut a: App, mut k: Kit, move w: app.bench.Wish, desk: win.Desk)
             a.set.craft_several = a.bench.several
             a.set.craft_more = a.bench.more
             a.set.save()
+            let next = a.bench.chosen()
+            send_way(a, k, next)
+        }
+        .Chosen => {
+            let next = a.bench.chosen()
+            send_way(a, k, next)
+        }
+        .Closed => {
+            k.picture = 0
+            let _ = k.craft.send(.Rest)
+        }
+        .Spend => {
+            a.set.budget = a.bench.budget
+            a.set.save()
+            a.bench.ask_again()
+            ask_way(mut a, k)
         }
         .Picture => {                                       // Windows' own cutting tool; what it cuts out comes back through the clipboard
             k.picture = ms() + 60000
             let _ = win.open_page("ms-screenclip:")
         }
         .Paste => read_picture(mut a, k, desk)
-        .Type => keyboard(a.bench_at, a.zoom)
+        .Type => keyboard(mut a, BENCH_TITLE)
         .BasePrice => {
             let next = [1.0f64, 5.0, 20.0, 100.0, 400.0, 2000.0]
             let now = a.set.base_ex
@@ -425,45 +503,48 @@ priv fn do_bench(mut a: App, mut k: Kit, move w: app.bench.Wish, desk: win.Desk)
             a.bench.ask_again()
             ask_way(mut a, k)
         }
-        .Copy { text } => { let _ = desk.set_clipboard_text(text); k.hush = ms() + 6000 }
+        .Copy { text } => { let _ = desk.set_clipboard_text(text) }
         .Named { base } => {
-            let found = base_named(k.facts, base)
-            let .Some(b) = found else { a.bench.tell("I don't know a base with that name.", true); return }
-            let cls = match k.facts.class_of(b) { .Some(c) => c.to_owned(), .None => "" }
-            take_item(mut a, mut k, items.Item { cls, rarity: "Normal", name: b.clone(), base: b, level: 82 })
+            let cls = match k.facts.class_of(base) { .Some(c) => c.to_owned(), .None => return }
+            take_item(mut a, mut k, items.Item { cls, rarity: "Normal", name: base.clone(), base: base.clone(), level: 82 }, .None)
         }
     }
 }
 
-/// A base by its name, or by words of it.
-pub fn base_named(facts: items.Facts, name: str) -> Option<str> {
-    let words = std.text.ascii_lower_str(name).split(" ")
-    let best: Option<str> = .None
-    for b in facts.affixes.bases.keys_view() {
-        let low = std.text.ascii_lower_str(b)
-        if low == std.text.ascii_lower_str(name) { return .Some(b.clone()) }
-        if (words.all { w => low.contains(w) }) && best.is_none() { best = .Some(b.clone()) }
-    }
-    best
-}
-
-priv fn take_item(mut a: App, mut k: Kit, it: items.Item) needs { win.Windows, std.sys.Env, std.sys.Fs } {
+/// An item for the adviser. spot: where it lies on the screen.
+priv fn take_item(mut a: App, mut k: Kit, it: items.Item, move spot: Option<app.frame.Spot>) needs { win.Windows, std.sys.Env, std.sys.Fs } {
     if !a.bench.open { put_bench(mut a) }
+    a.side.heard.came = true
     let kept: Vec<items.Goal> = []
     for text in a.set.wishes.get_cloned(it.cls) ?? [] { if (try items.Goal.from_saved(text)) is .Ok(g) { kept.push(move g) } }
-    let _ = a.bench.take(it, k.facts, move kept, worths(a))
-    // where it lies on the screen, for the frame around it
-    let spot: Option<app.frame.Spot> = match a.rect {
-        .Some(r) if a.set.craft_frame => match app.watch.shot(mut k.screen, r.x, r.y, r.w, r.h) {
-            .Some(p) => app.frame.place_of(p.picture(), r, it.base, win.cursor(), k.facts, a.hud.state, k.layouts)
-            .None => .None
-        }
-        _ => .None
-    }
-    let at = a.bench.at
-    let wished = !a.bench.jobs[at].goals.is_empty()
-    a.bench.jobs[at].frame.put(move spot, a.set.craft_frame, .None, wished)
+    let left: Vec<bool> = []
+    if spot.is_some() { for j in a.bench.jobs { left.push(!j.frame.in_place(a.rect, { r => app.watch.shot(mut k.screen, r.x, r.y, r.w, r.h) })) } }
+    let _ = a.bench.take(it, k.facts, move kept, worths(a), move spot, move left, a.set.craft_frame)
     ask_way(mut a, k)
+}
+
+/// Where the item under the mouse lies, when that is certain.
+priv fn spot_of(a: App, mut k: Kit, base: str) -> Option<app.frame.Spot> needs { win.Windows } {
+    let .Some(r) = a.rect else { return .None }
+    let .Some(p) = app.watch.shot(mut k.screen, r.x, r.y, r.w, r.h) else { return .None }
+    app.frame.place_of(p.picture(), r, base, win.cursor(), k.facts, a.hud.state, k.layouts)
+}
+
+/// Looks whether the player used something on an item of the bench, and has the game copy it once more.
+priv fn mind_clicks(mut a: App, mut k: Kit, known: bool, may: bool) needs { win.Windows } {
+    let over = if known && a.bench.open { app.follow.under(a.bench, win.cursor(), a.rect) } else { Option<u64>.None }
+    let keys = win.held([0x10]) || win.held([0x11]) || win.held([0x12])
+    if k.follow.watch(a.set.craft_follow && known && a.bench.open && may, over, win.held([0x01]), keys, ms()) { let _ = win.copy_item(true) }
+}
+
+/// The item was copied by itself after a click.
+priv fn followed(mut a: App, mut k: Kit, text: str) needs { win.Windows, std.sys.Env, std.sys.Fs } {
+    let .Some(it) = items.parse(text, k.facts) else { return }          // often the clipboard is emptied first, and the text comes a moment later
+    let .Some(at) = k.follow.news(it, a.bench) else { return }
+    a.bench.at = at
+    a.bench.all = false
+    let spot = a.bench.jobs[at].frame.spot.clone()
+    take_item(mut a, mut k, it, move spot)
 }
 
 /// Something was copied while the game is in front: with Ctrl+C for its price, with Alt+C or Ctrl+Alt+C, which
@@ -474,7 +555,12 @@ priv fn copied(mut a: App, mut k: Kit, desk: win.Desk) needs { win.Windows, std.
         read_picture(mut a, k, desk)
         return
     }
-    if a.rect.is_none() { return }
+    if a.rect.is_none() || win.game_rect().is_none() { return }          // what is copied elsewhere is none of its business
+    if k.follow.expects(ms()) {
+        followed(mut a, mut k, desk.clipboard_text())
+        return
+    }
+    if asked(a, k).who() == .Others { return }
     taken(mut a, mut k, desk.clipboard_text(), desk)
 }
 
@@ -486,36 +572,69 @@ priv fn read_picture(mut a: App, k: Kit, desk: win.Desk) needs { win.Windows } {
     } else { a.bench.tell("That is not a picture I can open.", true) }
 }
 
+/// The adviser takes pictures that are dropped onto it: each new window of it has to be told.
+priv fn mind_drops(a: App, mut k: Kit) needs { win.Windows } {
+    let hwnd = if a.bench.open { win.window_named(BENCH_TITLE) } else { 0 }
+    if hwnd != 0 && hwnd != k.dropped { win.take_files(hwnd) }
+    k.dropped = hwnd
+}
+
+/// Files were dropped onto it: the first one is the picture of an item the player would like.
+priv fn dropped(mut a: App, mut k: Kit, files: Vec<str>) needs { std.sys.Fs } {
+    if files.is_empty() || !a.bench.open { return }
+    if app.work.open_picture((std.sys.Fs.read(files[0]) catch { _ => [] }).view_of()) is .Some(p) {
+        a.bench.tell("Reading the picture …")
+        let _ = k.craft.send(.Picture { p })
+    } else { a.bench.tell("That is not a picture I can open.", true) }
+}
+
 /// Has the game copy the item under the mouse, also when the player typed in one of our windows just before: then the game
 /// gets the keyboard first, and the keys follow in a moment (`k.press`).
 priv fn copy_item(mut k: Kit) needs { win.Windows } {
     if win.to_game() { k.press = ms() + 120 } else { let _ = win.copy_item() }
 }
 
+/// The keys that waited for the game. Whether it came is looked at once more when they are pressed.
+priv fn press_late(mut k: Kit, now: u64) needs { win.Desktop } {
+    if k.press == 0 || now < k.press { return }
+    k.press = 0
+    let _ = win.copy_item()
+}
+
 /// Whether the keys are down that other price apps listen to (E with Ctrl or Alt). None of them is ours.
 priv fn others_ask() -> bool needs { win.Windows } { win.held([0x12, 0x45]) || win.held([0x11, 0x45]) }
 
-priv fn taken(mut a: App, mut k: Kit, text: str, desk: win.Desk) needs { win.Windows, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+/// What is known about the copy that just came.
+priv fn asked(a: App, k: Kit) -> app.copies.Asked needs { win.Windows } {
     let now = ms()
-    let on = a.set.prices                                   // off: another app does it, and may copy with Ctrl+Alt+C itself; only our own Alt+C counts
-    let ours = k.crafted > 0 && now - k.crafted < 1200
-    if !ours && (k.others > 0 && now - k.others < 700 || others_ask()) { return }      // another price app copied it, for its own window
-    let advice = ours || on && win.held([0x11, 0x12])
-    let may = may_craft(a.code, k.friendly, k.areas)
-    if !(advice && may || on && a.set.ask_prices) { return }
+    app.copies.Asked {
+        ours: k.crafted > 0 && now - k.crafted < 1400, both: k.tapped > 0 && now - k.tapped < 500 || win.held([0x11, 0x12])
+        others: k.others > 0 && now - k.others < 700 || others_ask()
+        may: may_craft(a.code, k.friendly, k.areas), prices: a.set.prices, ask: a.set.ask_prices
+    }
+}
+
+priv fn taken(mut a: App, mut k: Kit, text: str, desk: win.Desk) needs { win.Windows, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let who = asked(a, k).what(text)
+    if who == .Others { return }
     let .Some(it) = items.parse(text, k.facts) else { return }
-    if may && (advice || text.contains("\n{ ")) {
-        take_item(mut a, mut k, it)
+    if who == .Advice {
+        a.side.heard.text = text.clone()
+        let spot = spot_of(a, mut k, it.base)
+        take_item(mut a, mut k, it, move spot)
         return
     }
     if k.asker.check(it, text, { n => a.shop.worth(n).is_some() }) is .Some(c) { show_price(mut a, mut k, c, desk) }
+    else if a.cost.open { a.cost.tell("I can't find a price for that one.", true) }
 }
 
-priv fn hit(mut a: App, mut k: Kit, what: str, mut desk: win.Desk) needs { win.Windows, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+fn hit(mut a: App, mut k: Kit, what: str, mut desk: win.Desk) needs { win.Windows, std.sys.Env, std.sys.Fs, std.sys.Clock } {
     if !a.set.prices && what == "prices" { return }
+    asked_for(mut a, what)
     match what {
         "craft" => {
             k.crafted = ms()
+            a.wanted = .None                                // the game needs the keyboard now
             copy_item(mut k)
         }
         "prices" => {
@@ -526,7 +645,10 @@ priv fn hit(mut a: App, mut k: Kit, what: str, mut desk: win.Desk) needs { win.W
             }
         }
         "adviser" => {
-            if a.bench.open { a.bench.open = false } else if may_craft(a.code, k.friendly, k.areas) {
+            if a.bench.open {
+                let w = a.bench.on(.Close)
+                do_bench(mut a, mut k, move w, desk)
+            } else if may_craft(a.code, k.friendly, k.areas) {
                 put_bench(mut a)
                 a.bench.open = true
                 a.bench.ask_again()
@@ -536,108 +658,38 @@ priv fn hit(mut a: App, mut k: Kit, what: str, mut desk: win.Desk) needs { win.W
         "labels" => {
             a.set.labels = !a.set.labels
             chosen(mut a, k)
-            menu(a, mut desk)
+            menu(mut a, mut desk)
         }
-        "tracker" => {
-            a.track.open = !a.track.open
-            if a.track.open { redraw(mut a, k) }
+        "tracker" => if a.track.open { let _ = win.raise(win.window_named(TRACKER_TITLE)) } else {
+            put_tracker(mut a)
+            a.track.open = true
+            a.track_new = win.game_rect().is_some()
+            redraw(mut a, k)
         }
         "sheet" => if a.sheet.open { let _ = a.sheet.on(.Close, a.shop) } else if a.set.sheet { open_sheet(mut a, k, false) }
         "find" => if a.set.sheet { open_sheet(mut a, k, true) }
-        "missing" => a.hud.show_missing(k.bonuses, k.history.now())
+        "missing" => a.hud.show_missing(k.bonuses, k.history.character())
         "planner" => { let more = k.planner.keep.open_planner(ms()); k.tasks.append_move(more) }
-        "refresh" => { let more = k.planner.keep.refresh(ms()); k.tasks.append_move(more) }
-        "unit" => {
-            let at = trade.UNITS.find_index { u => u == a.set.unit } ?? 0
-            set_unit(mut a, trade.UNITS[(at + 1) % 3])
-            menu(a, mut desk)
-        }
-        _ => ()
-    }
-}
-
-priv fn set_unit(mut a: App, unit: str) needs { std.sys.Env, std.sys.Fs } {
-    a.set.unit = unit.clone()
-    a.shop.unit = unit.clone()
-    a.sheet.refresh(a.shop)
-    a.set.save()
-}
-
-priv fn menu(a: App, mut desk: win.Desk) {
-    let m = win.Menu.new()
-    let names = ["Divine", "Exalted", "Chaos"]
-    for i in 0..3u64 { m.choice(MENU_UNIT + i.to_u32(), "Show in ${names[i]} Orbs", a.set.unit == trade.UNITS[i]) }
-    m.line()
-    m.add(MENU_ADVISER, "Crafting adviser\tCtrl+Alt+A")
-    m.tick(MENU_FRAME, "Frame on the item I craft", a.set.craft_frame)
-    m.line()
-    m.tick(MENU_USE_PRICES, "Show item prices (turn it off if you use another price app)", a.set.prices)
-    if a.set.prices {
-        m.add(MENU_PRICES, "Prices and my items\tCtrl+Alt+P")
-        m.tick(MENU_COPIED, "Prices of what I copy with Ctrl+C", a.set.ask_prices)
-    }
-    m.line()
-    m.tick(MENU_LABELS, "Worth on the slots\tCtrl+Alt+H", a.set.labels)
-    m.tick(MENU_LABELS + 1, "Worth of all tabs beside the stash", a.set.overall)
-    m.tick(MENU_LABELS + 2, "Remember what is in my tabs", a.set.track)
-    m.tick(MENU_LABELS + 3, "Items I don't own in the stash", a.set.missing)
-    m.tick(MENU_LABELS + 4, "Missing bonuses on the campaign map", a.set.map)
-    m.tick(MENU_LABELS + 5, "Temple runs beside the minimap", a.set.show_crystals)
-    m.tick(MENU_LABELS + 6, "Temple proposals", a.set.temple)
-    m.add(MENU_TRACKER, "Stash tracker\tCtrl+Alt+S")
-    m.add(MENU_TRACKER + 1, "What am I missing\tCtrl+Alt+M")
-    m.add(MENU_TRACKER + 2, "Temple planner\tCtrl+Alt+T")
-    m.line()
-    m.tick(MENU_SHEET, "Use the cheat sheet", a.set.sheet)
-    if a.set.sheet {
-        m.add(MENU_SHEET + 1, "Open the cheat sheet\tCtrl+Alt+G")
-        m.add(MENU_SHEET + 2, "Search it\tCtrl+Alt+F")
-    }
-    m.line()
-    m.add(MENU_QUIT, "Quit")
-    desk.set_menu(move m)
-}
-
-priv fn picked(mut a: App, mut k: Kit, id: u32, mut desk: win.Desk) needs { win.Windows, std.sys.Env, std.sys.Fs, std.sys.Clock } {
-    match id {
-        1 => hit(mut a, mut k, "adviser", mut desk)
-        2 => hit(mut a, mut k, "prices", mut desk)
-        4 => { a.set.ask_prices = !a.set.ask_prices; a.set.save() }
-        10 | 11 | 12 => set_unit(mut a, trade.UNITS[(id - MENU_UNIT).to_u64()])
-        5 => { a.set.craft_frame = !a.set.craft_frame; a.set.save() }
-        6 => {
-            a.set.prices = !a.set.prices
-            a.set.save()
-            desk.keys.with_prices(a.set.prices)
-            if !a.set.prices { a.cost.open = false }
-        }
-        20 => { a.set.labels = !a.set.labels; chosen(mut a, k) }
-        21 => { a.set.overall = !a.set.overall; chosen(mut a, k) }
-        22 => { a.set.track = !a.set.track; chosen(mut a, k) }
-        23 => { a.set.missing = !a.set.missing; chosen(mut a, k) }
-        24 => { a.set.map = !a.set.map; chosen(mut a, k); let _ = k.look.send(.Campaign { on: a.set.map }) }
-        25 => { a.set.show_crystals = !a.set.show_crystals; chosen(mut a, k) }
-        26 => {
-            a.set.temple = !a.set.temple
-            chosen(mut a, k)
-            let more = k.planner.keep.want(a.set.temple)
+        "refresh" => {
+            if a.hud.console_open && a.set.temple { a.hud.vaults = []; a.hud.draw_vaults(a.shop) }
+            let more = k.planner.keep.refresh(ms())
             k.tasks.append_move(more)
         }
-        30 => hit(mut a, mut k, "tracker", mut desk)
-        31 => hit(mut a, mut k, "missing", mut desk)
-        32 => hit(mut a, mut k, "planner", mut desk)
-        40 => {
-            a.set.sheet = !a.set.sheet
-            a.set.save()
-            desk.keys.with_sheet(a.set.sheet)
-            if !a.set.sheet { let _ = a.sheet.on(.Close, a.shop) }
+        "unit" => {
+            let at = trade.UNITS.find_index { u => u == a.set.unit } ?? 0
+            set_unit(mut a, k, trade.UNITS[(at + 1) % 3])
+            menu(mut a, mut desk)
         }
-        41 => hit(mut a, mut k, "sheet", mut desk)
-        42 => hit(mut a, mut k, "find", mut desk)
-        99 => a.quit = true
         _ => ()
     }
-    menu(a, mut desk)
+}
+
+/// Everything that says a price says it in this unit from now on.
+fn set_unit(mut a: App, k: Kit, unit: str) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    a.set.unit = unit.clone()
+    a.shop.unit = unit.clone()
+    a.set.save()
+    fresh_prices(mut a, k)
 }
 
 /// What the windows on the game have to know besides.
@@ -646,31 +698,36 @@ priv fn known(a: App, k: Kit) -> app.hud.Known { app.hud.Known { layouts: k.layo
 /// Something new on the screen of the game.
 priv fn saw(mut a: App, mut k: Kit, move n: app.watch.Seen, mut jobs: Vec<temple.Task>) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, win.Windows } {
     match move n {
-        .Bag { on } => a.hud.on_bag(on)
+        .Bag { on } => {
+            a.looks.bag = on
+            let _ = mind_bag(mut a, win.cursor())
+        }
+        .Say { text } => app.log.say(k.folder, text)
         .News { n: news } => {
+            let had = a.hud.choice.crystals
             if news is .ConsoleOpen { on } { jobs.append_move(k.planner.keep.on_console_open(on, ms())) }
             let stash = news is .Stash
             let opened = news is .StashOpen { on: true }
             let about = stash || news is .ConsoleOpen { .. }
-            let save = a.hud.hear(news, app.hud.Known { layouts: k.layouts.view_of(), shop: a.shop, tracker: k.tracker, about: k.about, zone: k.zone }, k.table, k.bonuses, k.history.now())
+            let save = a.hud.hear(news, app.hud.Known { layouts: k.layouts.view_of(), shop: a.shop, tracker: k.tracker, about: k.about, zone: k.zone }, k.table, k.bonuses, k.history.character())
+            if crystals_line(news is .Crystals { .. }, had, a.hud.choice.crystals) is .Some(line) { note(k, line) }
             if save {
                 a.set.learn(a.hud.choice)
                 a.set.save()
             }
             if stash {
-                let stored = k.keeper.track(a.hud.state, a.hud.choice, mut k.tracker, std.perf.now_ns().to_f64() / 1.0e9) catch { std.sys.IoError { .. } => false }
-                if stored { redraw(mut a, k) }
+                if keep_tab(a, mut k) { redraw(mut a, k) }
                 follow(mut a, k)
             }
             if about && a.sheet.open { tell_sheet(mut a, k, false) }
-            if opened && a.sheet.open && a.set.sheet_at.is_none() && a.rect is .Some(r) { a.sheet_at = app.sheet.place(r, .None, true, a.zoom) }      // it would lie on the stash
+            if opened && a.sheet.open && a.set.sheet_at.is_none() && a.rect.is_some() { put_sheet(mut a) }      // it would lie on the stash
             if move news is .Console { picture, .. } { jobs.append_move(k.planner.console(move picture, ms())) }
         }
     }
 }
 
 /// The stash or its worth changed.
-priv fn redraw(mut a: App, k: Kit) needs { std.sys.Clock } {
+fn redraw(mut a: App, k: Kit) needs { std.sys.Clock } {
     a.hud.draw_stash(app.hud.Known { layouts: k.layouts.view_of(), shop: a.shop, tracker: k.tracker, about: k.about, zone: k.zone })
     if a.track.open { a.track.show_now(k.tracker, a.set.league, a.set.unit, a.shop.now, k.layouts) }
 }
@@ -682,7 +739,7 @@ priv fn follow(mut a: App, k: Kit) -> bool needs { win.Windows } {
 }
 
 /// The settings changed: what sits on the game follows them.
-priv fn chosen(mut a: App, k: Kit) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+fn chosen(mut a: App, k: Kit) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
     a.hud.choice = a.set.choice()
     a.set.save()
     a.hud.draw_crystals()
@@ -693,7 +750,7 @@ priv fn do_tracker(mut a: App, mut k: Kit, move w: app.tracker.Wish) needs { std
     match move w {
         .Nothing => return
         .Again => ()
-        .Unit { unit } => set_unit(mut a, unit)
+        .Unit { unit } => set_unit(mut a, k, unit)
         .NewSession => k.tracker.new_session(a.set.league) catch { std.sys.IoError { .. } => () }
         .Clear => k.tracker.clear(a.set.league) catch { std.sys.IoError { .. } => () }
     }
@@ -708,7 +765,8 @@ priv fn frames(mut a: App, mut k: Kit) -> bool needs { win.Windows } {
     let list: Vec<app.frame.Drawn> = []
     for i in 0..a.bench.jobs.len() {
         let bright = a.bench.all || i == a.bench.at
-        if a.bench.jobs[i].frame.watch(mouse, bright, a.rect, now, { r => app.watch.shot(mut k.screen, r.x, r.y, r.w, r.h) }) { news = true }
+        let open = match a.bench.jobs[i].frame.spot { .Some(s) => if s.in_bag() { a.hud.bag } else { a.hud.stash_open }, .None => false }
+        if a.bench.jobs[i].frame.watch(mouse, bright, open, a.rect, now, { r => app.watch.shot(mut k.screen, r.x, r.y, r.w, r.h) }) { news = true }
         if a.bench.open { a.bench.jobs[i].frame.add(mut list) }
     }
     let had = a.hud.items.is_some()
@@ -717,31 +775,15 @@ priv fn frames(mut a: App, mut k: Kit) -> bool needs { win.Windows } {
 }
 
 /// An answer of a worker.
-priv fn got(mut a: App, mut k: Kit, move g: app.work.Got) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+priv fn got(mut a: App, mut k: Kit, move g: app.work.Got, mut desk: win.Desk) needs { win.Windows, std.sys.Env, std.sys.Fs, std.sys.Clock } {
     match move g {
-        .Leagues { names } => {
-            if a.set.league.is_empty() && !names.is_empty() {
-                a.set.league = names[0].clone()
-                a.set.save()
-                ask_book(a, mut k)
-            }
-        }
-        .Book { book: fresh } => {
-            k.fetching = false
-            if move fresh is .Some(b) && b.league == a.set.league {
-                trade.save(b, "${k.folder}/prices.json") catch { std.sys.IoError { .. } => () }
-                k.tracker.set_book(b.league, b.divine, book.Rates { exalted: b.rates.get_cloned("exalted") ?? 380.0, chaos: b.rates.get_cloned("chaos") ?? 15.0 })
-                a.shop.book = .Some(move b)
-                redraw(mut a, k)
-                fresh_sheet(mut a, k)
-            }
-        }
-        .Uniques { prices, facts } => {
-            if !prices.is_empty() { a.shop.uniques = prices }
-            if !facts.is_empty() { a.shop.unique_facts = facts }
-            fresh_sheet(mut a, k)
-        }
+        .Leagues { names } => { got_leagues(mut a, mut k, names); menu(mut a, mut desk) }
+        .Book { book: fresh } => got_book(mut a, mut k, move fresh)
+        .Uniques { league, prices, facts } => got_uniques(mut a, mut k, league, prices, facts)
+        .Version { found, wrong, loud } => got_version(mut a, mut k, move found, wrong, loud, mut desk)
+        .Updated { ready, wrong } => got_update(mut a, mut k, ready, wrong, mut desk)
         .Offers { turn, check, note } => {
+            if turn >= app.side.ASKED { a.side.out.push(.Priced { ask: turn - app.side.ASKED, check, note }); return }
             let c = check.clone()
             if a.cost.answer(turn, move check, note) && note.is_empty() && c.kind != "exchange" && c.total >= 0 { a.shop.shelf.note(c, c.worth()) catch { std.sys.IoError { .. } => () } }
         }
@@ -749,10 +791,10 @@ priv fn got(mut a: App, mut k: Kit, move g: app.work.Got) needs { std.sys.Env, s
         .Picture { lines } => liked(mut a, k, lines)
         .Plan { job, turn, plan, last } => {
             a.bench.answer(job, turn, move plan, last)
-            if job < a.bench.jobs.len() {
-                let f = std.mem.replace(mut a.bench.jobs[job].frame, app.frame.Frame.new())
-                f.tell(a.bench.jobs[job].shown(), !a.bench.jobs[job].goals.is_empty())
-                a.bench.jobs[job].frame = move f
+            a.side.heard.plan = ""
+            if last && a.bench.open {                       // closed meanwhile, or the player is in a map: nothing more is worked out
+                let next = a.bench.next()
+                send_way(a, k, next)
             }
         }
     }
@@ -761,21 +803,27 @@ priv fn got(mut a: App, mut k: Kit, move g: app.work.Got) needs { std.sys.Env, s
 /// What a picture of an item shows becomes the wishes; weak modifiers are left out, but at hand.
 priv fn liked(mut a: App, k: Kit, lines: [str]) needs { std.sys.Env, std.sys.Fs } {
     if !may_craft(a.code, k.friendly, k.areas) { return }          // the player has gone to a map meanwhile
+    if !a.bench.open {
+        put_bench(mut a)
+        a.bench.open = true
+    }
     if lines.is_empty() { a.bench.tell("I found no text in that picture.", true); return }
     let base = items.class_in(lines, k.facts)
     let cls = match base { .Some(b) => match k.facts.class_of(b) { .Some(c) => c.to_owned(), .None => "" }, .None => "" }
-    let at = a.bench.at
-    let same = match a.bench.jobs[at].item { .Some(it) => a.bench.jobs[at].pool.is_some() && (cls.is_empty() || cls == it.cls), .None => false }
-    if !same {                                              // the picture shows another kind of item than the one at hand
-        let other = match base { .Some(b) => Option.Some(b.clone()), .None => items.kind_of(lines, k.facts) }
-        let .Some(b) = other else { a.bench.tell("I found nothing in the picture that can be on an item. Draw the box around the modifiers.", true); return }
+    let j = a.bench.jobs[a.bench.at]
+    let other: Option<items.Item> = .None                   // the picture shows another kind of item than the one at hand
+    if j.pool.is_none() || !cls.is_empty() && (match j.item { .Some(it) => it.cls != cls, .None => true }) {
+        let shown = match base { .Some(b) => Option.Some(b.clone()), .None => items.kind_of(lines, k.facts) }
+        let .Some(b) = shown else { a.bench.tell("I found nothing in the picture that can be on an item. Draw the box around the modifiers.", true); return }
         let c = match k.facts.class_of(b) { .Some(x) => x.to_owned(), .None => "" }
-        let _ = a.bench.take(items.Item { cls: c, rarity: "Normal", name: b.clone(), base: b, level: 82 }, k.facts, [], worths(a))
+        other = .Some(items.Item { cls: c, rarity: "Normal", name: b.clone(), base: b, level: 82 })
     }
-    let (.Some(it), .Some(pool)) = (a.bench.jobs[a.bench.at].item.clone(), a.bench.jobs[a.bench.at].pool.clone()) else { return }
+    let .Some(it) = (if other.is_some() { other.clone() } else { j.item.clone() }) else { return }
+    let .Some(pool) = (if other.is_some() { match (try items.Pool.new(k.facts, it.base)) { .Ok(p) => Option<items.Pool>.Some(move p), .Err(_) => Option<items.Pool>.None } } else { j.pool.clone() }) else { return }
     let own: Vec<str> = [items.key(t) for t in k.facts.craft.implicits.get_cloned(it.base) ?? []]
     let (found, lost) = items.goals_from_lines(lines, pool, own)
     if found.is_empty() { a.bench.tell("I found nothing in the picture that can be on this base.", true); return }
+    if other.is_some() { a.bench.model(it, pool) }
     let many = found.len()
     let (goals, spare) = items.main_ones(move found, pool)
     let some_left = !spare.is_empty()
@@ -807,28 +855,18 @@ priv fn need_drawings(a: App, mut k: Kit) {
 }
 
 priv fn drag(mut a: App, which: Win, phase: Phase) needs { win.Windows, std.sys.Env, std.sys.Fs } {
-    let here = win.cursor()
-    if phase is .Down {
-        a.moving = .Some(Moving { win: which, mouse: here, from_: match which { .Cost => a.cost_at, .Tracker => a.track_at, .Sheet => a.sheet_at, _ => a.bench_at } })
-        return
-    }
-    let .Some(m) = a.moving else { return }
-    let at = (m.from_.0 + (here.0 - m.mouse.0).to_f64(), m.from_.1 + (here.1 - m.mouse.1).to_f64())
-    match which { .Cost => a.cost_at = at, .Tracker => a.track_at = at, .Sheet => a.sheet_at = at, _ => a.bench_at = at }
-    if phase is .Up {
-        a.moving = .None
-        if which is .Tracker { return }
-        let .Some(r) = a.rect else { return }
-        let part = ((at.0 - r.x.to_f64()) / r.w.to_f64(), (at.1 - r.y.to_f64()) / r.h.to_f64())
-        match which { .Cost => a.set.price_at = .Some(part), .Sheet => a.set.sheet_at = .Some(part), _ => a.set.craft_at = .Some(part) }
+    if a.move_by(which, phase, win.cursor()) && which != Win.Tracker {
+        remember(mut a, which)
         a.set.save()
     }
 }
 
 /// How long the windows can do without a turn, in milliseconds. 0: one of them moves or has work.
-priv fn calm(mut r: ui.app.Runner<Win, Msg>, longest: u32) -> u32 {
+priv fn calm(mut r: ui.app.Runner<Win, Msg>, longest: u32, more: [Win]) -> u32 {
     let best = longest
-    for id in [Win.Cost, .Bench, .Temple, .TempleBar, .Tracker, .Sheet, .Stash, .Bar, .Stashes, .Aside, .Map, .Items] {
+    let all: Vec<Win> = [Win.Cost, .Bench, .Temple, .TempleBar, .Tracker, .Sheet, .Stash, .Bar, .Stashes, .Aside, .Map, .Items, .Hello]
+    for w in more { all.push(w) }
+    for id in all {
         let .Some(at) = r.find_slot(id) else { continue }
         if r.take_slot(at) is .Some(w) {
             if w.session.has_work() || w.session.scene.wants_frame_now() { best = 0 }
@@ -844,20 +882,59 @@ priv fn calm(mut r: ui.app.Runner<Win, Msg>, longest: u32) -> u32 {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, trade.WinHttp, app.work.Nobody, temple.Web, book.Registry, book.SteamInRegistry, win.Windows, ui.WindowHost } {
+    provide { std.sys.Host, std.tasks.PoolTasks, trade.WinHttp, app.work.Nobody, trade.Programs.Windows, temple.Web, book.Registry, book.SteamInRegistry, win.Windows, ui.WindowHost } {
         win.start()
-        let args = std.os.args()
-        let data = if args.is_empty() { "../data" } else { args[0].clone() }
-        try { run(data, .None)?; 0 } catch { _ => 1 }
+        let (data, home) = match app.start.first(std.os.args()) { .Ok(at) => at, .Err(code) => return code }
+        let cleaning = std.sys.Thread.spawn(app.start.Cleaner { home: home.clone() }, std.sys.Thread.Options {}, { move c => app.start.clean(move c) })
+        let code: u8 = try { run(data, .None)?; 0 } catch {
+            std.sys.IoError { path, kind } => { app.start.sorry(app.start.path_says(path, kind), home); 1 },
+            win.Failed { code } => { app.start.sorry("Windows error $code", home); 1 },
+            _ => { app.start.sorry(app.start.wrong(data) ?? "its data cannot be read", home); 1 },
+        }
+        match move cleaning { .Ok(t) => std.sys.Thread.join(move t), .Err(_) => () }
+        code
     }
 }
 
 /// Something to play through without the game: a copied item, and what is typed into the adviser (nothing: its price).
 pub struct Trial { pub text: str, pub wish: Option<str> = .None, pub picture: Option<win.Picture> = .None, pub done: bool = false, pub until: u64 = 0 }
 
-pub fn run(data: str, move trial: Option<Trial>) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.sys.Dns, trade.Net, trade.WinHttp, temple.Web, book.Steam, win.Windows, ui.WindowHost } fails { win.Failed, eyes.BadData, book.Unreadable, std.sys.IoError, std.compress.gzip.Error, std.json.Bad } {
-    let set = app.settings.load()
-    let folder = app.settings.folders().0
+pub fn run(data: str, move trial: Option<Trial>) needs { std.sys.Env, std.sys.Process, trade.Programs, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.sys.Dns, trade.Net, trade.WinHttp, temple.Web, book.Steam, win.Windows, ui.WindowHost } fails { win.Failed, eyes.BadData, book.Unreadable, std.sys.IoError, std.compress.gzip.Error, std.json.Bad } { run_with(data, move trial, .None)? }
+
+/// The same with windows that another package adds. side: see `app.side`.
+pub fn run_with(data: str, move trial: Option<Trial>, move side: Option<app.side.Side>) needs { std.sys.Env, std.sys.Process, trade.Programs, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.sys.Dns, trade.Net, trade.WinHttp, temple.Web, book.Steam, win.Windows, ui.WindowHost } fails { win.Failed, eyes.BadData, book.Unreadable, std.sys.IoError, std.compress.gzip.Error, std.json.Bad } {
+    let alone = trial.is_some()                             // a trial neither sees the one that runs nor is seen by it
+    let (folder, python) = app.settings.folders()
+    let lock: Option<win.Lock> = if alone { .None } else {
+        std.sys.Fs.make_dir_all(folder) catch { std.sys.IoError { .. } => () }
+        app.second.enter(folder, python, version_of(data))
+    }
+    if !alone && lock.is_none() {                           // one runs already, and shows itself
+        if move lock is .Some(l) { l.release() }
+        if move side is .Some(s) { s.close() }
+        return
+    }
+    let done = play(data, move trial, side) catch { e => {
+        if move side is .Some(s) { s.close() }
+        if move lock is .Some(l) { l.release() }
+        fail e
+    } }
+    let Ending { again, net } = move done
+    if move side is .Some(s) { s.close() }
+    if move lock is .Some(l) { l.release() }
+    if again { let _ = trade.restart(app.start.home_of(data)) }             // the newer version
+    if move net is .Some(t) { app.work.leave(move t) }
+}
+
+/// How a play ended. again: a newer version waits to be started; net: the worker that asks the internet, which may still
+/// be at it.
+priv linear struct Ending { again: bool, net: Option<std.sys.Thread<()>> }
+
+fn version_of(data: str) -> str needs { std.sys.Fs } { trade.version(app.start.home_of(data)) catch { _ => "" } }
+
+priv fn play(data: str, move trial: Option<Trial>, side: Option<app.side.Side>) -> Ending needs { std.sys.Env, trade.Programs, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.sys.Dns, trade.Net, trade.WinHttp, temple.Web, book.Steam, win.Windows, ui.WindowHost } fails { win.Failed, eyes.BadData, book.Unreadable, std.sys.IoError, std.compress.gzip.Error, std.json.Bad } {
+    let (folder, python) = app.settings.folders()
+    let set = app.takeover.once(folder, python)
     let facts = items.load_facts(data)?
     let areas: Set<str> = Set.new()
     let sheet = book.Sheet.new(data, set.marks.clone())?
@@ -874,98 +951,116 @@ pub fn run(data: str, move trial: Option<Trial>) needs { std.sys.Env, std.sys.Fs
     let orders = std.sync.Channel.unbounded<app.watch.Order>()
     let seen = std.sync.Channel.unbounded<app.watch.Seen>()
     let asker = trade.Asker.new(facts)
-    let home = "$data/.."                              // where the solver's page is
+    let home = app.start.home_of(data)                 // where the solver's page is
     let k = Kit {
         facts, asker, friendly: sheet.facts.friendly.clone(), areas, icons: app.icons.Icons.open(data), asks: asks.sink(), craft: questions.sink(), look: orders.sink(), planner: app.planner.Planner.new(home, folder, true), tasks: [], beacons: false, layouts, tracker, table, bonuses, about, history: book.History.new(), keeper: app.hud.Keeper.new(), screen: win.Screen.open(set.share), zone: app.tracker.zone(today()), place: book.Place.new(), folder: folder.clone()
-        crafted: 0, others: 0, press: 0, soon: .None, hush: 0, picture: 0, fetching: false, offered: Set.new()
+        crafted: 0, others: 0, press: 0, soon: .None, said: "\n", hush: 0, picture: 0, dropped: 0, tapped: 0, follow: app.follow.Follow {}, offered: Set.new(), asking: app.asking.Asking.new(), home: home.clone(), newer: .None, restart: false
     }
     let shop = app.shop.Shop { shelf: trade.Shelf.new("$folder/items.json"), book: trade.load("$folder/prices.json", set.league), unit: set.unit.clone(), now: today() }
     let a = App.new(move shop, move set, move sheet)
     a.bench.several = a.set.craft_several
     a.bench.more = a.set.craft_more
+    a.bench.budget = a.set.budget
+    a.bench.follows = a.set.craft_follow
+    a.bench.bases = [b.clone() for b in k.facts.affixes.bases.keys_view()]
     let net = std.sys.Thread.spawn(app.work.Net.new(move asks, results.sink(), desk.bell()), std.sys.Thread.Options {}, { move n => app.work.net(move n) })
     let crafts = std.sys.Thread.spawn(app.work.Craft.new(move questions, results.sink(), desk.bell(), data), std.sys.Thread.Options {}, { move c => app.work.crafting(move c) })
     let eyes_ = std.sys.Thread.spawn(app.watch.Watch.new(move orders, seen.sink(), desk.bell(), data, a.set.share), std.sys.Thread.Options {}, { move w => app.watch.watch(move w) })
     desk.keys.with_sheet(a.set.sheet)
     desk.keys.with_prices(a.set.prices)
     desk.keys.pick(a.set.sheet_key.clone())
-    menu(a, mut desk)
-    desk.show_program_icon("Blood Exile 2")
-    if a.set.league.is_empty() { let _ = k.asks.send(.Leagues) }
+    a.more.version = version_of(data)
+    a.more.repository = trade.repository(home).is_some()
+    for m in win.monitors() { if m.primary { a.monitor = m; a.dots = m.scale } }
+    a.hello_on = a.monitor
+    a.hello_in = put_hello(a.monitor)
+    menu(mut a, mut desk)
+    if trial.is_none() {
+        desk.answer(folder)
+        desk.show_program_icon("Blood Exile 2")
+        started(mut a, k, desk)
+    }
     let runner = ui.app.Runner.open<Win, Msg>()
+    runner.set_quit_policy(.Explicit)                       // without this the program ends with the last window that is closed
     let looked: u64 = 0
     let moused: u64 = 0
     let framed: u64 = 0
     let (in_cost, in_bench) = (false, false)
+    let in_game = false
     for _ in 0..6u64 { a.pane_pics.push(app.icons.Shown {}) }
     k.icons.drawn.insert(app.hud.CORE_PICTURE.clone(), app.hud.squared((std.sys.Fs.read("$data/core.png") catch { _ => [] }).view_of(), 88) ?? [])
     a.hud.choice = a.set.choice()
     let _ = k.history.read() catch { std.sys.IoError { .. } => false }
     if a.shop.book is .Some(b) { k.tracker.set_book(b.league, b.divine, book.Rates { exalted: b.rates.get_cloned("exalted") ?? 380.0, chaos: b.rates.get_cloned("chaos") ?? 15.0 }) }
-    while runner.next(mut a, shell, draw, update) {
+    looks_start(a, mut k)
+    a.side.start(side, desk.bell(), folder)
+    runner.wake_now()                                       // else the first turn sleeps two seconds, and what opens with the start waits for it
+    while runner.next(mut a, shell, { id, b, mut v => if id is .Side { n } && side is .Some(s) { app.side.draw(b.side, n, s.draw, mut v) } else { draw(id, b, mut v) } }, update) {
         let news = false
         // where the game is, and where in it the player is
         let rect = win.game_rect()
         let known = rect.is_some()
-        if known && rect != a.rect {
+        if known && !in_game { k.picture = std.num.min(k.picture, ms() + 3000) }          // back from the cutting tool
+        in_game = known
+        if known && (rect != a.rect || a.hud.rect.is_none() || a.lost) {          // also when the game is back where it was
             a.rect = rect
             a.hud.on_game(rect, app.hud.Known { layouts: k.layouts.view_of(), shop: a.shop, tracker: k.tracker, about: k.about, zone: k.zone })
             if rect is .Some(r) {
                 a.zoom = zoom_for(r.h)
-                for m in win.monitors() { if r.x + r.w / 2 >= m.area.x && r.x + r.w / 2 < m.area.x + m.area.w && r.y + r.h / 2 >= m.area.y && r.y + r.h / 2 < m.area.y + m.area.h { a.dots = m.scale; a.monitor = m } }
+                if screen_of(win.monitors(), r) is .Some(m) { a.dots = m.scale; a.monitor = m }
+                a.lost = false
             }
             news = true
         }
         let ours = known || a.rect.is_some() && win.ours_in_front()     // after typing a wish Alt+C goes on
         desk.keys.claim(ours)
-        let aside = !known && a.rect.is_some() && !win.game_seen()      // another overlay or the other screen is no reason to go
-        if aside != a.aside && trial.is_none() {
-            a.aside = aside
-            news = true
-        }
         if ms() - looked > 1000 {
             looked = ms()
             a.shop.now = today()
-            if k.place.read() {
-                a.code = k.place.code.clone()
-                if a.hud.on_place(k.place.code, k.place.seed) {
-                    a.set.learn(a.hud.choice)
-                    a.set.save()
-                }
-                if a.sheet.open { tell_sheet(mut a, k, true) }
-                news = true
-            }
-            let _ = k.history.read() catch { std.sys.IoError { .. } => false }
-            if known { ask_book(a, mut k) }
+            ask_in_time(mut a, mut k, known)
+            if a.hello.open && tell_hello(mut a, k) { news = true }
         }
+        if looks_turn(mut a, mut k, known) { news = true }
+        if trial.is_none() && mind_aside(mut a, k, known) { news = true }
         let may = may_craft(a.code, k.friendly, k.areas)
-        let here = a.hud.minds_beacons(may, a.code)
-        if here != k.beacons {
-            k.beacons = here
-            let _ = k.look.send(.Beacons { on: here })
-        }
         desk.keys.craft(ours && may)
-        if k.press > 0 && ms() >= k.press {
-            k.press = 0
-            if known { let _ = win.copy_item() }                        // else the game did not come, and the keys would go elsewhere
+        if !may && a.bench.awake() {                                    // in a map the adviser holds nothing
+            a.bench.rest()
+            k.picture = 0
+            let _ = k.craft.send(.Rest)
+            news = true
         }
+        press_late(mut k, ms())
         let clip = a.bench.open && win.has_clipboard_picture()
         if clip != a.bench.clip { a.bench.clip = clip; news = true }
-        if again(mut runner, .Cost, app.cost.field_id(), mut in_cost) { keyboard(a.cost_at, a.zoom) }
-        if again(mut runner, .Bench, app.bench.field_id(), mut in_bench) { keyboard(a.bench_at, a.zoom) }
+        if again(mut runner, .Cost, app.cost.field_id(), mut in_cost) { keyboard(mut a, COST_TITLE) }
+        if again(mut runner, .Bench, app.bench.field_id(), mut in_bench) { keyboard(mut a, BENCH_TITLE) }
+        if a.wanted.is_some() {
+            let (x, y) = win.cursor()
+            mind_keyboard(mut a, ms(), win.tapped(win.LEFT) && !win.is_ours(win.window_at(x, y)))
+        }
+        let back = win.tapped(win.BACK)                                 // asked in every turn, or a press from before the sheet was open would count
+        if back && a.sheet.open && !a.looks.away.sheet {                // `ui` knows three buttons of the mouse only
+            let (x, y) = win.cursor()
+            if win.window_at(x, y) == win.window_named(SHEET_TITLE) { let _ = a.sheet.on(.Back, a.shop); news = true }
+        }
         while desk.next() is .Some(e) {
             news = true
             match e {
                 .Hit { what } => hit(mut a, mut k, what, mut desk)
                 .Copied => copied(mut a, mut k, desk)
                 .Picked { id } => picked(mut a, mut k, id, mut desk)
-                .IconPressed => hit(mut a, mut k, "prices", mut desk)
+                .IconPressed => greet(mut a, k, "")
+                .Knocked { version } => greet(mut a, k, app.hello.other_version(version, a.more.version))
+                .Screens => a.on_screens(win.monitors())
+                .Leave => a.quit = true
+                .Dropped { files } => dropped(mut a, mut k, files)
                 _ => ()
             }
         }
         while (results.try_recv()) is .Ok(g) {
             news = true
-            got(mut a, mut k, move g)
+            got(mut a, mut k, move g, mut desk)
         }
         let jobs = std.mem.take(mut k.tasks)
         while (seen.try_recv()) is .Ok(n) {
@@ -980,13 +1075,16 @@ pub fn run(data: str, move trial: Option<Trial>) needs { std.sys.Env, std.sys.Fs
                 .Cost { w } => do_cost(mut a, mut k, move w, desk)
                 .Bench { w } => do_bench(mut a, mut k, move w, desk)
                 .Drag { win: which, phase } => drag(mut a, which, phase)
+                .Board { win: which, m } => pull_window(mut a, which, m, mut desk)
                 .Temple { press } => jobs.append_move(k.planner.keep.press(press, ms()))
-                .Tracker { w } => do_tracker(mut a, mut k, move w)
-                .Sheet { w } => do_sheet(mut a, move w, desk)
+                .Tracker { w } => { do_tracker(mut a, mut k, move w); menu(mut a, mut desk) }
+                .Sheet { w } => do_sheet(mut a, move w, mut desk)
+                .Side { w } => do_side(mut a, mut k, move w, mut desk)
+                .Hello { w } => do_hello(mut a, mut k, w, mut desk)
                 .Hud { m } => match move m {
-                    .Unit { unit } => { set_unit(mut a, unit); redraw(mut a, k) }
+                    .Unit { unit } => { set_unit(mut a, k, unit); menu(mut a, mut desk) }
                     .Menu => { let (x, y) = win.cursor(); desk.open_menu(x, y) }
-                    .Stashes => { a.set.overall = !a.set.overall; chosen(mut a, k) }
+                    .Stashes => { a.set.overall = !a.set.overall; chosen(mut a, k); menu(mut a, mut desk) }
                 }
             }
         }
@@ -1001,14 +1099,12 @@ pub fn run(data: str, move trial: Option<Trial>) needs { std.sys.Env, std.sys.Fs
                 if frames(mut a, mut k) { news = true }
             }
         } else if a.hud.rect.is_some() && a.aside { a.hud.on_game(.None, app.hud.Known { layouts: k.layouts.view_of(), shop: a.shop, tracker: k.tracker, about: k.about, zone: k.zone }) }
-        if k.keeper.due.is_some() {
-            if k.keeper.tick(mut k.tracker, std.perf.now_ns().to_f64() / 1.0e9) catch { std.sys.IoError { .. } => false } { redraw(mut a, k); news = true }
-        }
-        if !jobs.is_empty() && k.planner.carry(jobs, a.rect, ms(), k.look) {
+        if keep_late(mut k) { redraw(mut a, k); news = true }
+        if !jobs.is_empty() && k.planner.carry(jobs, if a.lost { .None } else { a.rect }, ms(), k.look) {
             a.planner = k.planner.sight()
             news = true
         }
-        if a.planner.view && a.planner.answer is .Some(p) {             // the rooms' pictures, once for this window
+        if a.planner.view && runner.find_slot(.Temple).is_some() && a.planner.answer is .Some(p) {          // the rooms' pictures, once for this window
             for icon in temple.view.icons(p) {
                 if a.temple_pics.contains(icon) { continue }
                 let .Some(img) = temple.draw.picture(home, icon) else { continue }
@@ -1047,47 +1143,56 @@ pub fn run(data: str, move trial: Option<Trial>) needs { std.sys.Env, std.sys.Fs
             let w = a.cost.on(.Soon { turn: s.1 })
             do_cost(mut a, mut k, move w, desk)
         }
-        if known && others_ask() { k.others = ms() }
-        if k.hush > 0 && ms() > k.hush {
+        if known && others_ask() { k.others = ms() } else if known && win.held([0x11, 0x12]) { k.tapped = ms() }
+        mind_clicks(mut a, mut k, known, may)
+        let said = "${a.cost.say}\n${a.bench.say}"
+        if said != k.said {                                     // what a window says at its bottom stays for six seconds
+            k.hush = ms() + 6000
+            k.said = said
+        } else if k.hush > 0 && ms() > k.hush {
             k.hush = 0
+            k.said = "\n"
             a.cost.say = ""
             a.bench.say = ""
             news = true
         }
-        for id in [Win.Cost, .Bench, .Tracker, .Sheet] {                                   // what is in a window grows with it
-            let _ = runner.with_window(id) { mut w =>
-                let want = (a.zoom / a.dots * 1000.0).to_u64()
-                let is_now = (w.ui_scale().to_f64() * 1000.0 + 0.5).to_u64()
-                if is_now != want { if w.set_ui_scale(want) { news = true } }
-            }
-        }
+        if fit_windows(mut a, mut runner) { news = true }
+        if fit_hello(mut a, mut runner) { news = true }
+        if a.track_new && runner.find_slot(.Tracker).is_some() { a.track_new = false; a.wanted = .None; let _ = win.to_game() }
         if a.cost.open { app.icons.give(mut runner, .Cost, a.cost.pictures(a.shop), k.icons, mut a.cost_pics) } else { a.cost_pics = app.icons.Shown {} }
         if a.bench.open { app.icons.give(mut runner, .Bench, a.bench.pictures(), k.icons, mut a.bench_pics) } else { a.bench_pics = app.icons.Shown {} }
+        app.tracker.bars(mut runner, .Tracker, mut a.track)
         let asks_for = app.sheet.turn(mut runner, .Sheet, mut a.sheet, a.shop, k.icons, data)
-        do_sheet(mut a, move asks_for, desk)
+        do_sheet(mut a, move asks_for, mut desk)
         for w in a.hud.panes() {
             let n = pane_number(w.pane)
             let names = a.hud.pictures(w.pane)
             let shown = std.mem.replace(mut a.pane_pics[n], app.icons.Shown {})
-            if runner.find_slot(window_of(w.pane)).is_some() { app.icons.give(mut runner, window_of(w.pane), names, k.icons, mut shown) } else { shown = app.icons.Shown {} }
+            app.icons.give(mut runner, window_of(w.pane), names, k.icons, mut shown)
             a.pane_pics[n] = move shown
         }
         need_drawings(a, mut k)
-        if a.quit { runner.request_quit() }
+        if side_turn(mut a, mut k, side, mut runner, mut desk, known) { news = true }
+        if a.quit || runner.quit_requested() { runner.request_quit() }          // the second: Windows shuts down
+        mind_drops(a, mut k)
         if news {
             runner.invalidate_all()
             runner.wake_now()
             continue
         }
         let most = if known { match a.hud.looks() { .Some(e) => e.to_u32(), .None => LONGEST } } else { LONGEST }
-        let left = calm(mut runner, if k.press > 0 { 10 } else if k.soon.is_some() { std.num.min<u32>(50, most) } else { most })
+        if known && may { most = std.num.min<u32>(most, KEYS) }
+        let left = calm(mut runner, if k.press > 0 || a.wanted.is_some() { 10 } else if k.soon.is_some() { std.num.min<u32>(50, most) } else { a.side.rest(most) }, a.side.wins())
         if left > 0 {
             desk.wait(left)
             runner.wake_now()
         }
     }
     runner.close()
+    let again = k.restart
+    let _ = k.keeper.leave(mut k.tracker) catch { std.sys.IoError { .. } => false }          // a change that was already certain
     let _ = k.tracker.save() catch { std.sys.IoError { .. } => () }
+    let _ = k.craft.send(.Rest)                                         // what it still works on nobody waits for
     let Kit { asks: to_net, craft: to_craft, look: to_eyes, planner, screen, .. } = move k
     planner.close()
     screen.close()
@@ -1097,10 +1202,14 @@ pub fn run(data: str, move trial: Option<Trial>) needs { std.sys.Env, std.sys.Fs
     to_net.release()
     to_craft.release()
     to_eyes.release()
-    match move net { .Ok(t) => std.sys.Thread.join(move t), .Err(e) => app.work.net(move e.arg) }              // closed already, so it ends at once
     match move crafts { .Ok(t) => std.sys.Thread.join(move t), .Err(e) => app.work.crafting(move e.arg) }
     match move eyes_ { .Ok(t) => std.sys.Thread.join(move t), .Err(e) => app.watch.watch(move e.arg) }
     results.release()
     seen.release()
     desk.close()
+    let left: Option<std.sys.Thread<()>> = match move net {
+        .Ok(t) => .Some(move t),
+        .Err(e) => { app.work.net(move e.arg); .None },                 // closed already, so it ends at once
+    }
+    Ending { again, net: move left }
 }

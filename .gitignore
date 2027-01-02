@@ -3,8 +3,10 @@ __pycache__/
 /build/
 /dist/
 /UPDATE_FROM
+/error.txt
 # screen pictures for the reader tests stay on your own PC
 /tests/*.png
+/blood/fixtures/*.png
 /tools/node_modules/
 /tools/package*.json
 *.ttf

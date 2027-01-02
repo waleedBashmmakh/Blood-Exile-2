@@ -1,0 +1,35 @@
+# What a job needs to build and test: Node.js, and Blood with clang from their own releases (tools/get_blood.ps1 checks each
+# file). GitHub keeps them for the next run, so that they are fetched only when one of them changes.
+name: blood
+description: Node.js, and the language Blood with clang
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38  # v6.5.0
+      with:
+        node-version: "24"
+        package-manager-cache: false
+    - id: kept
+      uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25  # v5.1.0
+      with:
+        path: |
+          ~/AppData/Local/Programs/Blood
+          ~/AppData/Local/Programs/llvm-23.1.7
+          ~/AppData/Local/blood/cache
+        key: blood-${{ hashFiles('tools/get_blood.ps1', 'blood/tools/git_for_blood.c', 'blood/package.lock') }}
+    - shell: bash
+      run: powershell -NoProfile -ExecutionPolicy Bypass -File tools/get_blood.ps1
+    # the packages of Blood that the program uses; blood/package.lock says which, to the byte
+    - if: steps.kept.outputs.cache-hit != 'true'
+      shell: bash
+      run: cd blood && source env.sh && blood pkg fetch
+    - if: steps.kept.outputs.cache-hit != 'true'
+      # jobs that run side by side may all want to keep it: the first one does
+      continue-on-error: true
+      uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25  # v5.1.0
+      with:
+        path: |
+          ~/AppData/Local/Programs/Blood
+          ~/AppData/Local/Programs/llvm-23.1.7
+          ~/AppData/Local/blood/cache
+        key: ${{ steps.kept.outputs.cache-primary-key }}

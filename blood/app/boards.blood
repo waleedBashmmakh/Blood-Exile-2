@@ -1,0 +1,171 @@
+/// The sizes and places of the windows that the player sizes, for the main loop; see board.blood and sizes.blood.
+namespace app
+
+/// The corner of a window is being dragged.
+pub struct Pulling { win: Win, mouse: (i64, i64), from_: app.sizes.Pull, want: f64, going: bool = false }
+
+/// Where such windows have to stay: the game, or the screen without it.
+pub fn App.ground(a: App) -> win.Rect { match a.rect { .Some(r) if !a.lost => r, _ => a.monitor.work } }
+
+/// By this name the settings know the size of a window.
+fn sized_name(id: Win) -> str { match id { .Sheet => "sheet", .Cost => "price", _ => "craft" } }
+
+pub fn App.fit_of(a: App, id: Win) -> app.board.Fit { match id { .Sheet => a.sheet.fit, .Cost => a.cost.fit, _ => a.bench.fit } }
+priv fn place_of(a: App, id: Win) -> (f64, f64) { match id { .Sheet => a.sheet_at, .Cost => a.cost_at, _ => a.bench_at } }
+priv fn set_place(mut a: App, id: Win, at: (f64, f64)) { match id { .Sheet => a.sheet_at = at, .Cost => a.cost_at = at, _ => a.bench_at = at } }
+
+/// Pixels for one unit of this window.
+pub fn App.scale_of(a: App, id: Win) -> f64 {
+    let g = a.ground()
+    let s = app.sizes.of(a.set, sized_name(id), g.h)
+    if a.pulling is .Some(p) { if p.win == id { s = p.want } }
+    app.board.whole(s, a.fit_of(id).tall.to_f64(), g.h.to_f64())
+}
+
+/// Where a window is on the screen, in pixels.
+pub fn App.rect_of(a: App, id: Win) -> eyes.Rect {
+    let (at, size) = (place_of(a, id), a.fit_of(id).pixels())
+    eyes.Rect { x: at.0, y: at.1, w: size.0, h: size.1 }
+}
+
+/// The place, moved as far as the window needs to be whole inside the game.
+pub fn keep(r: win.Rect, x: f64, y: f64, wide: f64, tall: f64) -> (f64, f64) {
+    let (left, top) = (r.x.to_f64(), r.y.to_f64())
+    let right = std.f64.max(left, left + r.w.to_f64() - wide)
+    let low = std.f64.max(top + 4.0, top + r.h.to_f64() - tall - 4.0)
+    (std.f64.min(std.f64.max(x, left), right).round_ties_even(), std.f64.min(std.f64.max(y, top + 4.0), low).round_ties_even())
+}
+
+/// Opens a window at this place, or as near to it as it is whole.
+pub fn App.put(mut a: App, id: Win, x: f64, y: f64) {
+    let _ = refit(mut a, id)
+    let (w, h) = a.fit_of(id).pixels()
+    set_place(mut a, id, keep(a.ground(), x, y, w, h))
+}
+
+/// Works out the scale of a window anew. True: it is another one.
+priv fn refit(mut a: App, id: Win) -> bool {
+    let (scale, dots) = (a.scale_of(id), a.dots)
+    match id { .Sheet => a.sheet.fit.to(scale, dots), .Cost => a.cost.fit.to(scale, dots), _ => a.bench.fit.to(scale, dots) }
+}
+
+/// A window changed its height, the player its size, or the game its own: it stays whole on the screen.
+pub fn App.hold(mut a: App, id: Win) -> bool {
+    let new = refit(mut a, id)
+    if a.moving is .Some(m) { if m.win == id { return new } }               // it is under the mouse
+    let (at, size) = (place_of(a, id), a.fit_of(id).pixels())
+    let to = keep(a.ground(), at.0, at.1, size.0, size.1)
+    if to == at { return new }
+    set_place(mut a, id, to)
+    true
+}
+
+/// The place of a window as parts of the game's picture, for the settings.
+fn remember(mut a: App, id: Win) {
+    let (g, at) = (a.ground(), place_of(a, id))
+    let part = ((at.0 - g.x.to_f64()) / g.w.to_f64(), (at.1 - g.y.to_f64()) / g.h.to_f64())
+    match id { .Cost => a.set.price_at = .Some(part), .Sheet => a.set.sheet_at = .Some(part), _ => a.set.craft_at = .Some(part) }
+}
+
+/// The corner was dragged or clicked twice, or the wheel was turned with Ctrl. mouse: on the screen. True: the settings are to be saved.
+pub fn App.pull(mut a: App, id: Win, what: app.board.Pull, mouse: (i64, i64)) -> bool {
+    let g = a.ground()
+    match what {
+        .Usual => { app.sizes.sized(mut a.set, sized_name(id), 0.0, g.h); a.pulling = .None; pulled(mut a, id, false); true }
+        .Notch { up } => {
+            let to = app.sizes.notch(a.fit_of(id).scale, up, .Some(g))
+            app.sizes.sized(mut a.set, sized_name(id), to, g.h)
+            true
+        }
+        .Corner { phase } => {
+            if phase is .Down {
+                let (f, at) = (a.fit_of(id), place_of(a, id))
+                let (w, h) = f.pixels()
+                a.pulling = .Some(Pulling { win: id, mouse, from_: app.sizes.Pull { scale: f.scale, w, h, x: at.0, y: at.1 }, want: f.scale })
+                pulled(mut a, id, true)
+                return false
+            }
+            let .Some(p) = a.pulling else { return false }
+            if p.win != id { return false }
+            let going = p.going || phase is .Move                           // else it is only a click, see `phase`
+            let want = if going && !(phase is .Up) { p.from_.to((mouse.0 - p.mouse.0).to_f64(), (mouse.1 - p.mouse.1).to_f64(), .Some(g)) } else { p.want }
+            let went = want != p.from_.scale
+            if phase is .Up {
+                a.pulling = .None
+                pulled(mut a, id, false)
+                if went { app.sizes.sized(mut a.set, sized_name(id), want, g.h) }
+                return went
+            }
+            a.pulling = .Some(Pulling { want, win: p.win, mouse: p.mouse, from_: p.from_, going })
+            false
+        }
+    }
+}
+
+priv fn pulled(mut a: App, id: Win, on: bool) { match id { .Sheet => a.sheet.fit.pulled = on, .Cost => a.cost.fit.pulled = on, _ => a.bench.fit.pulled = on } }
+
+/// How such a window opens. It is shown as soon as its size is right.
+fn sized_spec(a: App, id: Win, at: (f64, f64)) -> ui.app.WindowSpec {
+    let f = a.fit_of(id)
+    let size = ui.Size.new(f.wide * f.rest, f.tall * f.rest)
+    ui.app.WindowSpec { kind: .FloatingPanel { size, origin: .Some(point(a, at.0, at.1)), visible: a.drawn.contains(id) }, screen_share_private: !a.set.share }
+}
+
+/// Once in every turn: what these windows have to say may have become longer, and the game's window another one.
+/// True: something is to be drawn anew.
+fn fit_windows(mut a: App, mut r: ui.app.Runner<Win, Msg>) -> bool needs { ui.WindowHost } {
+    let news = false
+    a.cost.settle(a.shop)
+    for id in [Win.Cost, .Bench, .Sheet] {
+        let .Some(at) = r.find_slot(id) else { a.let_go(id); if a.drawn.remove(id) { news = true }; continue }
+        if r.take_slot(at) is .Some(w) {
+            if id == Win.Cost { if a.cost.measure(w.session.scene) is .Some(tall) { if tall != a.cost.fit.tall { a.cost.fit.tall = tall; news = true } } }
+            if id == Win.Bench { if a.bench.measure(w.session.scene, a.ground().h.to_f64()) { news = true } }
+            r.restore_slot(at, move w)
+        }
+        if a.hold(id) { news = true }
+        let milli = a.fit_of(id).milli
+        let _ = r.with_window(id) { mut w =>
+            let is_now = (w.ui_scale().to_f64() * 1000.0 + 0.5).to_u64()
+            if is_now != milli { if w.set_ui_scale(milli) { news = true } }
+        }
+        if a.drawn.insert(id) { news = true }
+    }
+    news
+}
+
+/// A window goes while the player holds its head or its corner, for a shortcut closes it or another program comes: nobody
+/// hears that the button is let go, so it counts as let go now.
+pub fn App.let_go(mut a: App, id: Win) {
+    if a.moving is .Some(m) { if m.win == id { a.moving = .None } }
+    if a.pulling is .Some(p) { if p.win == id { a.pulling = .None; pulled(mut a, id, false) } }
+}
+
+/// The player made a window larger or smaller.
+fn pull_window(mut a: App, id: Win, m: app.board.Pull, mut desk: win.Desk) needs { win.Windows, std.sys.Env, std.sys.Fs } {
+    if !a.pull(id, m, win.cursor()) { return }
+    a.set.save()
+    menu(mut a, mut desk)                                   // it says which size all of them have
+}
+
+/// A window is dragged at its head. True: it lies at a new place, for the settings.
+pub fn App.move_by(mut a: App, id: Win, phase: Phase, mouse: (i64, i64)) -> bool {
+    if phase is .Down {
+        a.moving = .Some(Moving { win: id, mouse, from_: place_of(a, id) })
+        return false
+    }
+    let .Some(m) = a.moving else { return false }
+    if m.win != id { return false }
+    if phase is .Up {                                       // it stays where the last move put it: the mouse may be elsewhere by now
+        let went = m.going
+        a.moving = .None
+        return went
+    }
+    let (dx, dy) = (mouse.0 - m.mouse.0, mouse.1 - m.mouse.1)
+    if phase is .Move && dx.abs() + dy.abs() > 6 { m.going = true }       // a click that slips a little moves nothing
+    let going = m.going
+    let at = (m.from_.0 + dx.to_f64(), m.from_.1 + dy.to_f64())
+    a.moving = .Some(move m)
+    if going { set_place(mut a, id, at) }
+    false
+}

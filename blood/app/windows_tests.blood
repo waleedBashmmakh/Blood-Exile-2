@@ -49,7 +49,7 @@ test "an offer opens where it is, and nothing but the close button closes the wi
     let _ = c.show(gear("Doom Loop"))
     assert c.on(.Offer { at: 2 }) == .Nothing && c.offer == .Some(2)
     assert c.on(.Offer { at: 2 }) == .Nothing && c.offer == .None
-    for m in [app.cost.Msg.Star, .Browser, .Again, .More, .Hush, .Filter { at: 0 }, .Near { at: 3 }, .Tab { list: true }] {
+    for m in [app.cost.Msg.Star, .Browser, .Again, .Wheel { down: true }, .Enter, .Filter { at: 0 }, .Near { at: 3 }, .Tab { list: true }] {
         let _ = c.on(m.clone())
         assert c.open
     }
@@ -82,8 +82,8 @@ fn think(mut b: app.bench.Bench, mut a: craft.Adviser, facts: items.Facts) {
     let j = b.jobs[b.at]
     let .Some(it) = j.item else { return }
     let plan = a.plan_first(facts, it, j.goals, craft.usual(), 1.0, 5.0)
-    let (at, turn) = (b.at, j.turn)
-    b.answer(at, turn, move plan, true)
+    let (id, turn) = (j.id, j.turn)
+    b.answer(id, turn, move plan, true)
 }
 
 test "a way through the adviser: say, use, check, finished" {
@@ -160,7 +160,7 @@ test "the adviser works where nothing attacks" {
 
 test "a window is always whole inside the game" {
     let r = win.Rect { x: 100, y: 50, w: 1920, h: 1080 }
-    let (x, y) = app.keep(r, 5000.0, -300.0, 500.0, 640.0, 0.82)
+    let (x, y) = app.keep(r, 5000.0, -300.0, 410.0, 524.8)
     assert x == 100.0 + 1920.0 - 410.0 && y == 54.0
 }
 

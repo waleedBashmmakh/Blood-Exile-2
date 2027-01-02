@@ -1,0 +1,105 @@
+/// What the main loop does for the windows of an addition, without a window and without the game.
+namespace app
+
+priv fn side_paint(p: app.side.Ink, t: app.side.Tools, mut v: ui.View<Msg>) {
+    for i in 0..p.words.len() { v.stack_ix(i, ui.Box { h: .Fixed(t.pt(40.0)) }) { mut v => v.text("w", p.words[i], v.style(ui.Style { font: t.face(15.0) })) } }
+    if !t.grey.is_empty() { app.side.line(t, mut v, 16.0, 36.0) }
+}
+
+priv fn side_app() -> App needs { std.sys.Fs } fails { std.sys.IoError, book.Unreadable } {
+    let a = App.new(app.shop.Shop { shelf: trade.Shelf { path: "", rows: [] }, now: 0.0 }, app.settings.Settings { league: "Test" }, book.Sheet.new("../data", Map.new())?)
+    a.side.dots = 1.0
+    a.side.area = win.Rect { x: 0, y: 0, w: 1920, h: 1080 }
+    a
+}
+priv fn heard(mut a: App, known: bool) -> Vec<str> {
+    side_notice(mut a, known)
+    [(match t {
+        .Place { rect, aside, .. } => "place ${rect.is_some()} $aside"
+        .Money { league, unit, book } => "money $league $unit ${book.is_some()}"
+        .Item { item, text, back } => "item ${item.base} ${text.len()} $back"
+        .Plan { goals, plan, stale, last, anew, .. } => "plan ${goals.len()} ${plan.is_some()} $stale $last $anew"
+        .Bench { at } => "bench ${at.is_some()}"
+        _ => "?"
+    }) for t in std.mem.take(mut a.side.out)]
+}
+
+test "an addition hears everything once, and only what is new" {
+    provide { std.sys.Host } {
+        let facts = items.load_facts("../data")?
+        let a = side_app()?
+        assert heard(mut a, false) == ["place false false", "money Test divine false"]
+        assert heard(mut a, false).is_empty()
+        a.rect = .Some(win.Rect { x: 0, y: 0, w: 2560, h: 1440 })
+        assert heard(mut a, true) == ["place true false"]
+        a.aside = true
+        assert heard(mut a, false) == ["place false true"]
+        a.aside = false
+        assert heard(mut a, true) == ["place true false"]
+        // an item comes to the adviser
+        let ring = items.Item { cls: "Rings", rarity: "Rare", name: "One", base: "Sapphire Ring", level: 82 }
+        let _ = a.bench.take(ring, facts, [], Map.new())
+        a.side.heard.came = true
+        a.side.heard.text = "abc"
+        assert heard(mut a, true) == ["bench true", "item Sapphire Ring 3 false", "plan 0 false false false false"]
+        assert heard(mut a, true).is_empty()
+        // a wish, then its plan in two parts
+        a.bench.find = "life"
+        let _ = a.bench.on(.Enter)
+        assert heard(mut a, true) == ["plan 1 false false false true"]
+        a.bench.answer(0, a.bench.jobs[0].turn, craft.Plan { item: ring.clone() }, false)
+        assert heard(mut a, true) == ["plan 1 true false false false"]
+        a.bench.answer(0, a.bench.jobs[0].turn, craft.Plan { item: ring.clone() }, true)
+        assert heard(mut a, true) == ["plan 1 true false true false"]
+        a.bench.jobs[0].stale = true                            // after a step, until the next way is there
+        assert heard(mut a, true) == ["plan 1 true true true false"]
+        a.bench.jobs[0].stale = false
+        assert heard(mut a, true).len() == 1
+        // the same item copied once more, another one, and back to the first
+        a.side.heard.came = true
+        assert heard(mut a, true) == ["item Sapphire Ring 0 false", "plan 1 true false true false"]
+        a.bench.several = true
+        let _ = a.bench.take(items.Item { name: "Two", ..ring }, facts, [], Map.new())
+        a.side.heard.came = true
+        assert heard(mut a, true).len() == 2
+        let _ = a.bench.on(.Pick { at: 0 })
+        assert heard(mut a, true) == ["item Sapphire Ring 0 true", "plan 1 true false true false"]
+        let _ = a.bench.on(.Close)
+        assert heard(mut a, true) == ["bench false"]
+    }
+}
+
+test "its windows open, grow with what they say, step aside and come back with what was typed" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let a = side_app()?
+        let icons = app.icons.Icons {}
+        let _ = a.side.hear(.Show { page: app.side.Page { win: 3, at: (100.0, 100.0), size: (430.0, 200.0), fit: true, line: .Some("Write"), ink: app.side.Ink { words: ["a", "b", "c", "d", "e", "f"] }, pictures: ["mine", "nobody's"] } })
+        let _ = a.side.hear(.Show { page: app.side.Page { win: 4, kind: .Over, at: (0.0, 0.0), size: (800.0, 600.0), often: 30 } })
+        let _ = a.side.hear(.Picture { name: "mine", w: 2, h: 2, rgba: [255u8 for _ in 0..16u64] })
+        let r = ui.app.Runner.open_headless<Win, Msg>(.Scale1x)
+        r.set_quit_policy(.Explicit)
+        let turns: u64 = 0
+        while r.next(mut a, shell, { id, b, mut v => if id is .Side { n } { app.side.draw(b.side, n, side_paint, mut v) } }, update) {
+            a.side.now += 50_000_000
+            let (_, keys) = side_view(mut a, icons, mut r, true)
+            if turns == 4 {
+                assert r.is_open(.Side { n: 3 }) && r.is_open(.Side { n: 4 }) && keys.is_empty()
+                assert a.side.place(a.side.pages[0]).0.h == 276                     // six lines and the line to write in
+                assert r.window(.Side { n: 3 }) is .Some(i) && i.h == 276.0
+                a.side.pages[0].typed = "half a sen"
+                let _ = a.side.hear(.Type { win: .Some(3) })
+            }
+            if turns == 5 { assert keys == [3u64] }
+            if turns == 7 { a.aside = true }
+            if turns == 10 { assert !r.is_open(.Side { n: 3 }) && a.side.pages.len() == 2; a.aside = false }
+            if turns == 14 { assert r.is_open(.Side { n: 3 }) && a.side.pages[0].typed == "half a sen" }
+            if turns == 15 { let _ = a.side.hear(.Hide { win: 3 }) }
+            if turns == 18 { assert !r.is_open(.Side { n: 3 }) && r.is_open(.Side { n: 4 }); r.request_quit() }
+            turns += 1
+            assert turns < 30
+            r.invalidate_all()
+            r.wake_now()
+        }
+        r.close()
+    }
+}

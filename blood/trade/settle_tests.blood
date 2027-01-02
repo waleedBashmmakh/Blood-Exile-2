@@ -1,0 +1,270 @@
+namespace trade
+
+/// Programs that a test only pretends to start.
+priv shareable service Starts {
+    fn started() -> Vec<str>
+    /// `bad`: no new version is any good. `refuse`: Windows starts nothing. `busy`: how long the old one still runs, in quarters of a second.
+    fn set(bad: bool, refuse: bool, busy: u64)
+    fn waited() -> u64
+}
+
+priv struct Acts { started: Vec<str> = [], bad: bool = false, refuse: bool = false, busy: u64 = 0, waited: u64 = 0 }
+
+priv layer FakePrograms: Programs, Starts {
+    let acts: std.sync.Shared<std.sync.Mutex<Acts>> = std.sync.Shared.new_mutex<Acts>(Acts {})
+
+    fn start(program: str, args: Vec<str>) -> bool {
+        let line = "$program ${std.text.join(args, " ")}".replace("\\", "/")
+        std.sync.Shared.with_mutex<Acts, bool>(acts, |mut a: Acts| -> bool { a.started.push(line.clone()); !a.refuse })
+    }
+    fn good(program: str, args: Vec<str>) -> bool {
+        let line = "$program ${std.text.join(args, " ")}".replace("\\", "/")
+        std.sync.Shared.with_mutex<Acts, bool>(acts, |mut a: Acts| -> bool { a.started.push(line.clone()); !a.bad })
+    }
+    fn me() -> u64 { 77 }
+    fn runs(_process: u64) -> bool { std.sync.Shared.with_mutex<Acts, bool>(acts, |mut a: Acts| -> bool { a.busy > a.waited }) }
+    fn pause() { std.sync.Shared.with_mutex<Acts, ()>(acts, |mut a: Acts| { a.waited += 1 }) }
+    fn started() -> Vec<str> { std.sync.Shared.with_mutex<Acts, Vec<str>>(acts, |mut a: Acts| -> Vec<str> { a.started.clone() }) }
+    fn set(bad: bool, refuse: bool, busy: u64) { std.sync.Shared.with_mutex<Acts, ()>(acts, |mut a: Acts| { a.bad = bad; a.refuse = refuse; a.busy = busy; a.waited = 0; a.started.clear() }) }
+    fn waited() -> u64 { std.sync.Shared.with_mutex<Acts, u64>(acts, |mut a: Acts| -> u64 { a.waited }) }
+}
+
+priv fn put_le(mut out: Vec<u8>, n: u64, bytes: u64) { for i in 0..bytes { out.push(((n >> (8 * i).to_u32()) & 255).to_u8()) } }
+
+/// A zip with these files, not packed.
+priv fn zipped(files: [(str, str)]) -> Vec<u8> {
+    let (out, index): (Vec<u8>, Vec<u8>) = ([], [])
+    for f in files {
+        let (name, body, at) = (std.bytes.of_str(f.0), std.bytes.of_str(f.1), out.len())
+        for head in [true, false] {
+            let part: Vec<u8> = []
+            if head { put_le(mut part, 0x0403_4b50, 4) } else { put_le(mut part, 0x0201_4b50, 4); put_le(mut part, 20, 2) }
+            for n in [20u64, 0, 0, 0] { put_le(mut part, n, 2) }
+            put_le(mut part, 33, 2)
+            put_le(mut part, std.hash.crc32(body).to_u64(), 4)
+            for _ in 0..2u64 { put_le(mut part, body.len(), 4) }
+            put_le(mut part, name.len(), 2)
+            put_le(mut part, 0, 2)
+            if !head { for n in [0u64, 0, 0] { put_le(mut part, n, 2) }; put_le(mut part, 0, 4); put_le(mut part, at, 4) }
+            part.append_copy(name)
+            if head { part.append_copy(body); out.append_copy(part) } else { index.append_copy(part) }
+        }
+    }
+    let at = out.len()
+    out.append_copy(index)
+    put_le(mut out, 0x0605_4b50, 4)
+    for n in [0u64, 0, files.len, files.len] { put_le(mut out, n, 2) }
+    put_le(mut out, index.len(), 4)
+    put_le(mut out, at, 4)
+    put_le(mut out, 0, 2)
+    out
+}
+
+/// What the build packs, in short. tag: to tell the files of two versions apart.
+priv fn version_of(number: str, tag: str) -> Vec<(str, str)> {
+    [(PROGRAM.clone(), "MZ $tag"), ("VERSION", "$number\n"), ("UPDATE_FROM", "a/b"), ("data/layouts.json", tag.clone()), ("data/$tag.txt", "only here"), ("temple/index.html", tag.clone()), ("overlay.py", "import this"), ("requirements.txt", "x")]
+}
+
+priv fn installed(here: str, number: str, tag: str) needs { std.sys.Fs } fails { std.sys.IoError, Wrong } {
+    assert laid_out(zipped(version_of(number, tag)), here)?
+    std.sys.Fs.write_atomic(joined(here, PROGRAM), "MZ $tag")?
+}
+
+priv fn offered(data: [u8]) -> Newer { Newer { version: "2.1.0", url: "u", sha256: std.enc.hex_str(std.crypto.sha256(data)) } }
+
+priv fn words_of(path: str) -> str needs { std.sys.Fs } { try { std.sys.Fs.read_text(path)? } catch { _ => "gone" } }
+
+/// Which version stands in the folder: "old" or "new", when all its parts are from the same one.
+priv fn stands(here: str) -> str needs { std.sys.Fs } {
+    let tag = words_of("$here/data/layouts.json")
+    let alone = (std.sys.Fs.list("$here/data") catch { std.sys.IoError { .. } => [] }).len() == 2
+    let number = if tag == "new" { "2.1.0\n" } else { "2.0.0\n" }
+    let same = words_of("$here/$PROGRAM") == "MZ $tag" && words_of("$here/data/$tag.txt") == "only here" && words_of("$here/temple/index.html") == tag && words_of("$here/VERSION") == number
+    if alone && same { tag } else { "mixed" }
+}
+
+/// The names in the folder that belong to no version.
+priv fn rest(here: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let (out, ours): (Vec<str>, Vec<str>) = ([], [PROGRAM.clone(), "VERSION", "UPDATE_FROM", "data", "temple"])
+    for e in std.sys.Fs.list(here)? { if !ours.contains(e.name) { out.push(e.name.clone()) } }
+    out
+}
+
+test "a new version takes the place of this one" {
+    provide { std.sys.MemFs, FakePrograms } {
+        installed("p", "2.0.0", "old")?
+        let data = zipped(version_of("2.1.0", "new"))
+        assert unpack(data, offered(data), "p")?
+        assert Starts.started() == ["p/update.part/$PROGRAM --check"]
+        assert stands("p") == "old" && unfinished("p")                    // nothing has happened to this version
+        assert !std.sys.Fs.exists("p/update.new/overlay.py")? && !std.sys.Fs.exists("p/update.new/requirements.txt")?
+        Starts.set(false, false, 3)
+        assert restart("p")
+        assert Starts.started() == ["p/update.new/$PROGRAM --settle 77"]
+        assert settle("p", 77)
+        assert Starts.waited() == 3                                     // until the old one had ended
+        assert stands("p") == "new" && !unfinished("p")
+        assert Starts.started()[1] == "p/$PROGRAM --stay"
+        assert !resumed("p")                                            // the next start has nothing to go on with
+        tidy("p")
+        assert rest("p")?.is_empty() && stands("p") == "new"
+    }
+}
+
+priv fn says(files: Vec<(str, str)>) -> str needs { std.sys.Fs, Programs } {
+    let data = zipped(files)
+    try { if unpack(data, offered(data), "p")? { "yes" } else { "no" } } catch { Wrong { why } => why }
+}
+
+test "what is not a whole new version is refused before anything is touched" {
+    provide { std.sys.MemFs, FakePrograms } {
+        installed("p", "2.0.0", "old")?
+        for missing in [PROGRAM.clone(), "data/layouts.json", "temple/index.html", "UPDATE_FROM", "VERSION"] {
+            let files = version_of("2.1.0", "new")
+            files.retain { f => f.0 != missing }
+            assert says(files) == "no $missing in the archive"
+        }
+        assert says(version_of("2.2.0", "new")) == "the download is another version"
+        let evil = version_of("2.1.0", "new")
+        evil.push(("../evil.exe", "x"))
+        assert says(evil) == "the download holds a bad path"
+        let data = zipped(version_of("2.1.0", "new"))
+        let other = offered(data)
+        other.sha256 = "00"
+        let damaged: Option<bool> = try unpack(data, other, "p")
+        assert damaged.is_none() && Starts.started().is_empty()
+        Starts.set(true, false, 0)
+        assert says(version_of("2.1.0", "new")) == "the new version does not start on this PC"
+        assert stands("p") == "old" && rest("p")?.is_empty()
+    }
+}
+
+test "a new version that Windows does not start leaves this one alone" {
+    provide { std.sys.MemFs, FakePrograms } {
+        installed("p", "2.0.0", "old")?
+        let data = zipped(version_of("2.1.0", "new"))
+        assert unpack(data, offered(data), "p")?
+        Starts.set(false, true, 0)
+        assert !restart("p") && !unfinished("p") && stands("p") == "old"
+        assert !resumed("p")
+    }
+}
+
+test "the old program stays open: nothing changes, and the next start goes on" {
+    provide { std.sys.MemFs, FakePrograms } {
+        installed("p", "2.0.0", "old")?
+        let data = zipped(version_of("2.1.0", "new"))
+        assert unpack(data, offered(data), "p")?
+        Starts.set(false, false, 1000)
+        assert !settle("p", 77) && Starts.waited() == 240
+        assert stands("p") == "old" && unfinished("p") && Starts.started().is_empty()
+        Starts.set(false, false, 0)
+        assert resumed("p") && Starts.started() == ["p/update.new/$PROGRAM --settle 77"]
+        assert settle("p", 77) && stands("p") == "new"
+    }
+}
+
+/// Counts the changes on the disk; from the n-th on they all fail, as if the power went or something held the files.
+priv shareable service Trouble { 
+    fn after(n: u64)
+    fn fails_now() -> bool
+    /// this file or folder cannot be moved
+    fn hold(path: str)
+    fn held(path: str) -> bool
+}
+
+priv layer Countdown: Trouble {
+    let left: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(1_000_000)
+    let one: std.sync.Shared<std.sync.Mutex<str>> = std.sync.Shared.new_mutex<str>("")
+    fn hold(path: str) { std.sync.Shared.with_mutex<str, ()>(one, |mut o: str| { o = path.clone() }) }
+    fn held(path: str) -> bool { std.sync.Shared.with_mutex<str, bool>(one, |mut o: str| -> bool { path.replace("\\", "/") == o }) }
+    fn after(n: u64) { left.store(n, .Relaxed) }
+    fn fails_now() -> bool {
+        let n = left.load(.Relaxed)
+        if n > 0 { left.store(n - 1, .Relaxed) }
+        n == 0
+    }
+}
+
+priv layer Shaky: std.sys.Fs needs { std.sys.Fs, Trouble } {
+    fn rename(from: str, to: str) fails { std.sys.IoError } {
+        if Trouble.fails_now() || Trouble.held(from) { fail std.sys.io(.Denied, from) }
+        std.sys.Fs.rename(from, to)?
+    }
+    fn remove_tree(path: str) fails { std.sys.IoError } {
+        if Trouble.fails_now() { fail std.sys.io(.Denied, path) }
+        std.sys.Fs.remove_tree(path)?
+    }
+    fn copy_file_with(from: str, to: str, opts: std.sys.CopyOptions) -> u64 fails { std.sys.IoError } {
+        if Trouble.fails_now() { fail std.sys.io(.Denied, from) }
+        std.sys.Fs.copy_file_with(from, to, opts)?
+    }
+    ..
+}
+
+test "the power goes at any step: there is a program to start, and it ends with one whole version" {
+    for step in 0..14u64 {
+        provide { std.sys.MemFs, FakePrograms } {
+            provide { Countdown, Shaky } {
+                installed("p", "2.0.0", "old")?
+                let data = zipped(version_of("2.1.0", "new"))
+                assert unpack(data, offered(data), "p")?
+                Trouble.after(step)
+                let _ = settle("p", 77)                                  // everything after this step is lost
+                assert std.sys.Fs.exists("p/$PROGRAM")?                  // what the player double-clicks
+                Trouble.after(1_000_000)
+                if resumed("p") { let _ = settle("p", 77) }
+                let now = stands("p")
+                std.r#test.assert_msg(now != "mixed" && !unfinished("p"), "step $step: $now")
+                tidy("p")
+                std.r#test.assert_msg(stands("p") == now && rest("p")?.is_empty(), "step $step, afterwards")
+            }
+        }
+    }
+}
+
+test "a file that something holds: all goes back, and the old version starts again" {
+    for held in ["p/data", "p/temple", "p/VERSION", "p/update.new/data", "p/update.new/temple", "p/$PROGRAM.new"] {
+        provide { std.sys.MemFs, FakePrograms } {
+            provide { Countdown, Shaky } {
+                installed("p", "2.0.0", "old")?
+                let data = zipped(version_of("2.1.0", "new"))
+                assert unpack(data, offered(data), "p")?
+                Starts.set(false, false, 0)
+                Trouble.hold(held)
+                assert !settle("p", 77)
+                std.r#test.assert_eq(held, stands("p"), "old")
+                assert Starts.started() == ["p/$PROGRAM --stay"]
+                assert !resumed("p")                                     // it is not tried again and again
+                Trouble.hold("")
+                tidy("p")
+                assert rest("p")?.is_empty() && stands("p") == "old"
+            }
+        }
+    }
+}
+
+test "the Python of 1.6.0 goes once nothing needs it" {
+    provide { std.sys.MemFs } {
+        installed("r/app", "2.0.0", "old")?
+        for f in ["runtime/pythonw.exe", "runtime/Lib/site-packages/x.py", "start.py", "app.old/overlay.py", "app/overlay.py", "mine.txt"] {
+            std.sys.Fs.make_dir_all(above("r/$f")?)?
+            std.sys.Fs.write_atomic("r/$f", "x")?
+        }
+        std.sys.Fs.write_atomic("r/Start.cmd", "start \"\" \"%~dp0runtime\\pythonw.exe\" start.py")?
+        tidy("r/app")
+        assert std.sys.Fs.exists("r/runtime/pythonw.exe")? && std.sys.Fs.exists("r/start.py")?       // Start.cmd still needs them
+        std.sys.Fs.write_atomic("r/Start.cmd", "start \"\" \"%~dp0app\\$PROGRAM\"")?
+        tidy("r/app")
+        let names: Vec<str> = []
+        for e in std.sys.Fs.list("r")? { names.push(e.name.clone()) }
+        names.sort()
+        std.r#test.assert_eq("what is left", std.text.join(names, " "), "Start.cmd app mine.txt")
+        assert stands("r/app") == "old" && rest("r/app")?.is_empty()
+        // a folder that only happens to be called app is no business of ours
+        installed("q/app", "2.0.0", "old")?
+        std.sys.Fs.make_dir_all("q/runtime")?
+        tidy("q/app")
+        assert std.sys.Fs.exists("q/runtime")?
+    }
+}

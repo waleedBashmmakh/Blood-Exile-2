@@ -174,17 +174,31 @@ priv fn _middle(from_: [u32], start: u64, n: u32) -> f64 {
 @derive(Copy, Eq, Show)
 pub struct Stock { pub crystals: u64, pub limit: u64, pub paid: Option<bool> }
 
-/// Follows the console while it is open; what it says counts when it was read twice in a row.
-pub struct Console { pub now: Option<Stock> = .None, pub maybe: Option<Stock> = .None }
+/// Follows the console while it is open; what it says counts when it was read twice in a row. The number and the button
+/// are taken each for itself: a button that glows under the mouse must not keep the number from being read.
+pub struct Console {
+    pub now: Option<Count> = .None, pub maybe: Option<Count> = .None,           // the number that counts, and the last one read
+    pub paid: Option<bool> = .None, pub perhaps: Option<bool> = .None,          // the same for the button
+}
 
 pub fn Console.new() -> Console { Console {} }
 
 /// counter: what read() returned, is_paid: what paid() returned. What the console says when that is news, else .None.
+/// Its `paid` is .None as long as the button was not seen twice with this number.
 pub fn Console.look(mut c: Console, counter: Option<Count>, is_paid: Option<bool>) -> Option<Stock> {
-    let got: Option<Stock> = if counter is .Some(n) { .Some(Stock { crystals: n.crystals, limit: n.limit, paid: is_paid }) } else { .None }
-    let news = got.is_some() && got == c.maybe && got != c.now
-    c.maybe = got
-    if !news { return .None }
-    c.now = got
-    got
+    let news = counter.is_some() && counter == c.maybe && counter != c.now
+    c.maybe = counter
+    if news {
+        c.now = counter                 // another number: a run may have been paid with it
+        c.paid = .None
+    }
+    if is_paid.is_some() {
+        if is_paid == c.perhaps && is_paid != c.paid && c.now.is_some() && counter == c.now {
+            c.paid = is_paid
+            news = true
+        }
+        c.perhaps = is_paid
+    }
+    let .Some(n) = c.now else { return .None }
+    if news { .Some(Stock { crystals: n.crystals, limit: n.limit, paid: c.paid }) } else { .None }
 }

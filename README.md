@@ -1,8 +1,8 @@
 # Blood Exile 2
 
-Live prices for Path of Exile 2 over the game, on your currency stash tabs and for single items, a crafting adviser that leads you step by step, your temple runs at a glance, and proposals for the rooms of the Vaal temple. It works by looking at the screen and at the game's log.
+Live prices for Path of Exile 2 over the game, on your currency stash tabs and for single items, a crafting adviser that leads you step by step, your temple runs at a glance, and proposals for the rooms of the Vaal temple. It works by looking at the screen and at the game's log. It is one small program, written in the language [Blood](https://blood-lang.org).
 
-**[Download Blood-Exile-2.zip](../../releases/latest/download/Blood-Exile-2.zip)**, unpack it and start `Start.cmd`. Do not use the green "Code" button for that: it gives you the source code, which does not run by itself.
+**[Download Blood-Exile-2.zip](../../releases/latest/download/Blood-Exile-2.zip)**, unpack it and start **Blood Exile 2** in the new folder. Do not use the green "Code" button for that: it gives you the source code, which does not run by itself.
 
 ## What it does
 
@@ -30,7 +30,7 @@ The item itself gets a frame in your bag, stash tab or the crafting place of the
 
 The two small sheets at the top switch between one item and several. With several, each Alt+C adds an item with its own wishes, way and frame, and "All" shows the next step of each and one list of what they need together.
 
-The adviser works only in friendly places: your hideout, towns, the Well of Souls, the Vaal Ruins and the like. When you enter any other area it closes, and the process that does its arithmetic ends, so all its memory is free; your items and wishes are remembered.
+The adviser works only in friendly places: your hideout, towns, the Well of Souls, the Vaal Ruins and the like. When you enter any other area it closes and gives back the memory its arithmetic took; your items and wishes are remembered.
 
 It weighs orbs, omens, Essences, Alloys, Abyssal bones, Forgemarks, Bloodvials, Fluxes, the Fracturing Orb and new bases against each other for every state the item can be in, by the rules in the game's own texts. The game does not publish how often each modifier comes; those odds are what players measured (poe2db.tw), and the window says so where only estimates exist. Costs are averages: bad luck costs more. In simulated crafting the real averages were within about 15% of what it promised. It does not count catalysts with the Omen of Catalysing Exaltation, corrupting or sanctifying.
 
@@ -60,14 +60,16 @@ The tracker updates a tab when you open it. It leaves out the guild stash, items
 
 1. Download [`Blood-Exile-2.zip`](../../releases/latest/download/Blood-Exile-2.zip) from the [latest release](../../releases/latest). `app.zip` there is only for the update inside the app.
 2. Unzip it to a folder of your own, for example in Documents. Nothing has to be installed.
-3. Double-click `Start.cmd` in that folder (not inside the zip). The first time a window says that the app is running and shows the main keys.
+3. Double-click **Blood Exile 2** in that folder (not inside the zip). The first time a window says that the app is running and shows the main keys.
 4. Set the game to Windowed Fullscreen or Windowed, click into it and press Ctrl+Alt+G in your hideout.
 
 The app has no window of its own. Its icon, a D in a red ring, sits by the clock; Windows may hide it behind the ^. Click it to see the keys and whether the game was found; right-click it for the league, the options and Quit.
 
-**Nothing happens?** Look for that icon first. If an older version (PoE2 Stash Overlay) is still running, quit it and start again. If Windows shows a blue warning, choose "More info", then "Run anyway". When the app cannot start, it says why and writes it to `error.txt` in its folder.
+**Nothing happens?** Look for that icon first. If an older version is still running, quit it and start again. If Windows shows a blue warning ("Windows protected your PC"), choose "More info", then "Run anyway": the program is not signed, and Windows warns about every new file of that kind. When the app cannot start, it says why and writes it to `error.txt` in its folder.
 
-It needs 64-bit Windows 10 (version 2004) or 11, and the game in windowed or borderless mode. Windows may warn about a file from the internet, because the package is not signed.
+It needs 64-bit Windows 10 (version 2004) or 11, a processor with AVX2 (those the game asks for have it), and the game in windowed or borderless mode. The temple planner also uses Microsoft Edge WebView2, which Windows 11 has and Windows 10 gets with Edge. Everything else is in the folder: no Visual C++ package, no administrator rights.
+
+To remove it, quit it and delete its folder. Your settings are in a folder of their own, named under "Safety".
 
 | Keys (only while the game is in front) | |
 |---|---|
@@ -102,7 +104,7 @@ It needs 64-bit Windows 10 (version 2004) or 11, and the game in windowed or bor
 ## Safety
 
 - It takes a picture of the screen while the game is in front. Pictures stay in memory and are never saved or sent.
-- It reads the game's log. It looks only at the lines about the game's version, areas, levels, passive points and when a character was picked, skips chat, and sends nothing of it anywhere. `guide.py`, which only runs when you start it, also looks at the lines about the scene, the window's focus and who was slain. It finds the log by asking Windows where the running game was started from. In the game's options file it looks up one thing: whether the small map is on.
+- It reads the game's log. It looks only at the lines about the game's version, areas, levels, passive points and when a character was picked, skips chat, and sends nothing of it anywhere. The guide for the command line ("Ask the game's files"), which only runs when you start it, also looks at the lines about the scene, the window's focus and who was slain. It finds the log by asking Windows where the running game was started from. In the game's options file it looks up one thing: whether the small map is on.
 - The overlay is left out of screen shares and recordings. "Show the overlay to my viewers" in the tray menu, under "Streaming", changes that.
 - It looks at what you copy only while the game is in front, and only keeps the text of an item. (Ctrl+C and Ctrl+Alt+C are the game's own keys for copying the item under the mouse.) With "Prices of what I copy" turned off it looks only while Ctrl and Alt are held down. Pictures you give the adviser are read on your PC by Windows' own text reader and not kept.
 - It does not read the game's memory, open the game process, change game files, or click in the game. It presses a key in two cases only, and always the game's own key for copying the item under the mouse. When you press Alt+C, it presses Ctrl+C once. And after you clicked on the item you are crafting, with the crafting adviser open, it presses Ctrl+Alt+C, up to three times, to see what your orb brought; "Look at it again by itself after I click on it" turns that off. It never uses an orb, moves an item or clicks.
@@ -112,7 +114,7 @@ It needs 64-bit Windows 10 (version 2004) or 11, and the game in windowed or bor
 - As with any web request, those sites see your IP address.
 - The list of items you looked up is in a file on your PC.
 - The tracker keeps item names, amounts and values in a file on your PC, never pictures. "Keep stash history" in the tray menu turns it off.
-- Settings, the stash history and the last prices are in `%LOCALAPPDATA%\poe2-stash-overlay`. Delete that folder to reset.
+- Settings, the stash history, the last prices and a short log of what the app did (`log.txt`, begun anew at every start) are in `%LOCALAPPDATA%\poe2-overlay-blood`. Delete that folder to reset. Versions up to 1.6.0 kept them in `%LOCALAPPDATA%\poe2-stash-overlay`: the first start takes them over and leaves the old folder as it is, so delete that one too if you want to begin anew.
 
 Grinding Gear Games does not approve any third-party tool. This project is not affiliated with or endorsed by Grinding Gear Games or poe.ninja. Game names and pictures belong to Grinding Gear Games.
 
@@ -120,26 +122,48 @@ Grinding Gear Games does not approve any third-party tool. This project is not a
 
 Once a day the app asks this repository for its latest release. If there is a newer one, the tray menu shows "Update to … and restart"; nothing is installed until you click it. "Look for updates once a day" in the same menu turns the question off.
 
-Up to version 1.3.0 this app was called PoE2 Stash Overlay. Copies that old do not find the new address by themselves: download the package once more. Your settings, prices and stash history are kept.
+The download has to be exactly the file that GitHub names, and the new version must be able to read all its data before it takes the place of the old one. If anything is in the way, the old version stays and starts again. Where the folder cannot be written to, the menu opens the download page instead.
 
-## Run from source
+**From version 1.6.0 or older:** the same menu entry brings you here. Those versions were another program inside; the new one is `app\Blood Exile 2.exe`, your `Start.cmd` starts it from then on, and the old files are cleared away. Settings, prices and stash history are kept. If you would rather begin with a clean folder, download the package once more.
 
-Python 3.11 or newer on Windows. A copy run this way does not look for updates.
+Up to version 1.3.0 this app was called PoE2 Stash Overlay. Copies older than that do not find the new address by themselves: download the package once more.
 
-    pip install -r requirements.txt
-    pythonw overlay.py
+## Build and run from source
 
-The version before the cheat sheet, 1.2.0, is kept in `archive/1.2.0` on this PC and as the tag `v1.2.0`. Start it with its own `Start.cmd`, but quit the newer one first: they share their settings, and only one runs at a time.
+A copy run this way does not look for updates. It needs 64-bit Windows, the [Visual Studio Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) with "Desktop development with C++", and [Node.js](https://nodejs.org) 22.15 or newer. In this folder:
+
+    powershell -ExecutionPolicy Bypass -File tools\get_blood.ps1
+    build.cmd
+    Start.cmd
+
+The first line fetches the language (Blood 0.0.28) and clang 23.1.7 from their own releases, 400 MB, checks them and puts them into `%LOCALAPPDATA%\Programs`. `build.cmd` makes the program in `%LOCALAPPDATA%\poe2-overlay-blood\program`, and `Start.cmd` starts it with the data of this folder. Run `build.cmd` again after a change, then quit the app and start it anew.
+
+To check and test, in Git Bash:
+
+    cd blood
+    source env.sh
+    blood check
+    blood test
+    node --test ../tests/temple_rules.test.mjs
+
+Some tests read pictures of a real stash, which are not in this repository. Without them they say what they leave out (`blood test --show-output`). `blood/AGENTS.md` says how the parts fit together and how to work on them.
+
+Older versions are the tags up to `v1.6.0`. The one before the cheat sheet, 1.2.0, is also in `archive/1.2.0` on this PC.
 
 ## Ask the game's files
 
-`guide.py` answers on the command line. It opens no window and looks at no picture: where you are comes from the log the game writes, everything else from the game's own tables.
+A guide for the command line. It opens no window and looks at no picture: where you are comes from the log the game writes, everything else from the game's own tables. In Git Bash:
 
-    python guide.py                      where you are, what the game says to do there, and the Ritual chain with the Head of the King
-    python guide.py G1_1 G2_town         the way from one area to another
-    python guide.py find head of the king
-    python guide.py atlas ritual         what the Atlas holds under a word
-    python guide.py maps forest          the maps of the Atlas, all or those with a word
+    cd blood
+    source env.sh
+    blood build guide.say.main -o "$LOCALAPPDATA/poe2-overlay-blood/program/guide.exe"
+    guide() { "$LOCALAPPDATA/poe2-overlay-blood/program/guide.exe" ../data "$@"; }
+
+    guide                            where you are, what the game says to do there, and the Ritual chain with the Head of the King
+    guide G1_1 G2_town               the way from one area to another
+    guide find head of the king
+    guide atlas ritual               what the Atlas holds under a word
+    guide maps forest                the maps of the Atlas, all or those with a word
 
 The log does not say which quests are done, so what comes next is a guess from the areas you entered, and it says so.
 
@@ -152,58 +176,62 @@ Start the game once so that its log names the new version, then:
     node update_sheet.mjs "D:/SteamLibrary/steamapps/common/Path of Exile 2"
     node update_guide.mjs "D:/SteamLibrary/steamapps/common/Path of Exile 2"
 
-It needs Node.js 22 or newer and takes about a minute. It reads the game's files, the public item lists of pathofexile.com and the measured odds on poe2db.tw, and writes `data/sheet.json.gz`. The advice is plain text in `data/guide.txt`; the first lines there explain how it is written. Run the tests afterwards: they notice pages that lost their data.
+It needs Node.js 22 or newer and takes about a minute for each. It reads the game's files, the public item lists of pathofexile.com and the measured odds on poe2db.tw, and writes `data/sheet.json.gz`. The advice is plain text in `data/guide.txt`; the first lines there explain how it is written. Run the tests afterwards: they notice pages that lost their data.
+
+After a new league added items, the small pictures need to be renewed too. In Git Bash:
+
+    cd blood
+    source env.sh
+    blood run pictures.main -- icons
+    blood run pictures.main -- craft
+    blood run pictures.main -- uniques
+
+They come from poe.ninja and the game's own picture server, each once. `blood/pictures/main.blood` says what else can be renewed when a patch changes the lettering, the map symbols or the beacons.
 
 ## Make a release
 
-Put the new number in `VERSION`, commit, then push a tag with the same number:
+Put the new number in `VERSION` and run `build.cmd` once (it writes the number into `blood/app/package.blood` as well), commit both, then push a tag with the same number:
 
     git tag v1.0.1
     git push origin v1.0.1
 
-GitHub builds the package from the source, tells it which repository it came from, and publishes it.
+GitHub fetches Blood and clang, runs all tests, builds the package from the source, tells it which repository it came from, and publishes it. The same source always gives the same files, to the byte. Every push to `main` is checked, tested and built too, without publishing. To build the package on your own PC:
+
+    powershell -ExecutionPolicy Bypass -File tools\build.ps1 -Repository owner/name
+
+It puts `Blood-Exile-2.zip` and `app.zip` into `%LOCALAPPDATA%\poe2-overlay-blood\dist`.
 
 ## Files
 
 | File | What it is |
 |---|---|
-| `overlay.py` | The app: overlay windows, tray, shortcuts |
-| `watcher.py` | Looks at the screen and reports what is open |
-| `reader.py` | Finds the tab and reads the stack sizes |
-| `sheet.py`, `sheet_view.py` | The cheat sheet: its pages and search, and its window |
-| `crafting.py`, `craft_worker.py` | The crafting adviser: the odds, the cheapest way, and its words; it runs in a process of its own |
-| `market.py`, `price_view.py` | What a single item costs, and the window for it |
-| `board.py` | What the windows with pictures share |
-| `itemtext.py` | Reads copied items, pictures and wishes in plain words |
-| `craft_view.py` | The adviser's window and the frame on the item |
-| `spot.py` | Finds the item under the mouse in the bag or stash |
-| `look.py` | Colours, letters and the see-through window all parts share |
-| `hello.py` | The window that says the app is running, and how a second start finds the first |
-| `guide.py` | Direction from the game's own files, on the command line: where you are, what the game says to do there, the way to any area, the Atlas and the Ritual chain |
-| `history.py` | Reads passive points, visited areas and the current area from the game's log |
-| `crystals.py` | Counts the tries at the temple: the console's counter and button, and the beacons on the game's map |
-| `uniques.py` | Reads which unique a Reliquary Vault holds |
-| `mapreader.py` | Finds the bonus symbols on the campaign map |
-| `screen.py` | The Windows calls: screen picture, game window, shortcuts |
-| `prices.py` | Prices from poe.ninja |
-| `tracker.py`, `tracker_view.py` | The stash history and its window |
-| `update.py` | Looks for a newer version in this repository |
-| `temple.py`, `temple_bridge.js`, `temple_skin.css` | Run the temple planner and pass it the screen picture |
+| `Start.cmd`, `build.cmd` | Start the program from this source, and build it |
+| `VERSION` | The number of this version |
+| `blood/` | The program, in the language [Blood](https://blood-lang.org). `blood/AGENTS.md` is the way in for whoever works on it |
+| `blood/app/` | The windows and what ties it together: tray, shortcuts, settings, start |
+| `blood/eyes/` | Reads the picture of the game: the stash, the map, the crystals, the item under the mouse |
+| `blood/win/` | The Windows calls: screen picture, game window, shortcuts, tray, text reader |
+| `blood/book/` | The cheat sheet's pages and search, the game's log, the stash history |
+| `blood/items/` | Reads copied items, pictures and wishes in plain words |
+| `blood/craft/` | The crafting adviser: the odds, the cheapest way, and its words |
+| `blood/trade/` | Prices of poe.ninja and the trade site, your list, uniques, and the update |
+| `blood/temple/` | Runs the temple planner unseen and draws its proposal |
+| `blood/guide/` | Direction from the game's own files, for the command line |
+| `blood/pictures/` | Makes the small pictures in `data/`; not part of the program |
+| `blood/fixtures/` | What several tests read |
 | `temple/` | [a-temple-solver](https://github.com/HonorCodes/a-temple-solver) by HonorCodes, commit `2e22ff1`, with newer placement rules (listed at the top of its `README.md`), MPL-2.0 (`temple/LICENSE`) |
-| `data/core.png` | The picture of the temple runs: the game's own Atziri's Soul Core |
+| `temple_bridge.js`, `temple_skin.css` | Pass the planner the screen picture, and give it the overlay's colours |
 | `data/guide.txt` | The pages and the advice of the cheat sheet, as plain text |
 | `data/sheet.json.gz` | The facts of the cheat sheet, made from the game's files |
-| `data/direction.json.gz` | What `guide.py` knows, made from the game's files |
+| `data/direction.json.gz` | What the guide for the command line knows, made from the game's files |
+| `data/core.png` | The picture of the temple runs: the game's own Atziri's Soul Core |
 | `data/` | Also slot positions, the list of campaign bonuses, and small pictures of what it has to recognise |
-| `tests/` | `python -m unittest discover tests` (the tests that need screen pictures are skipped without them) |
+| `tests/temple_rules.test.mjs` | Tests that the temple planner only proposes what the game accepts |
+| `tools/get_blood.ps1`, `tools/build.ps1` | Fetch what it takes to build, and build the program and the package |
+| `tools/package/` | The short read-me of the package |
 | `tools/update_sheet.mjs`, `tools/gamedata.mjs` | Run after every patch: renews the facts of the cheat sheet |
 | `tools/update_guide.mjs` | Run after every patch: renews `data/direction.json.gz` |
-| `tools/update_icons.py`, `tools/update_craft_icons.py` | Run after a new league adds items |
-| `tests/craft_simulator.py` | Rolls items by the adviser's advice to check its promises |
 | `tools/update_layouts.mjs` | Run if a patch moves the stash slots |
 | `tools/update_about.mjs` | Run if a patch changes what the items do |
-| `tools/update_glyphs.py` | Run if a patch changes the lettering |
-| `tools/update_map.mjs`, `tools/update_map_icons.py` | Run if a patch changes the map symbols |
-| `tools/update_marks.py` | Run if a patch changes the beacons on the game's map or the plaque of its large panels |
-| `tools/build.py`, `tools/package/` | Build the package |
-| `blood/` | The same overlay written anew in the language [Blood](https://blood-lang.org). Its tests pass, but it has not been tried over the game yet, and the package does not contain it. `blood/AGENTS.md` says how to build it |
+| `tools/update_map.mjs` | Run if a patch changes the map symbols, then `blood run pictures.main -- map ../tools/map_icons` |
+| `.github/` | Tests every push to `main`, and makes the release |

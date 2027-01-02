@@ -1,0 +1,182 @@
+/// What the main loop (main.blood) does for the windows that another package adds: see side.blood.
+namespace app
+
+/// Its windows, for `shell`.
+priv fn side_windows(a: App, mut sh: ui.app.Shell<Win, Msg>) {
+    for s in a.side.pages {
+        let (r, _) = a.side.place(s)
+        let (x, y, w, h) = (r.x.to_f64(), r.y.to_f64(), r.w.to_f64(), r.h.to_f64())
+        let kind: ui.app.WindowKind = match s.page.kind {
+            .Panel => .FloatingPanel { size: points(a, w, h), origin: .Some(point(a, x, y)) }
+            .Over => .OverlayHud { size: points(a, w, h), origin: .Some(point(a, x, y)), ignores_mouse: true }
+        }
+        sh.window_with(.Side { n: s.page.win }, if s.page.title.is_empty() { "Blood Exile 2" } else { s.page.title }, ui.app.WindowSpec { kind, screen_share_private: !a.set.share, capacity: 4096 })
+    }
+}
+
+/// Carries out what a click in such a window, or the addition itself, wants.
+priv fn do_side(mut a: App, mut k: Kit, move w: app.side.Wish, mut desk: win.Desk) needs { win.Windows, std.sys.Env, std.sys.Fs } {
+    match move w {
+        .Nothing => ()
+        .Tell { told } => a.side.out.push(move told)
+        .Keys { win: n } => side_keys(a, n)
+        .Game => { let _ = win.to_game() }
+        .Pull { win: n, phase, corner } => {
+            if a.side.pull(n, phase, win.cursor(), corner) is .Tell { told } { a.side.out.push(told) }
+        }
+        .Do { say } => match move say {
+            .Want { words } => {
+                if !a.bench.open { a.side.out.push(.Left { words }); return }
+                a.bench.find = words
+                let go = a.bench.on(.Enter)
+                do_bench(mut a, mut k, move go, desk)
+                if !a.bench.find.is_empty() { a.side.out.push(.Left { words: a.bench.find.clone() }) }
+            }
+            .Price { ask, check } => {
+                let (rates, divine) = match a.shop.book { .Some(b) => (b.rates.clone(), b.divine.clone()), .None => usual_rates() }
+                let _ = k.asks.send(.Offers { turn: app.side.ASKED + ask, check, league: a.set.league.clone(), rates, divine })
+            }
+            .Copy { text } => { let _ = desk.set_clipboard_text(text) }
+            .Menu { .. } => menu(mut a, mut desk)
+            .Show { .. } | .Hide { .. } | .Picture { .. } | .Type { .. } => ()      // `Live.hear` did them
+        }
+    }
+}
+
+/// What things cost about, until the prices of the day are there: in Divine Orbs.
+priv fn usual_rates() -> (Map<str, f64>, Map<str, f64>) {
+    let all = craft.usual()
+    let one = all.get_cloned("Divine Orb") ?? 380.0
+    let divine: Map<str, f64> = Map.new()
+    for n in all.keys_view() { divine.insert(n.clone(), (all.get_cloned(n) ?? 0.0) / one) }
+    let rates: Map<str, f64> = Map.new()
+    rates.insert("exalted", one)
+    (rates, divine)
+}
+
+/// Gives the keyboard to one of these windows. Where its line is no other window can lie, for the click went there.
+priv fn side_keys(a: App, n: u64) needs { win.Windows } {
+    let .Some(s) = a.side.of(n) else { return }
+    let hwnd = win.window_at(s.line_at.0, s.line_at.1)
+    if win.is_ours(hwnd) { let _ = win.bring_to_front(hwnd) }
+}
+
+/// Once in every turn of the loop. True: something is to be drawn anew.
+priv fn side_turn(mut a: App, mut k: Kit, side: Option<app.side.Side>, mut r: ui.app.Runner<Win, Msg>, mut desk: win.Desk, known: bool) -> bool needs { win.Windows, std.sys.Env, std.sys.Fs, ui.WindowHost } {
+    let .Some(s) = side else { return false }
+    let news = false
+    a.side.now = std.perf.now_ns()
+    a.side.dots = a.dots
+    a.side.area = a.ground()
+    while (s.says.try_recv()) is .Ok(x) {
+        match a.side.only(x) { .Some(few) => for n in few { r.invalidate(.Side { n }) }, .None => news = true }
+        let w = a.side.hear(move x)
+        do_side(mut a, mut k, move w, mut desk)
+    }
+    side_notice(mut a, known)
+    a.side.placed()
+    for t in move std.mem.take(mut a.side.out) { s.tell(move t) }
+    if a.side.pages.is_empty() { return news }
+    let (new, keys) = side_view(mut a, k.icons, mut r, win.ours_in_front())
+    for n in keys { side_keys(a, n) }
+    news || new
+}
+
+/// The windows once in every turn: their height, their pictures, the line to write in, and what moves. ours: one of our
+/// windows has the keyboard. Returns whether something is to be drawn anew, and the windows that need the keyboard now.
+priv fn side_view(mut a: App, icons: app.icons.Icons, mut r: ui.app.Runner<Win, Msg>, ours: bool) -> (bool, Vec<u64>) needs { ui.WindowHost } {
+    let news = false
+    let keys: Vec<u64> = []
+    for i in 0..a.side.pages.len() {
+        let n = a.side.pages[i].page.win
+        let id = Win.Side { n }
+        let .Some(at) = r.find_slot(id) else { a.side.pages[i].pics = app.icons.Shown {}; continue }
+        if r.take_slot(at) is .Some(w) {
+            if w.session.scene.rect_of(app.side.end_id()) is .Some(box) { if a.side.measured(n, box.y + box.h) { news = true } }
+            if w.session.scene.rect_of(app.side.line_id()) is .Some(box) {
+                let (place, _) = a.side.place(a.side.pages[i])
+                a.side.pages[i].line_at = (place.x + ((box.x + box.w / 2.0).to_f64() * a.dots).to_i64(), place.y + ((box.y + box.h / 2.0).to_f64() * a.dots).to_i64())
+                if a.side.pages[i].focus {                                  // asked for by the addition
+                    a.side.pages[i].focus = false
+                    let floor = w.session.cmd_floor()
+                    let cmds = w.session.take_cmds()
+                    cmds.focus(app.side.line_id())
+                    w.session.queue_cmds(move cmds)
+                    let _ = w.session.next_send(floor)
+                    w.session.invalidate()
+                    a.side.be_sure(n)
+                    keys.push(n)
+                }
+            }
+            if a.side.pressed(n, w.session.scene.pressed() == app.side.line_id()) {     // also when it had the caret, and only the keyboard went back to the game
+                keys.push(n)
+                a.side.be_sure(n)
+            }
+            r.restore_slot(at, move w)
+        }
+        let names = a.side.pages[i].page.pictures.clone()
+        let shown = std.mem.replace(mut a.side.pages[i].pics, app.icons.Shown {})
+        for name in names {                                                 // those of the addition itself
+            if shown.none.contains(name) || shown.have.contains(name) && !a.side.pages[i].newer.contains(name) { continue }
+            let .Some(p) = a.side.own.get_view(name) else { continue }
+            let new = shown.have.get_cloned(name) ?? ui.ImageId.none()
+            let _ = r.with_window(id) { mut w => new = w.replace_image(new, p.pixels.view_of(), p.w.to_u64(), p.h.to_u64()) }
+            let _ = a.side.pages[i].newer.remove(name)
+            if !new.is_none() { shown.have.insert(name.clone(), new) }
+            r.invalidate(id)
+        }
+        app.icons.give(mut r, id, names, icons, mut shown)
+        a.side.pages[i].pics = move shown
+    }
+    for n in a.side.unsure(ours) { keys.push(n) }
+    for n in a.side.due() { r.invalidate(.Side { n }) }
+    (news, keys)
+}
+
+/// Where the adviser's window is, in pixels of the screen. (Its size is the one that `shell` and the loop give it.)
+priv fn bench_rect(a: App) -> win.Rect { let r = a.rect_of(.Bench); win.Rect { x: r.x.to_i64(), y: r.y.to_i64(), w: r.w.to_i64(), h: r.h.to_i64() } }
+
+/// Tells the addition what is different since the last turn.
+priv fn side_notice(mut a: App, known: bool) {
+    let (covered, large) = (a.hud.covered, a.set.large)
+    let g = a.side.area
+    let place = "$known $covered ${a.aside} $large ${g.x} ${g.y} ${g.w} ${g.h}"
+    if place != a.side.heard.place {
+        a.side.heard.place = place
+        a.side.out.push(.Place { rect: if known { a.rect } else { .None }, area: g, covered, aside: a.aside, large })
+    }
+    if a.set.share != a.side.heard.share {
+        a.side.heard.share = a.set.share
+        a.side.out.push(.Share { on: a.set.share })
+    }
+    let money = "${a.set.league}|${a.set.unit}|${match a.shop.book { .Some(b) => b.when, .None => 0.0 }}"
+    if money != a.side.heard.money {
+        a.side.heard.money = money
+        a.side.out.push(.Money { league: a.set.league.clone(), unit: a.set.unit.clone(), book: a.shop.book.clone() })
+    }
+    let bench: Option<win.Rect> = if a.bench.open { .Some(bench_rect(a)) } else { .None }
+    if bench != a.side.heard.bench {
+        a.side.heard.bench = bench
+        a.side.out.push(.Bench { at: bench })
+    }
+    if !a.bench.open { return }
+    let j = a.bench.jobs[a.bench.at]
+    let .Some(item) = j.item else { a.side.heard.item = ""; return }
+    let which = "${a.bench.at} ${item.rarity} ${item.name} ${item.base} ${item.level} ${item.locked} ${std.text.join([x.text.clone() for x in item.affixes], "/")}"
+    let new = a.side.heard.came || a.side.heard.item != which
+    if new {
+        a.side.out.push(.Item { item: item.clone(), text: if a.side.heard.came { a.side.heard.text.clone() } else { "" }, back: !a.side.heard.came })
+        a.side.heard.came = false
+        a.side.heard.text = ""
+        a.side.heard.item = which
+    }
+    let plan = "${a.bench.at} ${j.turn} ${j.busy} ${j.whole} ${j.way} ${match j.alt { .Some(n) => n.to_i64(), .None => -1 }} ${j.work.len()} ${j.stale}"
+    if new || plan != a.side.heard.plan {
+        let anew = !new && j.turn != a.side.heard.turn
+        a.side.heard.plan = plan
+        a.side.heard.turn = j.turn
+        let shown: Option<craft.Plan> = match j.shown() { .Some(p) => .Some(p.to_owned()), .None => .None }
+        let step: Option<craft.Step> = match j.step() { .Some(s) => .Some(s.to_owned()), .None => .None }
+        a.side.out.push(.Plan { goals: j.goals.clone(), plan: shown, step, work: j.work.clone(), stale: j.stale, last: j.whole, anew })
+    }
+}

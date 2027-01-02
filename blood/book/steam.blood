@@ -1,34 +1,84 @@
-/// Where Steam is, from the Windows registry. A service, so that tests can name a folder of their own.
+/// Where Steam is, where the running game was started from and where the player's papers are. A service, so that tests can
+/// name folders of their own.
 namespace book
 
 pub shareable service Steam default SteamInRegistry {
     /// The folder Steam is installed in, or None.
     fn folder() -> Option<str>
+    /// The folder the running game was started from, or None.
+    fn game() -> Option<str> { .None }
+    /// The player's Documents, or None.
+    fn papers() -> Option<str> { .None }
 }
 
+/// The calls into Windows behind it.
 pub shareable extern service Registry {
     priv fn get_value(key: u64, @ptr path: [u16], @ptr name: [u16], kinds: u32, kind: Option<std.ffi.MutPtr<u32>>, @ptr mut into: [u16], mut size: u32) -> i32 = "RegGetValueW"
+    priv fn named_window(@ptr class: [u16], @ptr title: [u16]) -> u64 = "FindWindowW"
+    priv fn window_process(hwnd: u64, mut pid: u32) -> u32 = "GetWindowThreadProcessId"
+    priv fn ask_system(what: u32, mut name: NameOf, size: u32, used: u64) -> i32 = "NtQuerySystemInformation"
+    priv fn drive_name(@ptr letter: [u16], @ptr mut into: [u16], n: u32) -> u32 = "QueryDosDeviceW"
+    priv fn address_of(@ptr units: [u16]) -> u64 = "book_units_address"
+    priv fn own_process() -> u32 = "GetCurrentProcessId"
 }
 
+@export("book_units_address")
+pub fn units_address(units: std.ffi.Ptr<u16>) -> u64 { units.raw() }
+
+/// SYSTEM_PROCESS_ID_INFORMATION: asks for the name that belongs to a process number.
+@repr(C) @derive(Copy)
+priv struct NameOf { pid: u64, length: u16 = 0, room: u16, gap: u32 = 0, text: u64 }
+
 const CURRENT_USER: u64 = 0xFFFF_FFFF_8000_0001
-const TEXT_ONLY: u32 = 2
+const TEXT_ONLY: u32 = 2                    // folders such as %USERPROFILE% in it are filled in by Windows
 
 pub layer SteamInRegistry: Steam needs { Registry } {
-    fn folder() -> Option<str> {
-        let into: Vec<u16> = Vec.filled(1024, 0)
-        let size: u32 = 2048
-        let path = wide("Software\\Valve\\Steam")
-        let name = wide("SteamPath")
-        if Registry.get_value(CURRENT_USER, path, name, TEXT_ONLY, .None, mut into, mut size) != 0 { return .None }
-        let n: u64 = 0
-        while n < into.len() && into[n] != 0 { n += 1 }
-        .Some(std.utf16.utf16_to_utf8_lossy(into.view_of()[0..n]))
+    fn folder() -> Option<str> { registry_text("Software\\Valve\\Steam", "SteamPath") }
+    fn game() -> Option<str> {
+        let window = Registry.named_window(wide("POEWindowClass"), wide("Path of Exile 2"))
+        let pid: u32 = 0
+        if window == 0 || Registry.window_process(window, mut pid) == 0 { return .None }
+        folder_of(pid)
     }
+    fn papers() -> Option<str> { registry_text("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders", "Personal") }
+}
+
+priv fn registry_text(key: str, name: str) -> Option<str> needs { Registry } {
+    let into: Vec<u16> = Vec.filled(1024, 0)
+    let size: u32 = 2048
+    if Registry.get_value(CURRENT_USER, wide(key), wide(name), TEXT_ONLY, .None, mut into, mut size) != 0 { return .None }
+    .Some(narrow(into))
+}
+
+/// The folder of the program that this process runs, or None. Windows is asked for the name that belongs to the number;
+/// the process itself is not opened for that.
+priv fn folder_of(pid: u32) -> Option<str> needs { Registry } {
+    let text: Vec<u16> = Vec.filled(2000, 0)
+    let name = NameOf { pid: pid.to_u64(), room: 3998, text: Registry.address_of(text) }
+    let answer = Registry.ask_system(88, mut name, 24, 0)
+    let found = narrow(text)
+    if answer != 0 || found.is_empty() { return .None }
+    let letters = "CDEFGHIJKLMNOPQRSTUVWXYZAB"                  // it says \Device\HarddiskVolume3 where the player says C:
+    for i in 0..letters.len() {
+        let letter = letters[i..i + 1]
+        let drive: Vec<u16> = Vec.filled(500, 0)
+        if Registry.drive_name(wide("$letter:"), mut drive, 500) == 0 { continue }
+        let device = narrow(drive)
+        if !device.is_empty() && found.lower().starts_with("${device.lower()}\\") { return .Some(std.path.parent_in(.Windows, "$letter:${found[device.len()..]}") catch { _ => return .None }) }
+    }
+    .None
 }
 
 /// A text as Windows wants it, with the 0 at its end.
 priv fn wide(text: str) -> Vec<u16> {
-    let out: Vec<u16> = [b.to_u16() for b in std.bytes.of_str(text)]
+    let out = std.utf16.utf8_to_utf16(text)
     out.push(0)
     out
+}
+
+/// The text up to the first 0.
+priv fn narrow(units: [u16]) -> str {
+    let n: u64 = 0
+    while n < units.len() && units[n] != 0 { n += 1 }
+    std.utf16.utf16_to_utf8_lossy(units[0..n])
 }

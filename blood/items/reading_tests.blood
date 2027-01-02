@@ -267,3 +267,27 @@ test "from a picture with misreadings" {
     assert class_in(capitals, f) == .Some("Sapphire Ring")
     assert goals_from_lines(capitals, p, []).0.len() == 3
 }
+
+/// As crafting simulators show an item: what its numbers can be instead of the numbers.
+const CLUB: [str; 17] = ["Akoyan Club", "One Hand Maces", "Critical Hit Chance: 5.00%", "Physical Damage: 302-538", "Quality: +20%", "Item Level: 82", "Requires: Level 78, 163 Str", "Gain 5% of Damage as Extra Damage of all Elements",
+    "Generate 1 Glory when you kill an enemy", "(110-154)% increased Physical Damage P1", "15% reduced Attack Speed", "Adds (26-39) to (44-66) Physical Damage P1", "(15-19)% increased Physical Damage P8", "+(16-20) to Accuracy Rating",
+    "+4 to Level of all Melee Skills S1", "(14-16)% increased Attack Speed S1", "Gain (28-35) Mana per enemy killed S2"]
+
+test "a picture from a crafting simulator" {
+    let f = provide { std.sys.Host } { load_facts("../data")? }
+    let p = Pool.new(f, "Akoyan Club")?
+    let (goals, lost) = goals_from_lines(CLUB, p, [key("Generate # Glory when you kill an enemy")])
+    let got: Vec<str> = ["${g.keys[0]} ${g.tier}" for g in goals]
+    assert got == ["p|#% increased physical damage|#% reduced attack speed 1", "p|adds # to # physical damage 1", "p|#% increased physical damage|# to accuracy rating 8", "s|# to level of all melee skills 1", "s|#% increased attack speed 5", "s|gain # mana per enemy killed 2"]
+    assert lost == 1                                                // the rune
+    for x in [("(135—154)% increased Physical Damage", 3i64), ("[170–179]% increased Physical Damage", 1), ("( 26 - 28 )% increased Attack Speed", 1), ("+(451-550) to Accuracy Rating", 1)] {
+        let one = goals_from_lines([x.0.clone()], p, []).0
+        assert one.len() == 1 && one[0].tier == x.1
+    }
+}
+
+test "numbers with a range beside them stay numbers" {
+    assert unspan("+127(120-139) to maximum Life") == ("+127(120-139) to maximum Life", .None)
+    assert unspan("+127 (120-139) to maximum Life").1.is_none()
+    assert unspan("Adds (26-39) to 50 Physical Damage") == ("Adds 32.5 to 50 Physical Damage", .Some([Range { low: 26.0, high: 39.0 }, Range { low: 50.0, high: 50.0 }]))
+}

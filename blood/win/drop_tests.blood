@@ -1,0 +1,33 @@
+/// Files dropped onto a window, without a mouse and without anything on the screen: the message is made as Windows makes it.
+namespace win
+
+/// What Windows sends along with the message: a DROPFILES, then the names, each with a zero, and one more at the end.
+priv fn parcel(files: [str]) -> u64 needs { Os } {
+    let b: Vec<u8> = []
+    for n in [20u32, 0, 0, 0, 1] { b.push_u32_le(n) }
+    for f in files { for u in wide(f) { b.push_u16_le(u) } }
+    b.push_u16_le(0)
+    let h = Os.global_alloc(2, b.len())
+    Os.copy_in(Os.global_lock(h), b, b.len())
+    let _ = Os.global_unlock(h)
+    h
+}
+
+test "files that are dropped onto a window" {
+    provide { Windows } {
+        let d = quiet_desk()?
+        take_files(d.hwnd)
+        assert Os.window_word(d.hwnd, -20) & 0x10 != 0                  // WS_EX_ACCEPTFILES
+        let (one, two) = (parcel(["C:\\Bilder\\Gürtel 1.png"]), parcel(["a.png", "ж\\b.jpg"]))
+        let _ = Os.post(d.hwnd, 0x0233, one, 0)
+        let _ = Os.post(d.hwnd, 0x0312, 7, 0)                           // a key in between stays where it is
+        let _ = Os.post(d.hwnd, 0x0233, two, 0)
+        let m = Message {}
+        for _ in 0..5u64 { while Os.peek_message(mut m, 0, 0, 0, 1) != 0 { let _ = Os.dispatch(m) } }          // as the user interface does it
+        let got: Vec<Event> = []
+        while d.next() is .Some(e) { got.push(e) }
+        assert got.contains(.Dropped { files: ["C:\\Bilder\\Gürtel 1.png"] }) && got.contains(.Dropped { files: ["a.png", "ж\\b.jpg"] })
+        assert got.any { e => e is .Hit { .. } } && got.len() == 3
+        d.close()
+    }
+}

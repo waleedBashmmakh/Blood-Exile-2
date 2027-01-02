@@ -1,0 +1,101 @@
+/// The start of the program: where its data is, an update that waits to be put in place, and what it says when it cannot start.
+///
+///     "Blood Exile 2.exe"                      the data is beside it (the package), or in ../data (blood run app.main)
+///     "Blood Exile 2.exe" FOLDER               the data is there: a copy of the source
+///     "Blood Exile 2.exe" --check [FOLDER]     says whether all its data can be read, and ends. 0: yes
+///     "Blood Exile 2.exe" --settle PROCESS     a new version, started out of `update.new`: takes the old one's place
+///     "Blood Exile 2.exe" --stay               starts without looking for such an update
+namespace app.start
+
+pub enum Begin {
+    /// the windows can open. home: the folder of the program, where its data and VERSION are
+    Run { data: str, home: str }
+    /// there is nothing more to do
+    End { code: u8 }
+    /// the data is not where it has to be: Windows unpacks only the file that was clicked
+    Alone
+}
+
+/// Where VERSION, UPDATE_FROM and the temple's page are: the folder that holds `data`.
+pub fn home_of(data: str) -> str {
+    let d = data.replace("\\", "/")
+    if d.ends_with("/data") && !d.ends_with("../data") { above(d) } else { "$d/.." }
+}
+
+/// The folder of a file; of a drive with its slash, for "P:" alone is another place.
+priv fn above(path: str) -> str { (std.path.parent_in(.Windows, path) catch { _ => "." }).replace("\\", "/") }
+
+/// What this start is for, and the work of a start that opens no window.
+pub fn begin(args: Vec<str>) -> Begin needs { std.sys.Process, std.sys.Fs, trade.Programs } {
+    let own = (std.sys.Process.self_path() catch { std.sys.IoError { .. } => "" }).replace("\\", "/")
+    let folder = above(own)
+    let word = if args.is_empty() { "" } else { args[0].clone() }
+    if word == "--settle" {
+        let old = if args.len() > 1 { std.num.parse_u64(args[1]) ?? 0 } else { 0 }
+        if (std.path.file_name_in(.Windows, folder) ?? "") != trade.NEW { return .End { code: 1 } }
+        return .End { code: if trade.settle(above(folder), old) { 0 } else { 1 } }
+    }
+    let given = args.filter { a => !a.starts_with("--") }
+    let own_data = if folder.ends_with("/") { "${folder}data" } else { "$folder/data" }
+    let beside = std.sys.Fs.exists(own_data) ?? false
+    let data = if !given.is_empty() { given[0].clone() } else if beside { own_data } else { "../data" }
+    if word == "--check" { return .End { code: if wrong(data).is_none() { 0 } else { 1 } } }
+    if given.is_empty() && word != "--stay" && trade.resumed(folder) { return .End { code: 0 } }
+    if std.sys.Fs.exists("$data/layouts.json") ?? false { .Run { data, home: home_of(data) } } else { .Alone }
+}
+
+/// The same for `main`: the data and the folder of the program, or the code to end with. Says what is wrong.
+pub fn first(args: Vec<str>) -> Result<(str, str), u8> needs { std.sys.Process, std.sys.Env, std.sys.Fs, trade.Programs, win.Os } {
+    match begin(args) {
+        .End { code } => .Err(code),
+        .Alone => {
+            win.say("Please unpack the whole zip first: right-click it, choose \"Extract All\", then open the new folder and start Blood Exile 2 there.", true)
+            .Err(1)
+        },
+        .Run { data, home } => {
+            let store = app.settings.folders().0
+            std.sys.Fs.make_dir_all(store) catch { std.sys.IoError { .. } => () }
+            win.log_to("$store/log.txt")
+            .Ok((data, home))
+        },
+    }
+}
+
+/// What of the program's data cannot be read, or `.None` when all is there. This is also what a new version has to answer
+/// before it takes the old one's place, and the last step of the build.
+pub fn wrong(data: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        let _ = items.load_facts(data)?
+        let _ = book.Sheet.new(data, Map.new())?
+        let _ = book.bonuses(data)?
+        let _ = eyes.Eyes.load(data)?
+        let _ = eyes.table(data)?
+        let _ = trade.names(data)?
+        let home = home_of(data)
+        for name in ["$data/layouts.json", "$data/about.json", "$data/core.png", "$data/craft_icons.zip", "$home/VERSION", "$home/temple/index.html", "$home/temple_bridge.js", "$home/temple_skin.css"] { let _ = std.sys.Fs.read(name)? }
+        .None
+    } catch {
+        std.sys.IoError { path, kind } => .Some(path_says(path, kind)),
+        book.Unreadable { file, why } => .Some("$file: $why"),
+        eyes.BadData { what } => .Some(what),
+        trade.Wrong { why } => .Some(why),
+        _ => .Some("the facts of the game are damaged"),
+    }
+}
+
+pub fn path_says(path: str, kind: std.sys.IoKind) -> str { "$path: $kind" }
+
+/// What went wrong, for the player and for whoever helps.
+pub fn sorry(why: str, home: str) needs { std.sys.Fs, win.Os } {
+    let file = "$home/error.txt"
+    let kept = try { std.sys.Fs.write_atomic(file, std.bytes.of_str("$why\n"))?; true } catch { std.sys.IoError { .. } => false }
+    win.say("Blood Exile 2 could not start.\n\n$why${if kept { "\n\nThis message is also in\n$file" } else { "" }}\n\nWas the whole zip unpacked? If so, unpack it once more into a new folder.", true)
+}
+
+/// Clears away what an update left behind, on a thread of its own.
+pub struct Cleaner { pub home: str }
+
+pub fn clean(move c: Cleaner) needs { std.sys.Fs, win.Windows } {
+    win.calm_thread()
+    trade.tidy(c.home)
+}

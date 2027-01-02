@@ -1,0 +1,62 @@
+/// Arrays for ../data/*.npz, as numpy writes and `eyes` reads them: a zip file with one .npy file for each.
+namespace pictures
+
+pub struct Arrays { priv out: zip.Archive }
+
+pub fn Arrays.new() -> Arrays { Arrays { out: zip.Archive.new() } }
+
+/// kind: numpy's name of the type, such as |u1 or <f8. shape: the sides; empty for a single number.
+pub fn Arrays.put(mut a: Arrays, name: str, kind: str, shape: [u64], bytes: [u8]) fails { zip.Error } {
+    let sides = ""
+    for n in shape { sides.push("$n, ") }
+    // one side is written (3,) and more are written (3, 4)
+    let inside = if shape.len == 1 { "${shape[0]}," } else if shape.len == 0 { "" } else { sides[0..sides.len() - 2].clone() }
+    let head = "{'descr': '$kind', 'fortran_order': False, 'shape': ($inside), }"
+    while (10 + head.len() + 1) % 64 != 0 { head.push(" ") }
+    head.push("\n")
+    let all: Vec<u8> = [0x93, 'N', 'U', 'M', 'P', 'Y', 1, 0]
+    all.push((head.len() & 0xFF).to_u8())
+    all.push((head.len() >> 8).to_u8())
+    all.push_bytes(std.bytes.of_str(head))
+    all.push_bytes(bytes)
+    a.out.put("$name.npy", all, .Deflated)?
+}
+
+/// Texts, 4 bytes a letter and filled up with zeros to the longest.
+pub fn Arrays.texts(mut a: Arrays, name: str, all: [str]) fails { zip.Error } {
+    let wide: u64 = 1
+    for t in all { wide = std.num.max(wide, letters(t)) }
+    let bytes: Vec<u8> = []
+    for t in all {
+        for c in t.chars() {
+            let n: u32 = c
+            number(mut bytes, n.to_u64(), 4)
+        }
+        number(mut bytes, 0, (wide - letters(t)) * 4)
+    }
+    a.put(name, "<U$wide", [all.len], bytes)?
+}
+
+priv fn letters(t: str) -> u64 {
+    let n: u64 = 0
+    for _ in t.chars() { n += 1 }
+    n
+}
+
+pub fn Arrays.int(mut a: Arrays, name: str, value: u64) fails { zip.Error } {
+    let bytes: Vec<u8> = []
+    number(mut bytes, value, 8)
+    a.put(name, "<i8", [], bytes)?
+}
+
+pub fn Arrays.reals(mut a: Arrays, name: str, all: [f64]) fails { zip.Error } {
+    let bytes: Vec<u8> = []
+    for x in all { number(mut bytes, std.f64.to_bits(x), 8) }
+    a.put(name, "<f8", [all.len], bytes)?
+}
+
+priv fn number(mut out: Vec<u8>, value: u64, bytes: u64) {
+    for i in 0..bytes { out.push(if i < 8 { ((value >> (8 * i)) & 0xFF).to_u8() } else { 0 }) }
+}
+
+pub fn Arrays.pack(a: Arrays) -> Vec<u8> { zip.Archive.to_bytes(a.out) }

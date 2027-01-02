@@ -1,5 +1,5 @@
 /// The overlay in Blood. Each member is one part; `app` puts them together.
 Workspace {
-    members: ["items", "craft", "trade", "book", "guide", "guide/say", "eyes", "win", "app", "temple"]
+    members: ["items", "craft", "craft/simulator", "trade", "book", "guide", "guide/say", "eyes", "win", "app", "temple", "pictures"]
     toolchain: "0.0.28"
 }

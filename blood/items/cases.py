@@ -103,6 +103,9 @@ def answer(what, *a):
         return [[I.kind_of(list(a), FACTS) or "none"]]
     if what == "line":
         return [[I.key(a[0]), I.shown(a[0]), I.clean(a[0]), *map(num, I.numbers(a[0]))]]
+    if what == "range":
+        plain, every = I.unspan(a[0])
+        return [[plain, "-" if every is None else " ".join(f"{num(x)}..{num(y)}" for x, y in every)]]
     if what == "suggest":
         return [[l.key, f"{s:.6f}"] for s, l in I.suggestions(a[1], pool(a[0]), 100, int(a[2]))]
     if what == "words":
@@ -138,6 +141,22 @@ def picture(found):
 class Inputs:
     def __init__(self, seed):
         self.dice = random.Random(seed)
+
+    def ranges(self, parts):
+        """The lines of a modifier with what its numbers can be instead of numbers, as crafting simulators show it."""
+        d, out = self.dice, []
+        sep, (left_, right_), pad = d.choice(("-", "-", "—", "–", " - ", "−")), d.choice(("()", "()", "[]")), d.choice(("", "", "", " "))
+        for text, ranges in parts:
+            left = iter(ranges)
+
+            def fill(_):
+                r = next(left, None)
+                if r is None:
+                    return "#"
+                a, b = sorted(map(abs, r))
+                return f"{a:g}" if a == b else str(d.randint(int(a), int(b))) if d.random() < .05 else f"{left_}{pad}{a:g}{sep}{b:g}{pad}{right_}"
+            out.append(re.sub("#", fill, text) + d.choice(("", "", f" {d.choice('PST')}{d.randint(1, 13)}")))
+        return out
 
     def roll(self, parts, plain):
         """The lines of a modifier with numbers it can have, as the game writes them with or without its ranges."""
@@ -212,7 +231,7 @@ class Inputs:
             line = line[:k] + line[k + 1:]
         return line
 
-    def lines(self, base):
+    def lines(self, base, spans=False):
         d, p, out = self.dice, pool(base), []
         if d.random() < .6:
             out += [d.choice(("Doom Loop", base.upper(), f"Superior {base}")), base, "Item Level: 81"]
@@ -220,7 +239,8 @@ class Inputs:
         if own and d.random() < .5:
             out += [t.replace("#", "7") for t in own]
         for l in d.sample(list(p.ladders.values()), min(len(p.ladders), d.randint(1, 7))):
-            for t in self.roll(d.choice(l.mods or l.special).parts, d.random() < .7):
+            one = d.choice(l.mods or l.special).parts
+            for t in self.ranges(one) if spans else self.roll(one, d.random() < .7):
                 if len(t) > 40 and d.random() < .5:         # a long one goes on in the next line
                     k = t.index(" ", 25) if " " in t[25:] else len(t)
                     out += [self.misread(t[:k]), t[k + 1:]]
@@ -276,13 +296,19 @@ WISHES = (("Sapphire Ring", "life, 2 res, rarity"), ("Sapphire Ring", "max life 
           *(("Sapphire Ring", t) for t in ("2 res", "2x res", "res x2", "res", "4 res", "5 res", "triple res", "2 res 40", "es", "damage", "fire res t3, any res t3", "fire res, 2 res", "2 res t99", "life, blorp, fire res", "life, fire res", "", " , ;",
                                            "any res, fire res, cold res, light res", "life, life", "all res", "life t0", "life t99999999999999999999", "LIFE T1", "İnt", "fire res 40 and any res", "3 res, 2 res", "res x2 t2, fire res", "life 9999", "life 120-139", "٣ res")),
           ("Tattered Robe", "es"), ("Ruby", "all res"), ("Ruby", "2 res"), ("Laced Boots", "all res 30"), ("Laced Boots", "life t1, fire res t2, cold res t3, chaos res t3, ms"))
-PICTURES = (("Sapphire Ring", "own", "Sapphire Ring", "Item Level: 81", "+27% to Cold Resistance", "+127 to maximum Life", "+38% to Fire Resistance"), ("Sapphire Ring", "", "+127 to maximum Life T1", "+38% to Fire Resistance [S2]"),
+CLUB = ("Akoyan Club", "One Hand Maces", "Critical Hit Chance: 5.00%", "Physical Damage: 302-538", "Quality: +20%", "Item Level: 82", "Requires: Level 78, 163 Str", "Gain 5% of Damage as Extra Damage of all Elements",
+        "Generate 1 Glory when you kill an enemy", "(110-154)% increased Physical Damage P1", "15% reduced Attack Speed", "Adds (26-39) to (44-66) Physical Damage P1", "(15-19)% increased Physical Damage P8", "+(16-20) to Accuracy Rating",
+        "+4 to Level of all Melee Skills S1", "(14-16)% increased Attack Speed S1", "Gain (28-35) Mana per enemy killed S2")         # as crafting simulators show it
+PICTURES = (("Akoyan Club", "own", *CLUB), ("Akoyan Club", "", *CLUB), *(("Akoyan Club", "", l) for l in ("(135—154)% increased Physical Damage", "[170–179]% increased Physical Damage", "( 26 - 28 )% increased Attack Speed", "+(451-550) to Accuracy Rating")),
+            ("Sapphire Ring", "own", "Sapphire Ring", "Item Level: 81", "+27% to Cold Resistance", "+127 to maximum Life", "+38% to Fire Resistance"), ("Sapphire Ring", "", "+127 to maximum Life T1", "+38% to Fire Resistance [S2]"),
             ("Sapphire Ring", "", "+127 (120-139) to maximum Life", "+38(36-40)% to Fire Resistance"), ("Sapphire Ring", "", "+27% to Cold Resistance", "+127 to maximum Life", "+43% to Cold Resistance"),
             ("Sapphire Ring", "", "Doom Loop", "Sapphire Ring", "Item Level: 81", "P1 +l27 to maximum Life", "S2 +38 % to Fire Resistance", "+6 to lntelligence", "Corrupted"),
             ("Sapphire Ring", "", "DOOM LOOP", "SAPPHIRE RING", "ITEM LEVEL: 81", "P1 +L27 TO MAXIMUM LIFE", "S2 +38 % TO FIRE RESISTANCE", "+6 TO LNTELLIGENCE", "CORRUPTED"), ("Sapphire Ring", "own"), ("Sapphire Ring", "", "", "x", "+5"),
             ("Sapphire Ring", "", "+22% to Chaos Resistance", "17% increased Rarity of Items found", "+99 to something else", "5% increased nothing"))
 LINES = ("", " ", "+45 to maximum Life", "−5% to Fire Resistance", "Adds 5(3-8) to 12(10–15) Physical Damage", "+1.5(1-2) x", "5(-3-4)", "5(3-)", "5(3-4", "++5", "+-5", "1.2.3", "5.", ".5", "٣٤(١-٢)% x", "5  \t x\u00a0y ", "İ 5 K", "\x1c7\x1c", "P1: +l27 to maximum Life",
          "• * [P2] S1 +5", "+38 % x [T1]", "5 (1-2) x (3 – 4)", "1O% x 2O", "|5 l5 5I% I", "xyz abc [1.5-2.5]", "abc def (1-2) 3-4", "T12", "T123 x", "a—b–c’d", "5(1-2)(3-4)", "日5本", "5%  %", "1,234", "-5(−3-−4)", "+#5", "# + # +#")
+RANGES = ("+127(120-139) to maximum Life", "+127 (120-139) to maximum Life", "Adds (26-39) to 50 Physical Damage", "(110-154)% increased", "(110-154) % increased", "+(16-20) to x", "-(3-5)% y", "−(3−5)% y", "[1.5 – 2.5]% z", "(1-2)(3-4) a", "(1-2)", "(1-2) 3",
+          "5% (1-2) b", "5 (1-2)c", "x(1-2)c", "a (1-2)-(3-4)% b", "(0.5-1)% of (100-200) x (7-7) y", "Level (1-2", "(1000000-3000001) x", "9.(1-2)% x", "")
 NUMBERS = ("0", "1", "-1", "0.1", "1.25", "2.675", "100000", "999999", "1000000", "1234567", "123456.5", "0.0001", "0.00001234", "12.34567", "99.99995", "9.999995", "0.99999951", "33.333333", "1e15", "0.05", "0.15", "0.25", "0.35", "6.65", "8.45", "-2.25", "1e-7", "100000.5")
 
 
@@ -300,12 +326,15 @@ def asked(seed, many):
     for _ in range(6 * many):
         base = d.choice(KINDS)
         lines.append(("lines", base, d.choice(("", "own")), *x.lines(base)))
+    for _ in range(2 * many):
+        base = d.choice(KINDS)
+        lines.append(("lines", base, d.choice(("", "own")), *x.lines(base, True)))
     lines += [("base", t) for t in ("Superior Sapphire Ring", "Virile Sapphire Ring of Magma", "Doom Loop", "SAPPHIRE RING", "Saphire Rng", "sapphire rings", "Ruby", "Rubi", "a Ruby b", "", "Superior", "SUPERIOR  LACED BOOTS", "Time-Lost Ruby")]
     for _ in range(3 * many):
         lines.append(("base", *(x.misread(b) for b in ("Doom Loop", d.choice(("", "Superior ", "Virile ")) + d.choice(BASES) + d.choice(("", " of Magma"))))))
         lines.append(("base", x.misread(d.choice(BASES))))
     lines += [("kind", *x.lines(d.choice(KINDS))) for _ in range(many)]
-    small = [("line", t) for t in LINES] + [("number", t) for t in NUMBERS] + [("pool", b) for b in KINDS] + [("whole pool", "Sapphire Ring")]
+    small = [("line", t) for t in LINES] + [("range", t) for t in RANGES] + [("number", t) for t in NUMBERS] + [("pool", b) for b in KINDS] + [("whole pool", "Sapphire Ring")]
     small += [("line", x.misread(d.choice(x.lines(d.choice(KINDS))))) for _ in range(3 * many)]
     ring, plain, bow = known()[:3]
     small += [("same", a, b) for a, b in ((ring, ring), (ring, plain), (ring, bow), (bow, ring), (known()[22], ring), (ring, known()[22]), (known()[22], known()[22]), (known()[3], ring))]

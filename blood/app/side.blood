@@ -1,0 +1,601 @@
+/// Windows that another package adds to the overlay. Such an addition lives on a thread of its own: it hears through one
+/// channel what happens (`Told`), and says through another what is to be shown or done (`Say`). The overlay draws its
+/// windows, moves them, and hands it every click. Without an addition nothing of this costs anything.
+///
+/// How one is made: `Side.new(draw)` gives the overlay's end, for `app.run_with`, and the addition's end, a `Mate`. The
+/// addition waits in `mate.hear(ms)` and answers with `mate.say(..)`. Its windows are `Page`s. `draw` is an ordinary function
+/// that draws all of them: it gets the page's `ink` and `Tools` (`t.win` says which window), and makes things clickable
+/// with `act`. (One for all, because a function cannot travel through a channel, Blood 0.0.28.)
+namespace app.side
+
+pub enum Told {
+    /// the first of all: what wakes the overlay after a `Say` (`Mate` does it), and the folder of its settings
+    Start { bell: win.Bell, folder: str }
+    /// where the game is while it is in front; covered: a panel of the game fills its screen; aside: another program lies over
+    /// the game. area: where windows have to stay (the game, also while it is not in front, or the screen without its
+    /// taskbar). large: the player wants larger letters (see `scale`)
+    Place { rect: Option<win.Rect>, area: win.Rect, covered: bool, aside: bool, large: bool }
+    /// our windows are on pictures of the screen now, for a stream, or not any more
+    Share { on: bool }
+    /// new prices, another league or another unit
+    Money { league: str, unit: str, book: Option<trade.Book> }
+    /// an item came to the adviser; text: as the game copied it, or "" when it did not come from a copy.
+    /// back: the player only went back to an item that was there already
+    Item { item: items.Item, text: str, back: bool }
+    /// the wishes for that item and the adviser's plan for them, of the way the player looks at; `.None`: it still works on it.
+    /// stale: the plan is from before the last step. step: the one that is shown now. work: what was done so far.
+    /// last: nothing more comes for these wishes. anew: the player changed what they want
+    Plan { goals: Vec<items.Goal>, plan: Option<craft.Plan>, step: Option<craft.Step>, work: Vec<app.bench.Work>, stale: bool, last: bool, anew: bool }
+    /// the adviser's window, in pixels of the screen; `.None`: it is closed
+    Bench { at: Option<win.Rect> }
+    /// the answer to `Say.Price`; note: why there is none
+    Priced { ask: u64, check: trade.Check, note: str }
+    /// what the adviser did not understand of a `Say.Want`; it stands in its line now
+    Left { words: str }
+    /// a click on something of window `win`: `act` is what the drawing gave that place
+    Click { win: u64, act: str }
+    /// Enter in the line of window `win`
+    Typed { win: u64, text: str }
+    /// the player moved window `win` or made it larger; corner in pixels, size as `Page.scale`, 0: the usual size again
+    Moved { win: u64, at: (f64, f64), scale: f64 }
+    /// window `win` lies there now: it grew with what it has to say, or had to stay inside the game
+    Placed { win: u64, at: win.Rect }
+    /// a row of its part of the tray menu
+    Menu { row: u64 }
+    /// never from the overlay: another thread of the addition has something, and woke it with this (`Mate.again`)
+    Again
+    /// the program ends: save, stop what you started, and end the thread
+    Quit
+}
+
+pub enum Say {
+    /// shows a window, or draws it anew
+    Show { page: Page }
+    Hide { win: u64 }
+    /// a picture for `Page.pictures`, as red, green, blue, alpha; one with the same name takes the place of the old
+    Picture { name: str, w: u32, h: u32, rgba: Vec<u8> }
+    /// puts a wish on the adviser's list, as if the player had typed it
+    Want { words: str }
+    /// asks the trade site, through the overlay's own line there, so that its limits hold for both together
+    Price { ask: u64, check: trade.Check }
+    Copy { text: str }
+    /// gives the keyboard to the line of window `win`, or (`.None`) back to the game
+    Type { win: Option<u64> }
+    /// its own part of the tray menu: a heading and its rows (text, ticked)
+    Menu { head: str, rows: Vec<(str, bool)> }
+}
+
+@derive(Copy, Eq) pub enum Kind {
+    /// an ordinary window of ours: it takes clicks and can be moved
+    Panel
+    /// lies over the game, and every click goes through it
+    Over
+}
+
+/// A window of the addition, as it has to look now.
+pub struct Page {
+    /// its number, chosen by the addition
+    pub win: u64
+    pub kind: Kind = .Panel
+    pub title: str = ""
+    /// its corner and size, in pixels of the screen. An ordinary window is kept whole inside the game.
+    pub at: (f64, f64)
+    pub size: (f64, f64)
+    /// how large everything in it is drawn: `size` is meant for this scale
+    pub scale: f64 = 1.0
+    /// as tall as what it has to say, and `size.1` is only the least
+    pub fit: bool = false
+    pub ink: Ink = Ink {}
+    /// the grey words in the line to write in; `.None`: it has no line
+    pub line: Option<str> = .None
+    /// so many letters fit into it
+    pub most: u64 = 400
+    /// pictures that `draw` uses, by name: the overlay's own, or those of `Say.Picture`
+    pub pictures: Vec<str> = []
+    /// it moves by itself: so many drawings a second. 0: only when it changes
+    pub often: u32 = 0
+}
+
+/// What `draw` needs, in an order that only the addition knows.
+pub struct Ink { pub words: Vec<str> = [], pub numbers: Vec<f64> = [] }
+
+/// What a drawing gets besides its page.
+pub struct Tools {
+    pub win: u64 = 0
+    /// the window's size in pixels of the screen, and how many of them are one point of `ui`
+    pub size: (f64, f64)
+    pub scale: f64 = 1.0
+    pub dots: f64 = 1.0
+    /// seconds since the window was shown, for what moves
+    pub age: f64 = 0.0
+    pub pictures: app.icons.Shown = app.icons.Shown {}
+    /// what stands in the line to write in, and the grey words while nothing does
+    pub typed: str = ""
+    pub grey: str = ""
+}
+
+/// A length of the page's own measure (pixels at scale 1) in points of `ui`.
+pub fn Tools.pt(t: Tools, x: f64) -> f32 { (x * t.scale / t.dots).to_f32() }
+/// Pixels of the screen in points of `ui`.
+pub fn Tools.px(t: Tools, x: f64) -> f32 { (x / t.dots).to_f32() }
+/// Letters of this size, whole pixels and never too small to read.
+pub fn Tools.face(t: Tools, px: f64, bold: bool = false, align: ui.TextAlign = .Left) -> ui.Font {
+    app.look.face((std.f64.max(9.0, std.f64.round_ties_even(px * t.scale)) / t.dots).to_f32(), bold, align)
+}
+/// How large windows are drawn with a game of this height, never too small to read. size: what the player made of it, 1 is as usual.
+pub fn scale(height: i64, size: Option<f64>, large: bool) -> f64 {
+    let h = height.to_f64()
+    std.f64.min(std.f64.max(h / 1600.0, 0.82) * (size ?? (if large { 1.5 } else { 1.0 })), h / 900.0)
+}
+/// The message of a click: the addition hears `Told.Click` with these words.
+pub fn act(t: Tools, what: str) -> app.Msg { .Side { m: .Act { win: t.win, act: what.clone() } } }
+
+// ---------- the two ends ----------
+/// The overlay's end.
+pub linear struct Side { pub ears: std.sync.Sink<Told>, pub says: std.sync.Channel<Say>, pub draw: fn(Ink, Tools, mut ui.View<app.Msg>) -> () }
+
+/// The addition's end.
+pub linear struct Mate { pub told: std.sync.Channel<Told>, pub says: std.sync.Sink<Say>, pub bell: Option<win.Bell> = .None }
+
+pub fn Side.new(draw: fn(Ink, Tools, mut ui.View<app.Msg>) -> ()) -> (Side, Mate) {
+    let told = std.sync.Channel.unbounded<Told>()
+    let says = std.sync.Channel.unbounded<Say>()
+    let (ears, mouth) = (told.sink(), says.sink())
+    (Side { ears: move ears, says: move says, draw }, Mate { told: move told, says: move mouth })
+}
+
+pub fn Side.tell(s: Side, move t: Told) { let _ = s.ears.send(move t) }
+
+/// The end: the addition hears it, and nothing it says is waited for.
+pub fn Side.close(move s: Side) {
+    s.tell(.Quit)
+    let Side { ears, says, .. } = move s
+    ears.release()
+    says.close()
+    says.release()
+}
+
+/// Waits for what happens, at most `ms`. `.None`: nothing did. When the overlay is gone it is `.Quit`.
+pub fn Mate.hear(mut m: Mate, ms: u64) -> Option<Told> {
+    let got = m.told.recv_timeout(ms * 1_000_000)
+    match move got {
+        .Ok(t) => {
+            if t is .Start { bell, .. } { m.bell = .Some(bell) }
+            .Some(move t)
+        }
+        .Err(e) => if e is .Timeout { .None } else { .Some(.Quit) }
+    }
+}
+
+pub fn Mate.say(m: Mate, move s: Say) needs { win.Windows } {
+    let _ = m.says.send(move s)
+    if m.bell is .Some(b) { b.ring() }
+}
+
+/// For a second thread of the addition: whatever it sends here ends `hear`. `.Again` is meant for that.
+pub fn Mate.again(m: Mate) -> std.sync.Sink<Told> { m.told.sink() }
+
+pub fn Mate.close(move m: Mate) {
+    let Mate { told, says, .. } = move m
+    says.release()
+    told.close()
+    told.release()
+}
+
+// ---------- the windows while they are open ----------
+/// What the player does in such a window.
+@derive(Eq) pub enum Msg {
+    Act { win: u64, act: str }
+    /// what stands in its line now; Enter and Escape there; a click into it
+    Line { win: u64, text: str }
+    Enter { win: u64 }
+    Escape { win: u64 }
+    Press { win: u64 }
+    /// it is moved; its corner is pulled, or clicked twice; Ctrl and the wheel
+    Move { win: u64, phase: app.Phase }
+    Corner { win: u64, phase: app.Phase }
+    Usual { win: u64 }
+    Wheel { win: u64, up: bool }
+}
+
+/// What the main loop has to do for it.
+pub enum Wish {
+    Nothing
+    Tell { told: Told }
+    /// this window needs the keyboard; the game gets it back
+    Keys { win: u64 }
+    Game
+    /// it is in the player's hand: the main loop knows where the mouse is, see `Live.pull`
+    Pull { win: u64, phase: app.Phase, corner: bool }
+    /// of a `Say`: what only the main loop can do
+    Do { say: Say }
+}
+
+/// One window that is open.
+pub struct Shown {
+    pub page: Page
+    /// where it is and how large, also while the player has it in the hand
+    pub at: (f64, f64)
+    pub scale: f64
+    pub typed: str = ""
+    /// when it was opened and drawn last, in nanoseconds
+    since: u64
+    drawn: u64
+    /// what it has to say is so tall at scale 1, in pixels; 0: not known yet
+    tall: f64 = 0.0
+    /// where the addition heard that it lies
+    told: Option<win.Rect> = .None
+    /// where the addition had it before the player moved it: a page that still says so is an old one
+    old: Option<((f64, f64), f64)> = .None
+    pub pics: app.icons.Shown = app.icons.Shown {}
+    /// these of the addition's pictures came anew
+    pub newer: Set<str> = Set.new()
+    /// the button is down on the line; the caret has to go there
+    press: bool = false
+    pub focus: bool = false
+    /// the middle of its line, in pixels of the screen
+    pub line_at: (i64, i64)
+    /// when to look whether the keyboard really came, in nanoseconds, and how many more times
+    sure: Option<(u64, u64)> = .None
+}
+
+/// A window in the player's hand: where the mouse was, and the window.
+struct Hold { win: u64, mouse: (i64, i64), from_: (f64, f64), scale: f64, size: (f64, f64), corner: bool, going: bool = false }
+
+/// All of it, in the overlay's state.
+pub struct Live {
+    pub pages: Vec<Shown> = []
+    pub head: str = ""
+    pub rows: Vec<(str, bool)> = []
+    /// the pictures of `Say.Picture`, and those that are newer than what the windows have
+    pub own: Map<str, image.Image> = Map.new()
+    hold: Option<Hold> = .None
+    /// the time of this turn, in nanoseconds: a drawing cannot ask
+    pub now: u64 = 0
+    /// the game, or the screen without its taskbar: where the windows have to stay. And how many pixels are one point of `ui`.
+    pub area: win.Rect = win.Rect { x: 0, y: 0, w: 1920, h: 1080 }
+    pub dots: f64 = 1.0
+    /// what the addition has to hear, and what it heard last, so that it hears everything only once
+    pub out: Vec<Told> = []
+    pub heard: Heard = Heard {}
+}
+
+pub struct Heard {
+    pub share: bool = false
+    /// an item is on its way to the adviser; its text
+    pub came: bool = false
+    pub text: str = ""
+    pub place: str = ""
+    pub money: str = ""
+    /// which item of the adviser it was, which question about it, and which plan
+    pub item: str = ""
+    pub turn: u64 = 0
+    pub plan: str = ""
+    pub bench: Option<win.Rect> = .None
+}
+
+pub fn Live.of(l: Live, win: u64) -> Option<view Shown> {
+    for i in 0..l.pages.len() { if l.pages[i].page.win == win { return .Some(l.pages[i]) } }
+    .None
+}
+priv fn Live.at(l: Live, win: u64) -> Option<u64> { l.pages.find_index { s => s.page.win == win } }
+
+/// What a `Say` changes here; the rest comes back for the main loop.
+pub fn Live.hear(mut l: Live, move s: Say) -> Wish {
+    match move s {
+        .Show { page } => l.show(move page)
+        .Hide { win } => {
+            l.pages.retain { p => p.page.win != win }
+            if l.hold is .Some(h) && h.win == win { l.hold = .None }
+        }
+        .Picture { name, w, h, rgba } => {
+            for i in 0..l.pages.len() { let _ = l.pages[i].pics.none.remove(name); let _ = l.pages[i].newer.insert(name.clone()) }
+            if w > 0 && h > 0 && rgba.len() == w.to_u64() * h.to_u64() * 4 { l.own.insert(move name, image.Image { w, h, pixels: move rgba }) }
+        }
+        .Menu { head, rows } => {
+            l.head = move head
+            l.rows = move rows
+            return .Do { say: .Menu { head: "", rows: [] } }
+        }
+        .Type { win } => {
+            let .Some(n) = win else { return .Game }
+            let .Some(i) = l.at(n) else { return .Nothing }
+            l.pages[i].focus = true
+            return .Keys { win: n }
+        }
+        .Want { words } => return .Do { say: .Want { words } }
+        .Price { ask, check } => return .Do { say: .Price { ask, check } }
+        .Copy { text } => return .Do { say: .Copy { text } }
+    }
+    .Nothing
+}
+
+/// Which windows have to be drawn anew for it; `.None`: all, for more than the inside of one window changes. Something that
+/// moves by itself so costs only its own window.
+pub fn Live.only(l: Live, s: Say) -> Option<Vec<u64>> {
+    match s {
+        .Picture { .. } => .Some([])                                    // where it is used it is drawn when it is there
+        .Show { page } => {
+            let .Some(i) = l.at(page.win) else { return .None }
+            let p = l.pages[i].page
+            if p.at == page.at && p.size == page.size && p.scale == page.scale && p.kind == page.kind && p.fit == page.fit && p.title == page.title { .Some([page.win]) } else { .None }
+        }
+        _ => .None
+    }
+}
+
+/// Where the ordinary windows lie, when that is new for the addition. Not while the player has one in the hand.
+pub fn Live.placed(mut l: Live) {
+    for i in 0..l.pages.len() {
+        if l.pages[i].page.kind is .Over || l.pages[i].page.fit && l.pages[i].tall == 0.0 { continue }
+        if l.hold is .Some(h) && h.win == l.pages[i].page.win { continue }
+        let (r, _) = l.place(l.pages[i])
+        if l.pages[i].told == .Some(r) { continue }
+        l.pages[i].told = .Some(r)
+        l.out.push(.Placed { win: l.pages[i].page.win, at: r })
+    }
+}
+
+priv fn Live.show(mut l: Live, move page: Page) {
+    let .Some(i) = l.at(page.win) else {
+        let (at, scale) = (page.at, page.scale)
+        l.pages.push(Shown { page: move page, at, scale, since: l.now, drawn: l.now, line_at: (0, 0) })
+        return
+    }
+    let held = match l.hold { .Some(h) => h.win == page.win, .None => false }
+    let old = match l.pages[i].old { .Some(o) => o.0 == page.at && o.1 == page.scale, .None => false }
+    if !held && !old {
+        l.pages[i].at = page.at
+        l.pages[i].scale = page.scale
+        l.pages[i].old = .None
+    }
+    l.pages[i].page = move page
+}
+
+/// How large it is now: with its contents, and with what the player made of it. Smaller letters when it is too tall for the screen.
+pub fn Live.place(l: Live, s: Shown) -> (win.Rect, f64) {
+    let p = s.page
+    let scale = s.scale
+    if p.kind is .Over { return (win.Rect { x: s.at.0.to_i64(), y: s.at.1.to_i64(), w: p.size.0.to_i64(), h: p.size.1.to_i64() }, scale) }
+    let room = l.area.h.to_f64() - 16.0
+    if p.fit && s.tall * scale > room && scale > 0.5 { scale = std.f64.max(0.5, scale * room / (s.tall * scale) * 0.98) }
+    let k = scale / std.f64.max(0.01, p.scale)
+    let w = std.f64.round_ties_even(p.size.0 * k)
+    let h = std.f64.round_ties_even(if p.fit { std.f64.max(s.tall * scale, p.size.1 * k) } else { p.size.1 * k })
+    let (x, y) = s.at
+    let free = match l.hold { .Some(o) => o.win == p.win, .None => false }
+    if !free {
+        let (left, top) = (l.area.x.to_f64(), l.area.y.to_f64() + 4.0)
+        x = std.f64.min(std.f64.max(x, left), std.f64.max(left, left + l.area.w.to_f64() - w))
+        y = std.f64.min(std.f64.max(y, top), std.f64.max(top, top + l.area.h.to_f64() - h - 8.0))
+    }
+    (win.Rect { x: std.f64.round_ties_even(x).to_i64(), y: std.f64.round_ties_even(y).to_i64(), w: w.to_i64(), h: h.to_i64() }, scale)
+}
+
+/// Its contents are so many points tall, as `ui` laid them out. true: that is news.
+pub fn Live.measured(mut l: Live, win: u64, points: f32) -> bool {
+    let .Some(i) = l.at(win) else { return false }
+    if !l.pages[i].page.fit { return false }
+    let (_, scale) = l.place(l.pages[i])
+    let tall = points.to_f64() * l.dots / std.f64.max(0.01, scale)
+    if (tall - l.pages[i].tall).abs() * scale < 0.75 { return false }
+    l.pages[i].tall = tall
+    true
+}
+
+/// The windows whose next drawing is due, because they move by themselves.
+pub fn Live.due(mut l: Live) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..l.pages.len() {
+        let often = l.pages[i].page.often.to_u64()
+        if often == 0 || l.now - l.pages[i].drawn < 1_000_000_000 / often { continue }
+        l.pages[i].drawn = l.now
+        out.push(l.pages[i].page.win)
+    }
+    out
+}
+
+/// So many milliseconds can pass until `due`, or the look after the keyboard, wants a turn.
+pub fn Live.rest(l: Live, longest: u32) -> u32 {
+    let best = longest.to_u64()
+    for s in l.pages {
+        if s.page.often > 0 {
+            let next = s.drawn + 1_000_000_000 / s.page.often.to_u64()
+            best = std.num.min(best, if next > l.now { (next - l.now) / 1_000_000 + 1 } else { 0 })
+        }
+        if s.sure is .Some(x) { best = std.num.min(best, if x.0 > l.now { (x.0 - l.now) / 1_000_000 + 1 } else { 0 }) }
+    }
+    best.to_u32()
+}
+
+// ---------- the keyboard ----------
+/// The button went down on the line of this window just now. on: whether it is held there.
+pub fn Live.pressed(mut l: Live, win: u64, on: bool) -> bool {
+    let .Some(i) = l.at(win) else { return false }
+    let new = on && !l.pages[i].press
+    l.pages[i].press = on
+    new
+}
+
+/// Its line was clicked: after a moment the main loop has to look whether the keyboard came.
+pub fn Live.be_sure(mut l: Live, win: u64) { if l.at(win) is .Some(i) { l.pages[i].sure = .Some((l.now + 60_000_000, 4)) } }
+
+/// The windows for which it is time to look. ours: one of ours has the keyboard. Those that come back need it once more.
+pub fn Live.unsure(mut l: Live, ours: bool) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..l.pages.len() {
+        let .Some(x) = l.pages[i].sure else { continue }
+        if l.now < x.0 { continue }
+        if ours { l.pages[i].sure = .None; continue }
+        l.pages[i].sure = if x.1 > 1 { .Some((l.now + 80_000_000, x.1 - 1)) } else { .None }
+        out.push(l.pages[i].page.win)
+    }
+    out
+}
+
+// ---------- what the player does ----------
+pub fn Live.on(mut l: Live, move m: Msg) -> Wish {
+    match move m {
+        .Act { win, act } => return .Tell { told: .Click { win, act } }
+        .Line { win, text } => if l.at(win) is .Some(i) { l.pages[i].typed = cut(text, l.pages[i].page.most) }
+        .Enter { win } => {
+            let .Some(i) = l.at(win) else { return .Nothing }
+            let text = l.pages[i].typed.trim().clone()
+            if text.is_empty() { return .Nothing }
+            l.pages[i].typed = ""
+            return .Tell { told: .Typed { win, text } }
+        }
+        .Escape { win } => {
+            let .Some(i) = l.at(win) else { return .Nothing }
+            if l.pages[i].typed.is_empty() { l.pages[i].sure = .None; return .Game }
+            l.pages[i].typed = ""
+        }
+        .Press { win } => {
+            l.be_sure(win)
+            return .Keys { win }
+        }
+        .Move { win, phase } => return .Pull { win, phase, corner: false }
+        .Corner { win, phase } => return .Pull { win, phase, corner: true }
+        .Usual { win } => {
+            let .Some(i) = l.at(win) else { return .Nothing }
+            l.hold = .None
+            return .Tell { told: .Moved { win, at: l.pages[i].at, scale: 0.0 } }
+        }
+        .Wheel { win, up } => {
+            let .Some(i) = l.at(win) else { return .Nothing }
+            l.keep_old(i)
+            l.pages[i].scale = std.f64.max(0.5, std.f64.min(l.pages[i].scale * (if up { 1.07 } else { 1.0 / 1.07 }), l.area.h.to_f64() / 900.0))
+            return .Tell { told: .Moved { win, at: l.pages[i].at, scale: l.pages[i].scale } }
+        }
+    }
+    .Nothing
+}
+
+/// Every page that is still on its way has the place from before.
+priv fn Live.keep_old(mut l: Live, i: u64) { l.pages[i].old = .Some((l.pages[i].page.at, l.pages[i].page.scale)) }
+
+/// A window is moved by its head, or its corner is pulled. mouse: where it is on the screen.
+pub fn Live.pull(mut l: Live, win: u64, phase: app.Phase, mouse: (i64, i64), corner: bool) -> Wish {
+    let .Some(i) = l.at(win) else { return .Nothing }
+    if phase is .Down {
+        let (r, scale) = l.place(l.pages[i])
+        l.hold = .Some(Hold { win, mouse, from_: (r.x.to_f64(), r.y.to_f64()), scale, size: (r.w.to_f64(), r.h.to_f64()), corner })
+        return .Nothing
+    }
+    let .Some(h) = l.hold.clone() else { return .Nothing }
+    if h.win != win { return .Nothing }
+    let (dx, dy) = ((mouse.0 - h.mouse.0).to_f64(), (mouse.1 - h.mouse.1).to_f64())
+    if !h.going && phase is .Move && (if corner { dx != 0.0 || dy != 0.0 } else { dx.abs() + dy.abs() > 6.0 }) {        // a click that slips a little moves nothing
+        h.going = true
+        l.keep_old(i)
+    }
+    if h.going && !(phase is .Up) {                                 // at the end it stays: the mouse may be elsewhere by now
+        if corner {                                             // the upper left stays where it is, and the whole window on the screen
+            let most = std.f64.min(std.f64.min((l.area.x.to_f64() + l.area.w.to_f64() - h.from_.0) / h.size.0, (l.area.y.to_f64() + l.area.h.to_f64() - 4.0 - h.from_.1) / h.size.1), l.area.h.to_f64() / 900.0 / h.scale)
+            let by = ((h.size.0 + dx) / h.size.0 + (h.size.1 + dy) / h.size.1) / 2.0
+            l.pages[i].scale = std.f64.max(0.5, h.scale * std.f64.min(by, std.f64.max(most, 0.1)))
+            l.pages[i].at = h.from_
+        } else { l.pages[i].at = (h.from_.0 + dx, h.from_.1 + dy) }
+    }
+    let over = phase is .Up
+    let going = h.going
+    l.hold = if over { .None } else { .Some(move h) }
+    if over && going { .Tell { told: .Moved { win, at: l.pages[i].at, scale: l.pages[i].scale } } } else { .Nothing }
+}
+
+/// At most so many letters.
+priv fn cut(text: str, most: u64) -> str {
+    let out = ""
+    let n: u64 = 0
+    for c in text.chars() {
+        if n >= most { break }
+        out.push_char(c)
+        n += 1
+    }
+    out
+}
+
+// ---------- how they look ----------
+/// The node that holds what an addition draws, and the one where that ends: so tall is the window, when the page fits itself.
+pub fn page_id() -> ui.Id { ui.key("side").child("page") }
+pub fn end_id() -> ui.Id { page_id().child("end") }
+/// The line to write in.
+pub fn line_id() -> ui.Id { page_id().child("line").child("field") }
+/// Whether the mouse is on the corner that changes the size, and the words for it.
+pub fn on_corner(mut v: ui.View<app.Msg>) -> bool { v.is_hovered(ui.key("side").child("corner").child("grip")) }
+pub const CORNER: str = "Drag this corner to change the size. Double-click it for the usual size."
+
+pub fn Live.tools(l: Live, s: Shown) -> Tools {
+    let (r, scale) = l.place(s)
+    Tools { win: s.page.win, size: (r.w.to_f64(), r.h.to_f64()), scale, dots: l.dots, age: (l.now - s.since).to_f64() / 1.0e9, pictures: s.pics.clone(), typed: s.typed.clone(), grey: s.page.line.clone() ?? "" }
+}
+
+/// Window `win`, for the main program. ink: the addition's own function, `Side.draw`.
+pub fn draw(l: Live, win: u64, ink: fn(Ink, Tools, mut ui.View<app.Msg>) -> (), mut v: ui.View<app.Msg>) {
+    let .Some(s) = l.of(win) else { return }
+    let t = l.tools(s)
+    if s.page.kind is .Over {
+        v.stack("side", ui.Box { h: .Fill }) { mut v => v.stack("page", ui.Box { h: .Fill }) { mut v => ink(s.page.ink, t, mut v) } }
+        return
+    }
+    let root = v.style(ui.Style { bg: .Some(app.look.back()), border: .Some(app.look.blood()), border_w: t.px(1.0), radius: t.pt(9.0), font: t.face(14.0), color: .Some(app.look.text()), clip_children: true })
+    v.stack("side", ui.Box { h: .Fill, style: root }) { mut v =>
+        v.col("page", ui.Box { h: .Fill }) { mut v =>
+            ink(s.page.ink, t, mut v)
+            v.stack("end", ui.Box { h: .Fixed(0.0) }) { mut _v => () }      // how far it goes, also when the window is not so tall yet
+        }
+        corner(t, mut v)
+    }
+    v.on_input_masked(ui.InputMask.of(.Wheel)) { move ev => match ev.kind { .Wheel { dy, .. } if ev.mods.cmd => .Send(.Side { m: .Wheel { win, up: dy < 0.0 } }), _ => .Pass } }
+    v.on_drag { e => .Some(.Side { m: .Move { win, phase: app.phase(e) } }) }
+}
+
+/// Where the window is taken to make it larger or smaller.
+priv fn corner(t: Tools, mut v: ui.View<app.Msg>) {
+    let side = std.f64.max(20.0, 20.0 * t.scale)
+    let n = t.win
+    v.stack("corner", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: t.px(t.size.0 - side), top: t.px(t.size.1 - side) } }) { mut v =>
+        let lit = v.is_hovered(v.scope_id().child("grip"))
+        v.stack("grip", ui.Box { w: .Fixed(t.px(side)), h: .Fixed(t.px(side)) }) { mut v =>
+            v.canvas("lines", ui.Size.new(t.px(side), t.px(side))) { mut c, _t =>
+                let st = ui.canvas.StrokeStyle { width: t.px(1.6), ink: if lit { app.look.live() } else { app.look.soft() }, caps: ui.CAP_ROUND }
+                for k in [6.0f64, 10.5, 15.0] { c.line(ui.canvas.Pt.new(t.px(side - k), t.px(side - 4.0)), ui.canvas.Pt.new(t.px(side - 4.0), t.px(side - k)), st) }
+            }
+        }
+        v.on_input_masked(ui.InputMask.of(.Down)) { move ev => match ev.kind { .Down { clicks, .. } if clicks == 2 => .Send(.Side { m: .Usual { win: n } }), _ => .Pass } }
+        v.on_drag { e => .Some(.Side { m: .Corner { win: n, phase: app.phase(e) } }) }
+    }
+}
+
+/// The line to write in, across the window with so much room at its sides. Only straight in `draw`, not inside a box of
+/// it: the overlay finds it by its name to give it the keyboard.
+pub fn line(t: Tools, mut v: ui.View<app.Msg>, side: f64, tall: f64) {
+    let n = t.win
+    v.row("line", ui.Box { pad: ui.Insets.xy(t.pt(side), 0.0) }) { mut v =>
+        let st = v.style(ui.Style { bg: .Some(app.look.tile()), border: .Some(app.look.tile_edge()), pressed_border: .Some(app.look.live()), border_w: t.px(1.0), radius: t.pt(6.0), font: t.face(16.0), color: .Some(if t.typed.is_empty() { app.look.dim() } else { app.look.text() }), caret_ink: .Some(app.look.text()), pad: ui.Insets.xy(t.pt(10.0), 0.0) })
+        v.field("field", t.grey, t.typed, ui.FieldSpec { h: .Fixed(t.pt(tall)), style: st }) { move text => .Side { m: .Line { win: n, text } } }
+        v.on_key(.Enter, ui.Mods {}, .Side { m: .Enter { win: n } })
+        v.on_key(.Escape, ui.Mods {}, .Side { m: .Escape { win: n } })
+        v.on_input_masked(ui.InputMask.of(.Focus)) { move _ev => .Send(.Side { m: .Press { win: n } }) }
+    }
+}
+
+// ---------- for the main loop ----------
+/// The questions for prices of the addition have numbers from here on; the overlay's own never come so far.
+pub const ASKED: u64 = 1_000_000_000
+/// The rows of its menu.
+const ROWS: u32 = 1000
+
+pub fn Live.start(_l: Live, side: Option<Side>, bell: win.Bell, folder: str) {
+    let .Some(s) = side else { return }
+    s.tell(.Start { bell, folder: folder.clone() })
+}
+pub fn Live.wins(l: Live) -> Vec<app.Win> { [(app.Win.Side { n: s.page.win }) for s in l.pages] }
+pub fn Live.picked(mut l: Live, id: u32) { if id >= ROWS && (id - ROWS).to_u64() < l.rows.len() { l.out.push(.Menu { row: (id - ROWS).to_u64() }) } }
+pub fn Live.has_menu(l: Live) -> bool { !l.rows.is_empty() }
+pub fn Live.menu(l: Live, mut m: win.Menu) {
+    if l.rows.is_empty() { return }
+    m.open(l.head)
+    for i in 0..l.rows.len() { m.tick(ROWS + i.to_u32(), l.rows[i].0, l.rows[i].1) }
+    m.close()
+}

@@ -1,0 +1,39 @@
+/// The sizes of the windows, as the Python version reckoned them (cases/sizes.json).
+namespace app.sizes_tests
+
+@derive(std.Json) struct Saved { height: i64, large: bool, to: f64, name: str, before: Map<str, f64>, after: Map<str, f64>, scale: f64 }
+@derive(std.Json) struct Pulled { area: Vec<i64>, s: f64, w: f64, h: f64, x: f64, y: f64, dx: f64, dy: f64, want: f64 }
+@derive(std.Json) struct Wheel { area: Vec<i64>, s: f64, up: bool, want: f64 }
+@derive(std.Json) struct Cases { scales: Vec<Vec<f64>>, saved: Vec<Saved>, pulls: Vec<Pulled>, wheel: Vec<Wheel> }
+
+fn near(a: f64, b: f64) -> bool { (a - b).abs() < 1.0e-9 }
+fn area(a: [i64]) -> Option<win.Rect> { if a.len() == 4 { .Some(win.Rect { x: a[0], y: a[1], w: a[2], h: a[3] }) } else { .None } }
+
+test "windows are as large as in the Python version" {
+    provide { std.sys.Host } {
+        let c = std.json.decode_bytes<Cases>(std.sys.Fs.read("app/cases/sizes.json")?)?
+        for x in c.scales { assert near(app.sizes.scale(x[0].to_i64(), x[1]), x[2]) }
+        for x in c.saved {
+            let set = app.settings.Settings { large: x.large, sizes: x.before.clone() }
+            app.sizes.sized(mut set, x.name, x.to, x.height)
+            assert set.sizes.len() == x.after.len()
+            for n in x.after.keys_view() { assert near(set.sizes.get_cloned(n) ?? 0.0, x.after.get_cloned(n) ?? 9.0) }
+            assert near(app.sizes.of(set, x.name, x.height), x.scale)
+        }
+        for x in c.pulls { assert near(app.sizes.Pull { scale: x.s, w: x.w, h: x.h, x: x.x, y: x.y }.to(x.dx, x.dy, area(x.area)), x.want) }
+        for x in c.wheel { assert near(app.sizes.notch(x.s, x.up, area(x.area)), x.want) }
+    }
+}
+
+test "the menu gives all windows one size, and larger letters forget what was made with the corner" {
+    let set = app.settings.Settings {}
+    assert app.sizes.common(set) == .Some(1.0)
+    set.sizes.insert("sheet", 1.2)
+    assert app.sizes.common(set).is_none()
+    app.sizes.all(mut set, 0.8)
+    assert app.sizes.common(set) == .Some(0.8) && set.sizes.len() == 3
+    app.sizes.large(mut set, true)
+    assert app.sizes.common(set) == .Some(1.5) && set.sizes.is_empty() && set.large
+    app.sizes.large(mut set, false)
+    assert app.sizes.common(set) == .Some(1.0)
+}

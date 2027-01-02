@@ -1,0 +1,394 @@
+namespace craft
+
+// Whether an item has failed: what it can still become without a new base, what the orbs that can ruin something would
+// do to it, and what a budget is enough for. (Python: Odds, Risk, _odds, _risks, _within, verdict)
+
+/// A chance too small to count on.
+pub const POOR: f64 = 0.05
+/// One that is as good as none.
+const GONE: f64 = 0.01
+/// What still counts as half the value of a finished one.
+pub const HALF: f64 = 0.45
+
+/// What this very item is still good for, without taking a new base.
+pub struct Odds {
+    /// the chance that it gets everything that is wished
+    pub own: f64
+    /// new: a white base; goal: it can get there; half: no more, but to something worth half; near: only to something
+    /// less; failed: it is no better than a new base
+    pub state: str = "goal"
+    /// what it would cost to get one as far as this one, in Exalted Orbs
+    pub now: f64 = 0.0
+    /// what a finished one costs on average, with its base
+    pub full: f64 = 0.0
+    /// the chance that it becomes something worth about half of a finished one, or more
+    pub half: f64 = 0.0
+    /// what that would be worth, as a part of a finished one
+    pub share: f64 = 0.0
+    /// the wishes it lacks then, in few words
+    pub without: Vec<str> = []
+    /// the closest this item can get
+    pub near: Option<Near> = .None
+    pub risks: Vec<Risk> = []
+}
+
+/// Something less than what is wished, which the item can still become.
+pub struct Near {
+    pub chance: f64
+    /// what it is worth, as a part of a finished one
+    pub share: f64
+    /// the wishes it lacks, in few words
+    pub without: Vec<str> = []
+    /// the wishes to go for
+    pub goals: Vec<items.Goal> = []
+}
+
+/// What an orb that can ruin something would do now.
+pub struct Risk {
+    pub name: str
+    /// the chance that something wished for goes
+    pub lose: f64
+    /// what the item is worth then on average, in Exalted Orbs
+    pub after: f64
+    /// nothing can be changed afterwards
+    pub final: bool = false
+}
+
+/// What is behind what was worked out aside, so that it can be forgotten again.
+fn Adviser.forget(mut a: Adviser, first: u64) { a.kept.retain { k => k.id <= first } }
+
+/// What one with these wishes is worth: what it costs from a new base, clicks and all. 0: there is no way.
+fn Adviser.worth(mut a: Adviser, q: Question, goals: [items.Goal], stop: () -> bool) -> f64 fails { Stopped, Lost } {
+    let id = a.maker(q, goals, CLICK, .None, .None, .None, .None, stop)?
+    let f = maker_of(a.kept, id)
+    if f.trouble != "" || f.V[f.zero] >= CAP * 0.9 { 0.0 } else { q.base_cost + f.V[f.zero] }
+}
+
+/// The wishes that are in a set of them, given as bits.
+fn chosen(goals: [items.Goal], mask: u64) -> Vec<items.Goal> { [goals[i].clone() for i in 0..goals.len if mask >> i & 1 == 1] }
+
+/// The same for part of the wishes, each part asked only once. known: part -> what it is worth
+fn Adviser.worth_of(mut a: Adviser, q: Question, goals: [items.Goal], mask: u64, mut known: Map<u64, f64>, stop: () -> bool) -> f64 fails { Stopped, Lost } {
+    if known.get_cloned(mask) is .Some(x) { return x }
+    let first = a.next
+    let x = a.worth(q, chosen(goals, mask), stop)?
+    a.forget(first)
+    known.insert(mask, x)
+    x
+}
+
+/// Whether this item can still get there; if not, whether it can become something worth half of that, and what is the
+/// closest it can get. Fills in p.odds and calls early whenever something new is known.
+fn Adviser.odds(mut a: Adviser, q: Question, goals: [items.Goal], stop: () -> bool, early: Plan -> (), mut p: Plan) fails { Stopped, Lost } {
+    let item = q.item
+    let n = goals.len
+    let all = (1u64 << n) - 1
+    let known: Map<u64, f64> = Map.new()
+    let whole = a.worth(q, goals, stop)?
+    if whole == 0.0 { return }
+    known.insert(all, whole)
+    let needs: Vec<(str, f64)> = []
+    let id = a.maker(q, goals, CLICK, .None, .None, .None, .None, stop)?
+    let f = maker_of(a.kept, id)
+    let v = f.visits(f.zero)
+    count(f, v.times, 1.0, mut needs)
+    let full = (1.0 + v.again) * q.base_cost
+    for x in needs { full += (q.price.get_cloned(x.0) ?? 0.0) * x.1 }
+    let saved = std.f64.max(full - p.total, 0.0)            // what a new one costs more than going on with this one
+    let o = Odds { own: p.own, now: saved, full }
+    if item.rarity == "Normal" {
+        o.state = "new"
+        o.now = q.base_cost
+        p.odds = .Some(move o)
+        if !stop() { early(p) }
+        return
+    }
+    // one wish fewer, or two of four; never one that is on the item already
+    let there: u64 = 0
+    for i in p.there.keys_view() { there |= 1u64 << i }
+    let open = [i for i in 0..n if there >> i & 1 == 0]
+    let fewer: Vec<u64> = []
+    if n > 1 { for i in open { fewer.push(1u64 << i) } }
+    if n == 4 { for x in 0..open.len() { for y in x + 1..open.len() { fewer.push(1u64 << open[x] | 1u64 << open[y]) } } }
+    let tried: Vec<(f64, f64, u64)> = []                    // (the chance, what it is worth then, what is given up)
+    for gone in fewer {
+        if stop() { return }
+        let first = a.next
+        let less = chosen(goals, all & ~gone)
+        let worth = a.worth(q, less, stop)?
+        known.insert(all & ~gone, worth)
+        if worth != 0.0 {
+            let at = a.look(q, less, CLICK, false, stop)?
+            let m = maker_of(a.kept, at.maker)
+            if m.trouble == "" && at.node >= 0 {
+                let node = at.node.to_u64()
+                let left = if node == m.done { 0.0 } else { m.V[node] }
+                // else a new base would do as well: that is no merit of this item
+                if worth - left > q.base_cost { tried.push((if node == m.done { 1.0 } else { ten_digits(m.visits(node).own) }, std.f64.min(worth / whole, 1.0), gone)) }
+            }
+        }
+        a.forget(first)
+    }
+    let half: Option<(f64, f64, u64)> = .None
+    let near: Option<(f64, f64, u64)> = .None
+    for t in tried {
+        if t.1 >= HALF && (match half { .Some(h) => hundredths(t.0) > hundredths(h.0) || hundredths(t.0) == hundredths(h.0) && t.1 > h.1, .None => true }) { half = .Some(t) }
+        if match near { .Some(x) => t.0 * t.1 > x.0 * x.1, .None => true } { near = .Some(t) }
+    }
+    if half is .Some(h) {
+        o.half = h.0
+        o.share = h.1
+        o.without = [tiny(goals[i], q.pool) for i in 0..n if h.2 >> i & 1 == 1]
+    }
+    o.half = std.f64.max(o.half, o.own)
+    if near is .Some(x) {
+        if x.0 * x.1 > o.own * 1.15 && x.0 >= POOR { o.near = .Some(Near { chance: x.0, share: x.1, without: [tiny(goals[i], q.pool) for i in 0..n if x.2 >> i & 1 == 1], goals: chosen(goals, all & ~x.2) }) }
+    }
+    let saves = saved > q.base_cost && p.steps.len() > 0 && p.steps[0].kind != "restart"
+    o.state = if o.own >= POOR || saves && o.own >= GONE { "goal" } else if o.half >= POOR { "half" } else if o.near.is_some() { "near" } else if saves { "goal" } else { "failed" }
+    // as it is it is worth what its good modifiers cost, too
+    if there != 0 { o.now = std.f64.max(saved, full * std.f64.min(a.worth_of(q, goals, there, mut known, stop)? / whole, 1.0)) }
+    p.odds = .Some(o.clone())
+    if !stop() { early(p) }
+    if there != 0 && !stop() {
+        o.risks = a.risks(q, goals, stop, full, whole, mut known)?
+        p.odds = .Some(move o)
+        if !stop() { early(p) }
+    }
+}
+
+fn hundredths(x: f64) -> f64 { std.f64.round_ties_even(x * 100.0) }
+
+/// What the orbs that can ruin something would do to this item now.
+fn Adviser.risks(mut a: Adviser, q: Question, goals: [items.Goal], stop: () -> bool, full: f64, whole: f64, mut known: Map<u64, f64>) -> Vec<Risk> fails { Stopped, Lost } {
+    let out: Vec<Risk> = []
+    let at = a.look(q, goals, CLICK, false, stop)?
+    if at.node < 0 { return out }
+    let node = at.node.to_u64()
+    let m = maker_of(a.kept, at.maker)
+    if node == m.done { return out }
+    let had = m.mask[node].to_u64()
+    let done = m.done
+    let again = m.again
+    // for each orb: where it leads, with the wishes that are there then and what is still to be paid
+    let uses: Vec<(str, Vec<(f64, u64, u64, f64)>)> = []
+    for r in m.pairs_at(node) {
+        let names = m.uses[r.1].items
+        if names.len() != 1 || names[0] != "Orb of Annulment" && names[0] != "Chaos Orb" { continue }
+        uses.push((names[0].clone(), [(x.0, x.1, if x.1 == done || x.1 == again { 0 } else { m.mask[x.1].to_u64() }, if x.1 == done || x.1 == again { 0.0 } else { m.V[x.1] }) for x in m.outcomes(node, .Some(r.0))]))
+    }
+    for u in uses {
+        let lose: f64 = 0.0
+        let after: f64 = 0.0
+        for x in u.1 {
+            if x.1 == done { after += x.0 * whole; continue }
+            if x.1 == again { lose += x.0; continue }
+            if had & ~x.2 != 0 { lose += x.0 }
+            // what the item is worth then: what it saves, or what its good modifiers cost to make
+            after += x.0 * std.f64.max(whole - x.3, if x.2 == 0 { 0.0 } else { std.f64.min(a.worth_of(q, goals, x.2, mut known, stop)?, whole) })
+        }
+        out.push(Risk { name: u.0.clone(), lose, after: full * after / whole })
+    }
+    // after a Vaal Orb nothing can be added any more: then only what is on it counts
+    let kept = if had == 0 { 0.0 } else { std.f64.min(a.worth_of(q, goals, had, mut known, stop)?, whole) }
+    out.push(Risk { name: "Vaal Orb", lose: 1.0, after: full * kept / whole, final: true })
+    out.sort_by { (x: Risk, y: Risk) -> Ordering => x.name.cmp(y.name) }
+    out
+}
+
+// ---------- what a budget is enough for ----------
+/// What was worked out on the way to an offer.
+struct Hunt {
+    budget: f64
+    /// wishes -> what has to be paid from this item on
+    known: Map<str, f64> = Map.new()
+    rows: Vec<Row> = []
+    /// the wishes that are not on the item yet
+    open: Vec<u64> = []
+}
+
+/// One that can be shown: how much of the value is kept, what it costs, the wishes and how they differ.
+struct Row { key: str, kept: f64, cost: f64, goals: Vec<items.Goal>, differs: str }
+
+fn name_of(goals: [items.Goal]) -> str {
+    let out: str = ""
+    for g in goals { out.push("${std.text.join(g.keys, "~")}:${g.tier}|") }
+    out
+}
+
+/// Too dear to count, or there is no way.
+const NEVER: f64 = 1000000000000000000.0
+
+/// What has to be paid from this item on.
+fn Adviser.cost(mut a: Adviser, q: Question, goals: [items.Goal], mut h: Hunt, stop: () -> bool) -> f64 fails { Stopped, Lost } {
+    let key = name_of(goals)
+    if h.known.get_cloned(key) is .Some(x) { return x }
+    if stop() { return NEVER }
+    let first = a.next
+    let at = a.look(q, goals, CLICK, false, stop)?
+    let m = maker_of(a.kept, at.maker)
+    let out: f64 = 0.0
+    if m.trouble != "" || at.node < 0 { out = NEVER } else if at.node.to_u64() != m.done {
+        out = m.V[at.node.to_u64()]             // with the clicks: far too dear stays too dear, and that is known at once
+        if out >= CAP * 0.9 { out = NEVER } else if out < 3.0 * h.budget {
+            let p = Plan { item: items.Item { cls: "", rarity: "", name: "", base: "", level: 0 }, base_cost: q.base_cost }
+            a.sum_up(q, at, goals, stop, mut p)?
+            out = ten_digits(p.total)
+        }
+    }
+    a.forget(first)
+    h.known.insert(move key, out)
+    out
+}
+
+/// How much of what can come on that side is this good.
+fn often(q: Question, g: items.Goal, tier: i64) -> f64 {
+    let out: f64 = 0.0
+    for m in g.ladders(q.pool)[0].mods { if m.tier <= tier && m.level <= q.item.level { out += m.weight } }
+    if out == 0.0 { 0.000000001 } else { out }
+}
+
+/// Step by step one tier less, each time where it helps most.
+fn weaker(q: Question, goals: [items.Goal], open: [u64], wishes: [items.Goal]) -> Vec<Vec<items.Goal>> {
+    let path: Vec<Vec<items.Goal>> = []
+    let now = wishes.to_vec()
+    loop {
+        let best: Option<(f64, u64)> = .None
+        for k in 0..now.len() {
+            let g = now[k]
+            if g.keys.len() > 1 { continue }
+            let i = first_with(goals, g.keys)
+            let first = goals[i].tier
+            if !among(open, i) || g.tier >= std.num.min(g.ladders(q.pool)[0].mods.len().to_i64(), first + 4) { continue }
+            let gain = std.f64.ln(often(q, g, g.tier + 1) / often(q, g, g.tier)) / (1.0 + 0.25 * (g.tier - first).to_f64())
+            if match best { .Some(b) => gain > b.0, .None => true } { best = .Some((gain, k)) }
+        }
+        let .Some(b) = best else { return path }
+        let g = now[b.1]
+        now[b.1] = items.Goal { keys: g.keys.clone(), tier: g.tier + 1, least: 0.0, text: g.text.clone() }
+        path.push(now.clone())
+    }
+}
+
+/// The first wish for these modifiers.
+fn first_with(goals: [items.Goal], keys: [str]) -> u64 {
+    for i in 0..goals.len { if goals[i].keys == keys { return i } }
+    0
+}
+
+/// Costs fall along the way, so it is found by halving.
+fn Adviser.first_that_fits(mut a: Adviser, q: Question, path: [Vec<items.Goal>], mut h: Hunt, stop: () -> bool) -> Vec<items.Goal> fails { Stopped, Lost } {
+    if path.len == 0 { return [] }
+    if a.cost(q, path[path.len - 1], mut h, stop)? > h.budget { return [] }
+    let lo: u64 = 0
+    let hi = path.len - 1
+    while lo < hi && !stop() {
+        let mid = (lo + hi) / 2
+        if a.cost(q, path[mid], mut h, stop)? <= h.budget { hi = mid } else { lo = mid + 1 }
+    }
+    path[hi].clone()
+}
+
+/// One more that can be shown.
+fn Adviser.offer(mut a: Adviser, q: Question, goals: [items.Goal], wishes: [items.Goal], mut h: Hunt, stop: () -> bool, early: Plan -> (), mut p: Plan) fails { Stopped, Lost } {
+    let key = name_of(wishes)
+    if wishes.len == 0 || h.rows.find_index({ r => r.key == key }).is_some() || stop() { return }
+    let differs: Vec<str> = []
+    let gone: Vec<str> = []
+    let kept: f64 = 0.0
+    for o in goals {
+        let tier: Option<i64> = .None               // of two alike the last one counts
+        for g in wishes { if g.keys == o.keys { tier = .Some(g.tier) } }
+        let .Some(t) = tier else {
+            let name = tiny(o, q.pool)
+            gone.push(name[0..tier_at(name)].clone())
+            continue
+        }
+        if t != o.tier { differs.push(tiny(wishes[first_with(wishes, o.keys)], q.pool)) }
+        kept += std.f64.max(1.0 - 0.12 * (t - o.tier).to_f64(), 0.4)
+    }
+    if gone.len() > 0 { differs.push("without ${std.text.join(gone, " and ")}") }
+    let cost = a.cost(q, wishes, mut h, stop)?
+    h.rows.push(Row { key: move key, kept, cost, goals: wishes.to_vec(), differs: std.text.join(differs, ", ") })
+    h.rows.sort_by { (x: Row, y: Row) -> Ordering => before(y.kept, x.kept) }
+    p.within = [(r.cost, r.goals.clone(), r.differs.clone()) for r in h.rows]
+    if !stop() { early(p) }
+}
+
+/// All wishes but these.
+fn all_but(goals: [items.Goal], gone: [u64]) -> Vec<items.Goal> { [goals[i].clone() for i in 0..goals.len if !among(gone, i)] }
+
+fn among(all: [u64], x: u64) -> bool { all.find_index({ y => y == x }).is_some() }
+
+/// What the budget is enough for on average: all wishes but weaker, fewer of them, or one fewer and the rest weaker.
+/// What is on the item already is never given up. When nothing fits, the least that has to be spent. Fills in p.within
+/// and calls early for each.
+fn Adviser.within(mut a: Adviser, q: Question, goals: [items.Goal], stop: () -> bool, early: Plan -> (), mut p: Plan) fails { Stopped, Lost } {
+    let h = Hunt { budget: p.budget, open: [i for i in 0..goals.len if !p.there.contains(i)] }
+    let open = h.open.clone()
+    let ones: Vec<Vec<u64>> = if goals.len > 1 { [[i] for i in open] } else { [] }
+    let twos: Vec<Vec<u64>> = []
+    if goals.len > 2 { for x in 0..open.len() { for y in x + 1..open.len() { twos.push([open[x], open[y]]) } } }
+    let fits: Vec<(f64, u64, Vec<u64>)> = []                // (what it costs, how many go, which)
+    for c in ones { let x = a.cost(q, all_but(goals, c), mut h, stop)?; if x <= h.budget { fits.push((x, 1, c.clone())) } }
+    if fits.len() == 0 { for c in twos { let x = a.cost(q, all_but(goals, c), mut h, stop)?; if x <= h.budget { fits.push((x, 2, c.clone())) } } }
+    if fits.len() > 0 {                                     // the dearest that fits keeps most of the value
+        let top: u64 = 0
+        for k in 1..fits.len() { if fits[k].0 > fits[top].0 { top = k } }
+        a.offer(q, goals, all_but(goals, fits[top].2), mut h, stop, early, mut p)?
+    }
+    let some = a.first_that_fits(q, weaker(q, goals, open, goals), mut h, stop)?
+    a.offer(q, goals, some, mut h, stop, early, mut p)?
+    if ones.len() > 0 && (fits.len() == 0 || fits[0].1 > 1) {
+        let least = a.cheapest(q, goals, ones, mut h, stop)?
+        let more = a.first_that_fits(q, weaker(q, goals, open, all_but(goals, ones[least])), mut h, stop)?
+        a.offer(q, goals, more, mut h, stop, early, mut p)?
+    }
+    let now: Vec<u64> = [i for i in 0..goals.len]
+    if twos.len() > 0 {
+        let gone = twos[a.cheapest(q, goals, twos, mut h, stop)?].clone()
+        now.retain { i => !gone.contains(i) }
+    }
+    while h.rows.len() == 0 && !stop() {                    // still too dear: one wish after the other goes, and what is left may be weaker
+        let wishes: Vec<items.Goal> = [goals[i].clone() for i in now]
+        let next = if a.cost(q, wishes, mut h, stop)? <= h.budget { move wishes } else { a.first_that_fits(q, weaker(q, goals, open, wishes), mut h, stop)? }
+        a.offer(q, goals, next, mut h, stop, early, mut p)?
+        let left: Vec<u64> = [i for i in now if open.contains(i)]
+        if h.rows.len() > 0 || now.len() < 2 || left.len() == 0 { break }
+        let sets: Vec<Vec<u64>> = [[i for i in 0..goals.len if i == x || !now.contains(i)] for x in left]
+        let gone = left[a.cheapest(q, goals, sets, mut h, stop)?]
+        now.retain { i => i != gone }
+    }
+    if h.rows.len() == 0 && !stop() {
+        let wishes: Vec<items.Goal> = [goals[i].clone() for i in now]
+        let path = weaker(q, goals, open, wishes)
+        if path.len() > 0 && a.cost(q, path[path.len() - 1], mut h, stop)? < a.cost(q, wishes, mut h, stop)? { wishes = path[path.len() - 1].clone() }
+        a.offer(q, goals, wishes, mut h, stop, early, mut p)?
+    }
+    p.looked = true
+}
+
+/// Which of these sets of wishes is the best to give up: the one without which it costs least.
+fn Adviser.cheapest(mut a: Adviser, q: Question, goals: [items.Goal], sets: [Vec<u64>], mut h: Hunt, stop: () -> bool) -> u64 fails { Stopped, Lost } {
+    let best: u64 = 0
+    let least: f64 = 0.0
+    for k in 0..sets.len {
+        let x = a.cost(q, all_but(goals, sets[k]), mut h, stop)?
+        if k == 0 || x < least { best = k; least = x }
+    }
+    best
+}
+
+// ---------- in words ----------
+/// (whether the item of a plan has failed, in very few words; good, bad or neither: 1, -1, 0). Empty while it is not known.
+pub fn verdict(p: Plan) -> (str, i64) {
+    if p.trouble != "" || !p.done && p.steps.len() == 0 || p.steps.len() > 0 && (p.steps[0].kind == "reveal" || p.steps[0].kind == "reforge") { return ("", 0) }
+    if p.done { return ("Finished", 1) }
+    let .Some(o) = p.odds else { return if p.item.rarity == "Normal" { ("", 0) } else if p.own < POOR { ("Looking what is left in it …", 0) } else { ("Goal ${percent(p.own)}", 0) } }
+    let half = if o.half > 0.995 { "for sure" } else { percent(o.half) }
+    if o.state == "new" { return ("1 in ${commas(std.num.max(std.f64.round_ties_even(1.0 + p.bases).to_i64(), 1))} gets there", 0) }
+    if o.state == "failed" { return ("Failed: no better than a new base", -1) }
+    if o.state == "half" { return ("Goal failed  ·  half value $half", -1) }
+    if o.state == "near" && o.near is .Some(x) { return ("Goal failed  ·  ${std.text.fmt_f64_fixed_ties_even(x.share * 100.0, 0)}% of the value ${percent(x.chance)}", -1) }
+    ("Goal ${percent(o.own)}${if o.half > o.own + 0.03 { "  ·  half value $half" } else { "" }}", if o.own > 0.5 { 1 } else { 0 })
+}

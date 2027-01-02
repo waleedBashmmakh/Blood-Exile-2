@@ -10,13 +10,13 @@ Package {
             // kernel32
             "GetModuleHandleW", "GetLastError", "GetCurrentProcessId", "GetCurrentThread", "SetThreadPriority", "GetProcessTimes", "Sleep",
             "GlobalAlloc", "GlobalFree", "GlobalLock", "GlobalUnlock", "GlobalSize",
-            "CreateFileW", "WriteFile", "CloseHandle", "DeleteFileW",
+            "CreateFileW", "WriteFile", "CloseHandle", "DeleteFileW", "GetStdHandle", "SetStdHandle", "MessageBoxW",
             // user32: windows and messages
-            "RegisterClassExW", "CreateWindowExW", "DestroyWindow", "DefWindowProcW", "GetWindowLongPtrW", "SetWindowLongPtrW",
-            "PeekMessageW", "TranslateMessage", "DispatchMessageW", "PostMessageW", "SendMessageW", "RegisterWindowMessageW",
+            "RegisterClassExW", "CreateWindowExW", "DestroyWindow", "DefWindowProcW", "GetWindowLongPtrW", "SetWindowLongPtrW", "GetClassLongPtrW", "CallWindowProcW",
+            "PeekMessageW", "TranslateMessage", "DispatchMessageW", "PostMessageW", "SendMessageW", "SendMessageTimeoutW", "RegisterWindowMessageW",
             "MsgWaitForMultipleObjectsEx", "SetTimer", "KillTimer",
-            "GetForegroundWindow", "SetForegroundWindow", "GetWindowTextW", "GetClassNameW", "GetClientRect", "ClientToScreen",
-            "GetWindowThreadProcessId", "FindWindowExW", "GetTopWindow", "GetWindow", "IsWindowVisible", "IsIconic", "GetWindowRect", "DwmGetWindowAttribute", "WindowFromPoint", "SetWindowDisplayAffinity",
+            "GetForegroundWindow", "SetForegroundWindow", "AllowSetForegroundWindow", "ShowWindow", "GetWindowTextW", "SetWindowTextW", "GetClassNameW", "GetClientRect", "ClientToScreen",
+            "GetWindowThreadProcessId", "FindWindowExW", "FindWindowW", "GetTopWindow", "GetWindow", "IsWindowVisible", "IsIconic", "GetWindowRect", "DwmGetWindowAttribute", "WindowFromPoint", "SetWindowDisplayAffinity",
             // user32: keyboard, mouse, screens
             "GetCursorPos", "GetAsyncKeyState", "SendInput", "RegisterHotKey", "UnregisterHotKey", "SystemParametersInfoW",
             "EnumDisplayMonitors", "GetMonitorInfoW", "SetProcessDpiAwarenessContext", "GetDpiForMonitor",
@@ -30,7 +30,7 @@ Package {
             "GetDC", "ReleaseDC", "PrintWindow", "CreateCompatibleDC", "DeleteDC", "CreateDIBSection", "SelectObject", "DeleteObject",
             "BitBlt", "GdiFlush", "SetDIBitsToDevice", "GetGuiResources", "GetCurrentProcess",
             // shell32, combase
-            "Shell_NotifyIconW", "ShellExecuteW",
+            "Shell_NotifyIconW", "ShellExecuteW", "DragAcceptFiles", "DragQueryFileW", "DragFinish",
             "CoIncrementMTAUsage", "RoGetActivationFactory", "WindowsCreateString", "WindowsDeleteString", "WindowsGetStringRawBuffer",
         ]
         windows: Link { libs: ["user32", "gdi32", "shell32", "shcore", "dwmapi", "ole32", "runtimeobject"] }

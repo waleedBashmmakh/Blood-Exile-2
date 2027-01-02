@@ -1,0 +1,200 @@
+/// Pictures made up by a formula, and what the tools in Python, which these here follow, made of them (cases/shapes.json).
+namespace pictures
+
+@derive(std.Json)
+struct Answers { shapes: Vec<Vec<u64>>, blocks: Vec<Vec<u64>> }
+
+priv fn noise(n: u64, seed: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(n)
+    for i in 0..n { out.push(((((i + seed) * 1103515245 + 12345) >> 16) & 255).to_u8()) }
+    out
+}
+
+/// Partly see-through, with an empty edge.
+priv fn made_up(w: u64, h: u64, seed: u64, edge: u64) -> image.Image {
+    let img = image.Image { w: w.to_u32(), h: h.to_u32(), pixels: noise(w * h * 4, seed) }
+    for y in 0..h {
+        for x in 0..w {
+            let i = (y * w + x) * 4 + 3
+            if (x + y) % 5 < 2 { img.pixels[i] = 255 }
+            if x < edge || y < 2 * edge || x + edge >= w { img.pixels[i] = 0 }
+        }
+    }
+    img
+}
+
+priv fn sum(bytes: [u8]) -> u64 { std.compress.deflate.adler32_from(1, bytes).to_u64() }
+
+priv fn answers() -> Answers needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, std.Malformed } { std.json.decode<Answers>(std.sys.Fs.read_text("pictures/cases/shapes.json")?)? }
+
+test "small copies as Python makes them, to the byte" {
+    provide { std.sys.Host } {
+        let all = answers()?.shapes
+        assert all.len() == 12
+        for c in all {
+            let img = made_up(c[0], c[1], c[2], c[3])
+            let said = "${c[0]} x ${c[1]}"
+            std.test.assert_eq("$said on the backdrop", sum(signature(img)?), c[4])
+            let small = fitted(img, 112)?
+            std.test.assert_eq("$said made smaller", (small.w.to_u64(), small.h.to_u64(), sum(small.pixels)), (c[5], c[6], c[7]))
+            std.test.assert_eq("$said in the middle", sum(centred(img, 80)?.pixels), c[8])
+        }
+        // tall ones: the shape is the same, the points need not be (they are summed up in the other direction first)
+        for t in [(212u64, 424u64, 56u32), (157, 313, 56), (3, 200, 2)] {
+            let small = fitted(made_up(t.0, t.1, 1, 0), 112)?
+            std.test.assert_eq("${t.0} x ${t.1}", (small.w, small.h), (t.2, 112u32))
+        }
+    }
+}
+
+priv fn file(kind: u64, w: u64, h: u64, data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for n in [0x2053_4444u64, 124, 0x1007, h, w, data.len, 0, 1] { number(mut out, n, 4) }
+    for _ in 0..11u64 { number(mut out, 0, 4) }
+    for n in [32u64, 4, 0x3031_5844, 0, 0, 0, 0, 0, 0x1000, 0, 0, 0, 0, kind, 3, 0, 1, 0] { number(mut out, n, 4) }
+    out.push_bytes(data)
+    out
+}
+
+test "the game's picture files, point for point as Pillow reads them" {
+    provide { std.sys.Host } {
+        let all = answers()?.blocks
+        assert all.len() == 8
+        for c in all {
+            let n = (c[2] + 3) / 4 * ((c[3] + 3) / 4)
+            let data = noise(n * c[1], c[0] * 7)
+            // a block of BC7 says in its first bits how it is filled: each way as often
+            if c[0] == 98 { for j in 0..n { data[j * 16] = (((data[j * 16].to_u64() | (1u64 << (j % 8))) & (0xFFu64 << (j % 8))) & 255).to_u8() } }
+            let img = dds(file(c[0], c[2], c[3], data))?
+            std.test.assert_eq("kind ${c[0]}, ${c[2]} x ${c[3]}", (img.w.to_u64(), img.h.to_u64(), sum(img.pixels)), (c[2], c[3], c[4]))
+            assert (try dds(file(c[0], c[2], c[3], data[1..]))).is_err()
+        }
+        for wrong in [Vec.new<u8>(), noise(200, 1), file(80, 4, 4, noise(16, 1)), file(98, 0, 4, [])] { assert (try dds(wrong)).is_err() }
+        let plain = dds(file(87, 2, 1, [1, 2, 3, 4, 5, 6, 7, 8]))?
+        assert plain.pixels == [3u8, 2, 1, 4, 7, 6, 5, 8]
+    }
+}
+
+test "a webp file keeps the shape, smooth parts, and every colour within 4" {
+    let img = made_up(60, 50, 77, 4)
+    for y in 20..40u64 { for x in 20..40u64 { for c in 0..4u64 { img.pixels[(y * 60 + x) * 4 + c] = if c == 3 { 255 } else { (90 + x + y * c).to_u8() } } } }
+    let back = image.decode(webp(img)?, image.Caps.default())?
+    assert back.w == 60 && back.h == 50
+    for i in 0..60 * 50u64 {
+        let smooth = i % 60 > 20 && i % 60 < 39 && i / 60 > 20 && i / 60 < 39
+        assert back.pixels[i * 4 + 3] == img.pixels[i * 4 + 3]
+        if img.pixels[i * 4 + 3] == 0 { continue }
+        for c in 0..3u64 {
+            let off = (back.pixels[i * 4 + c].to_i32() - img.pixels[i * 4 + c].to_i32()).abs()
+            assert off <= (if smooth { 0 } else { 4 })
+        }
+    }
+}
+
+test "arrays as numpy writes them" {
+    let a = Arrays.new()
+    a.texts("names", ["Orb", "Mjölner"])?
+    a.put("icons", "|u1", [2, 3], [1, 2, 3, 4, 5, 6])?
+    a.int("size", 256)?
+    a.reals("advances", [1.5, 125.0, -2.0])?
+    let z = zip.Archive.from_bytes(a.pack())?
+    let heads = [
+        ("names", "{'descr': '<U7', 'fortran_order': False, 'shape': (2,), }", 56u64),
+        ("icons", "{'descr': '|u1', 'fortran_order': False, 'shape': (2, 3), }", 6),
+        ("size", "{'descr': '<i8', 'fortran_order': False, 'shape': (), }", 8),
+        ("advances", "{'descr': '<f8', 'fortran_order': False, 'shape': (3,), }", 24),
+    ]
+    for h in heads {
+        let bytes = z.bytes("${h.0}.npy", zip.Options.default())?
+        assert bytes[0..8].to_vec() == [0x93u8, 'N', 'U', 'M', 'P', 'Y', 1, 0]
+        let long = 10 + bytes[8].to_u64() + bytes[9].to_u64() * 256
+        assert long % 64 == 0 && bytes.len() == long + h.2 && bytes[long - 1] == '\n'
+        std.test.assert_eq(h.0, std.text.from_utf8(bytes[10..long].to_vec())?.trim().clone(), h.1.clone())
+    }
+    let names = z.bytes("names.npy", zip.Options.default())?
+    assert std.bytes.load_u32_le(names, 128) == 0x4F && std.bytes.load_u32_le(names, 128 + 28 + 8) == 0xF6 && std.bytes.load_u32_le(names, 128 + 12) == 0
+}
+
+test "a shape covers exactly its area, in every direction" {
+    // a square of 10 x 10 numbers of the font, moved by parts of a point: what it covers in all stays 100 points
+    for shift in [0.0f32, 0.25, 0.5, 0.9] {
+        for turned in [false, true] {
+            let k = Ink.new(20, 20, 1.0, 3.0 + shift, 15.0 + shift)
+            let corners = [(0.0f32, 0.0f32), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)]
+            k.move_to(0.0, 0.0)
+            for i in 1..4u64 { let c = corners[if turned { 4 - i } else { i }]; k.line_to(c.0, c.1) }
+            k.close()
+            let sum_: f64 = 0.0
+            for p in k.points() { sum_ += p.to_f64() / 255.0 }
+            assert (sum_ - 100.0).abs() < 0.2
+        }
+    }
+    // a slope of 45 degrees cuts points in halves; a flat one leaves a part of each
+    let k = Ink.new(10, 10, 1.0, 0.0, 10.0)
+    k.move_to(0.0, 0.0)
+    k.line_to(10.0, 10.0)
+    k.line_to(10.0, 0.0)
+    k.close()
+    let p = k.points()
+    for y in 0..10u64 { for x in 0..10u64 { assert p[y * 10 + x] == (if x + y == 9 { 128 } else if x + y > 9 { 255 } else { 0 }) } }
+    let f = Ink.new(8, 2, 1.0, 0.0, 2.0)
+    f.move_to(0.0, 0.0)
+    f.line_to(8.0, 1.0)
+    f.line_to(8.0, 0.0)
+    f.close()
+    let q = f.points()
+    for x in 0..8u64 { assert q[x] == 0 && (q[8 + x].to_f64() - (x.to_f64() + 0.5) / 8.0 * 255.0).abs() < 1.0 }
+}
+
+// ---------- the downloads, with a site that is none
+
+priv layer Site: trade.Net {
+    fn send(request: trade.Request) -> trade.Reply fails { trade.Offline } {
+        let url = request.url
+        let text_ = if url.contains("index-state") { r#"{"economyLeagues": [{"name": "Test"}]}"# } else if url.contains("exchange") && url.contains("type=Currency") {
+            r#"{"core": {"primary": "divine", "rates": {"exalted": 100, "chaos": 10}, "items": []}, "items": [
+                {"id": "a", "name": "Orb of Chance", "image": "https://assets.poe.ninja/a.png"}, {"id": "b", "name": "Chaos Orb", "image": "https://elsewhere.invalid/b.png"},
+                {"id": "c", "name": "Greater Exalted Orb", "image": "https://assets.poe.ninja/c.png"}, {"id": "d", "name": "Wombgift", "image": "https://assets.poe.ninja/d.png"}],
+                "lines": [{"id": "a", "primaryValue": 1}, {"id": "b", "primaryValue": 1}, {"id": "c", "primaryValue": 1}, {"id": "d", "primaryValue": 1}]}"#
+        } else if url.contains("stash") && url.contains("type=UniqueWeapons") {
+            r#"{"core": {"primary": "divine", "rates": {}}, "lines": [
+                {"name": "B", "baseType": "Runeforged Bow", "icon": "https://web.poecdn.com/rune.png"}, {"name": "B", "baseType": "Bow", "icon": "https://web.poecdn.com/b.png"},
+                {"name": "B", "baseType": "Runemastered Bow", "icon": "https://web.poecdn.com/rune.png"}, {"name": "A \"quoted\"", "baseType": "Club"},
+                {"name": "C", "baseType": "C", "icon": "https://web.poecdn.com/c.png"}, {"name": "D", "baseType": "C", "icon": "https://web.poecdn.com/d.png"},
+                {"name": "E", "baseType": "C", "icon": "https://web.poecdn.com/e.png"}]}"#
+        } else { "" }
+        if !text_.is_empty() { return trade.Reply { status: 200, body: std.bytes.of_str(text_) } }
+        if !url.ends_with(".png") || url.contains("rune") || url.contains("elsewhere") { return trade.Reply { status: 404 } }
+        let side: u64 = if url.ends_with("/b.png") { 200 } else { 78 }
+        trade.Reply { status: 200, body: image.png_encode(made_up(side, side, 1, 2)) catch { _ => fail trade.Offline { why: "" } } }
+    }
+}
+
+test "pictures are fetched, and a file is written only when nearly all came" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide { Site, std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("out")?
+        std.sys.Fs.make_dir_all("data")?
+        std.sys.Fs.write_atomic("data/sheet.json.gz", std.compress.gzip.compress(std.bytes.of_str(r#"{"items": {"Orb of Chance": 1, "Greater Exalted Orb": 2, "Wombgift": 3, "Divine Orb": 4},
+            "craft": {"groups": [{"ess": [["Essence of X", 1]]}], "bones": [["Gnawed Jawbone", 1]], "marks": [["Crimson Iron"]]}}"#)))?
+        assert work(["icons"], "data", "out", 99)? == "3 icons saved"
+        assert work(["craft"], "data", "out", 99)? == "2 pictures saved, 4 have none: Crimson Iron, Divine Orb, Essence of X, Gnawed Jawbone"
+        let c = zip.Archive.from_bytes(std.sys.Fs.read("out/craft_icons.zip")?)?
+        assert std.text.from_utf8(c.bytes("names.json", zip.Options.default())?)? == r#"{"Greater Exalted Orb": "0.webp", "Orb of Chance": "1.webp"}"#
+        assert image.decode(c.bytes("1.webp", zip.Options.default())?, image.Caps.default())?.w == 80
+
+        assert work(["uniques"], "data", "out", 99)? == "4 of 5 pictures saved"
+        let known = trade.names("out")?
+        assert known.len() == 5 && known.get_cloned("A \"quoted\"") == .Some("")
+        assert trade.picture("out", "A \"quoted\"")?.is_none()
+        let bow = image.decode(trade.picture("out", "B")? ?? [], image.Caps.default())?
+        assert bow.w == 112 && bow.h == 112                         // the plain one, not the reworked copy
+
+        // one of two is too few: the file stays as it was
+        let before = std.sys.Fs.read("out/uniques.zip")?
+        assert (try work(["uniques"], "data", "out", 2)) is .Err(e) && e.what == "only 1 of 2 pictures came; nothing was saved"
+        assert std.sys.Fs.read("out/uniques.zip")? == before
+        assert work(["nonsense"], "data", "out", 2)?.starts_with("icons | craft")
+        assert (try work(["glyphs", "data/sheet.json.gz"], "data", "out", 2)) is .Err(f) && f.what == "this is no font that can be drawn"
+        assert (try work(["map", "nowhere"], "data", "out", 2)).is_err()
+    } }
+}

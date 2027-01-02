@@ -43,6 +43,8 @@ pub const CALM: u64 = 1700
     Bar { at: Option<f32> }
     /// the window is dragged: the main program moves it
     Drag { phase: app.Phase }
+    /// the corner, or Ctrl with the wheel
+    Size { m: app.board.Pull }
 }
 
 /// What the main program has to do for it.
@@ -54,6 +56,7 @@ pub const CALM: u64 = 1700
     /// the field wants the keyboard: give it to this window, which is there by now
     Type
     Move { phase: app.Phase }
+    Size { m: app.board.Pull }
 }
 
 /// What was typed or chosen in the field, as `ui` tells it. Its own type cannot be compared, which messages have to be.
@@ -91,6 +94,8 @@ priv fn Edit.change(e: Edit, field: ui.TextField) -> ui.FieldChange {
 
 pub struct Window {
     pub open: bool = false
+    /// how it is drawn
+    pub fit: app.board.Fit = app.board.Fit { wide: WIDE, tall: TALL }
     /// the facts, the pages and the player's marks
     pub sheet: book.Sheet
     // the moment in the game
@@ -143,6 +148,8 @@ pub struct Window {
     /// how much there is to scroll and how much of it is seen, as `ui` laid it out
     pub most: f32 = 0.0
     pub seen: f32 = 540.0
+    /// where on the bar the mouse took it
+    pub grab: f32 = 0.0
     /// the mouse holds the bar
     pub hold: bool = false
     // what `turn` has to do with the window
@@ -751,10 +758,11 @@ pub fn Window.on(mut w: Window, move m: Msg, shop: app.shop.Shop) -> Wish {
             if e.what == 0 { return w.on(.Press, shop) }
         }
         .Bar { at } => {
+            if at is .Some(part) { w.pull(part, !w.hold) }
             w.hold = at.is_some()
-            if at is .Some(part) { w.pull(part) }
         }
         .Drag { phase } => return .Move { phase }
+        .Size { m } => return .Size { m }
     }
     .Nothing
 }
@@ -770,11 +778,13 @@ pub fn Window.bar(w: Window, track: f32) -> (f32, f32) {
     ((track - long) * (if w.most > 0.0 { ui.clamp01(w.top() / w.most) } else { 0.0 }), long)
 }
 
-/// The mouse pulls the middle of the bar to this part of the track.
-priv fn Window.pull(mut w: Window, part: f32) {
+/// The mouse pulls the bar to this part of the track. first: it has just gone down; beside the bar, that takes its middle.
+priv fn Window.pull(mut w: Window, part: f32, first: bool) {
     let track = w.seen - 8.0
-    let (_, long) = w.bar(track)
-    let to = ui.clamp01((part * w.seen - 4.0 - long / 2.0) / std.num.max<f32>(1.0, track - long)) * w.most
+    let (at, long) = w.bar(track)
+    let y = part * w.seen - 4.0
+    if first { w.grab = if y >= at && y <= at + long { y - at } else { long / 2.0 } }
+    let to = ui.clamp01((y - w.grab) / std.num.max<f32>(1.0, track - long)) * w.most
     w.scroll_to = .Some(to)
     w.tops.insert(w.view(), to)
 }

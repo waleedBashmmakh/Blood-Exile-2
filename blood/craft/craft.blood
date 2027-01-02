@@ -10,7 +10,7 @@ namespace craft
 // The rules are those of the game's own texts for 1.0; what the game does not publish is marked as an estimate.
 //
 // Files: odds (what is likely), states (what an item can be), build (what can happen), solve (the cheapest way),
-// words (what is said), adviser (what ties it together).
+// words (what is said), verdict (what an item is still good for), adviser (what ties it together).
 
 /// Lowest modifier level of plain, Greater and Perfect currency on a rare item (Python: `FLOORS["rare"]`).
 pub const RARE_FLOORS: [i64; 3] = [0, 35, 50]
@@ -121,6 +121,14 @@ pub struct Plan {
     pub notes: Vec<str> = []
     /// (what to give up, total then, wishes)
     pub cheaper: Vec<(str, f64, Vec<items.Goal>)> = []
+    /// what the player can spend, in Exalted Orbs; 0: not said
+    pub budget: f64 = 0.0
+    /// what that is enough for: (total then, wishes, how they differ), the best first
+    pub within: Vec<(f64, Vec<items.Goal>, str)> = []
+    /// that is all of them
+    pub looked: bool = false
+    /// whether this item has failed; .None while that is worked out
+    pub odds: Option<Odds> = .None
 }
 
 /// Another question came in; this one does not matter any more.

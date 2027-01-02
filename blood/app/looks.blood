@@ -1,0 +1,189 @@
+/// The main loop's part of what is seen on the game's screen and read in its log: where the player is, the crystals of
+/// the temple, the bag, and what the watcher is told to look for.
+namespace app
+
+/// The game's log is read so often while the game is in front, and the bag thought about; in milliseconds.
+const STEPS: u64 = 1500
+const BAG_LOOK: u64 = 500
+/// Something else has the keyboard: after so long it is asked whether the game can still be seen, and then again and again.
+const LEFT: u64 = 300
+const APART: u64 = 400
+
+/// The three windows that step aside.
+@derive(Copy, Eq, Show) pub struct Three { pub sheet: bool = false, pub cost: bool = false, pub bench: bool = false }
+
+pub struct Looks {
+    /// what the watcher was told last: (the temple's console, the campaign map, our windows are seen in a screen share)
+    told: Option<(bool, bool, bool)> = .None
+    /// whether the watcher sees the bag; `hud.bag` stays true while only something lies on it
+    bag: bool = false
+    bag_at: u64 = 0
+    steps_at: u64 = 0
+    /// the game was in front at the last turn; when it left, and when it was last asked whether it can be seen
+    front: bool = false
+    left_at: u64 = 0
+    apart_at: u64 = 0
+    /// which windows were open at the last turn, which of them were opened over the game, and which stepped aside
+    open: Three = Three {}
+    over: Three = Three {}
+    pub away: Three = Three {}
+}
+
+/// Once, before the first turn.
+priv fn looks_start(a: App, mut k: Kit) needs { std.sys.Fs } {
+    app.log.begin(k.folder)
+    let more = k.planner.keep.want(a.set.temple)
+    k.tasks.append_move(more)
+}
+
+/// Once in every turn, known: the game is in front. Returns whether there is something new to draw.
+priv fn looks_turn(mut a: App, mut k: Kit, known: bool) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Clock, book.Steam, win.Windows } {
+    let wanted = (a.set.temple, a.set.map, a.set.share)
+    if a.looks.told != .Some(wanted) {
+        a.looks.told = .Some(wanted)
+        k.screen.shared = a.set.share
+        let _ = k.look.send(.Console { on: a.set.temple })
+        let _ = k.look.send(.Campaign { on: a.set.map })
+        let _ = k.look.send(.Share { on: a.set.share })
+    }
+    let came = known && !a.looks.front
+    if !known && a.looks.front { a.looks.left_at = ms() }
+    a.looks.front = known
+    let went = (came || known && ms() - a.looks.steps_at >= STEPS) && follow_player(mut a, mut k)
+    mind_beacons(a, mut k, went)
+    let news = went
+    if known && (came || ms() - a.looks.bag_at >= BAG_LOOK) {
+        a.looks.bag_at = ms()
+        if mind_bag(mut a, win.cursor()) { news = true }
+    }
+    news
+}
+
+/// Stores the stash tab that is open, once it stands still. True when something was stored: then the worth of all tabs has to be drawn anew.
+priv fn keep_tab(a: App, mut k: Kit) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    k.keeper.track(a.hud.state, a.hud.choice, mut k.tracker, std.perf.now_ns().to_f64() / 1.0e9) catch { std.sys.IoError { kind, .. } => { note(k, "tracker: $kind"); false } }
+}
+
+/// A tab that waited to be stored, when its time has come.
+priv fn keep_late(mut k: Kit) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    if k.keeper.due.is_none() { return false }
+    k.keeper.tick(mut k.tracker, std.perf.now_ns().to_f64() / 1.0e9) catch { std.sys.IoError { kind, .. } => { note(k, "tracker: $kind"); false } }
+}
+
+/// Reads on in the game's log. True when the player went somewhere.
+priv fn follow_player(mut a: App, mut k: Kit) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Clock, book.Steam } {
+    a.looks.steps_at = ms()
+    let went = k.place.read()
+    let _ = k.history.read() catch { std.sys.IoError { .. } => false }
+    a.hud.login = k.place.login
+    if !went { return false }
+    a.code = k.place.code.clone()
+    if a.hud.on_place(k.place.code, k.place.seed) {
+        a.set.learn(a.hud.choice)
+        a.set.save()
+    }
+    a.hud.draw_crystals()                   // another character may have been picked
+    if a.sheet.open { tell_sheet(mut a, k, true) }
+    true
+}
+
+priv fn mind_beacons(a: App, mut k: Kit, went: bool) {
+    if beacons_order(a.hud, may_craft(a.code, k.friendly, k.areas), a.code, k.beacons, went) is .Some(on) {
+        k.beacons = on
+        let _ = k.look.send(.Beacons { on })
+    }
+}
+
+/// What the watcher is to be told about the beacons, if anything: they are looked for where they can be, and in every
+/// area anew. had: it looks for them already; went: the player is in another area.
+pub fn beacons_order(h: app.hud.Hud, may_craft: bool, code: Option<str>, had: bool, went: bool) -> Option<bool> {
+    let here = h.minds_beacons(may_craft, code)
+    if here != had || here && went { .Some(here) } else { .None }
+}
+
+/// Whether the bag is open, and with it what gives way to it. mouse: on the screen. True when that changed.
+pub fn mind_bag(mut a: App, mouse: (i64, i64)) -> bool {
+    let bag = a.looks.bag || a.hud.bag && bag_hidden(a, mouse)
+    if bag == a.hud.bag { return false }
+    a.hud.on_bag(bag)
+    true
+}
+
+/// The bag was open and can't be seen now: the mouse is on it, so the game's own box about an item covers it, or one of
+/// our windows does. Then it still counts as open.
+pub fn bag_hidden(a: App, mouse: (i64, i64)) -> bool { match a.rect { .Some(r) => lies_on_bag(r, mouse, our_windows(a)), .None => false } }
+
+pub fn lies_on_bag(r: win.Rect, mouse: (i64, i64), windows: [eyes.Rect]) -> bool {
+    let g = eyes.grids(r.w.to_u64(), r.h.to_u64())[0]
+    let (left, top) = (r.x.to_f64() + g.left, r.y.to_f64() + g.top)
+    let (right, low) = (left + g.cols.to_f64() * g.cell, top + g.rows.to_f64() * g.cell)
+    let (x, y) = (mouse.0.to_f64(), mouse.1.to_f64())
+    x >= left && x <= right && y >= top && y <= low || windows.any { w => w.x < right && w.x + w.w > left && w.y < low && w.y + w.h > top }
+}
+
+/// Where our windows with texts are on the screen, in pixels: prices, cheat sheet and adviser.
+priv fn our_windows(a: App) -> Vec<eyes.Rect> {
+    let out: Vec<eyes.Rect> = []
+    let away = a.looks.away
+    if a.cost.open && !away.cost { out.push(a.rect_of(.Cost)) }
+    if a.sheet.open && !away.sheet { out.push(a.rect_of(.Sheet)) }
+    if a.bench.open && !away.bench { out.push(a.rect_of(.Bench)) }
+    out
+}
+
+// ---------- what steps aside for other programs ----------
+/// Whether another program lies over the game, and which of our windows go for it. Returns whether that changed.
+priv fn mind_aside(mut a: App, k: Kit, known: bool) -> bool needs { win.Windows } {
+    let open = Three { sheet: a.sheet.open, cost: a.cost.open, bench: a.bench.open }
+    let covered = a.aside
+    if known || a.rect.is_none() { covered = false } else if ms() - a.looks.left_at >= LEFT && ms() - a.looks.apart_at >= APART {
+        a.looks.apart_at = ms()
+        covered = !win.game_seen()                          // another overlay or the other screen is no reason to go
+    }
+    let typing = if covered && win.ours_in_front() { win.Desktop.title_of(win.Desktop.foreground()) } else { "" }
+    // while Windows' cutting tool lies over everything, the adviser waits for its picture
+    let holds = Three { sheet: typing == SHEET_TITLE, cost: typing == COST_TITLE, bench: typing == BENCH_TITLE || ms() < k.picture }
+    // a shortcut from one of our lines opens a window over the game as well
+    let over = known || open != a.looks.open && win.ours_in_front() && win.game_seen()
+    let moved = a.looks.step(open, over, covered, holds)
+    let new = moved || covered != a.aside
+    a.aside = covered
+    new
+}
+
+/// Our windows stay as long as the game can be seen. They step aside only for a program that covers it, and come back.
+/// One that was opened without the game stays where it is, and so does the one with the keyboard.
+pub fn Looks.step(mut l: Looks, open: Three, known: bool, covered: bool, holds: Three) -> bool {
+    let before = l.away
+    if open.sheet && !l.open.sheet { l.over.sheet = known }
+    if open.cost && !l.open.cost { l.over.cost = known }
+    if open.bench && !l.open.bench { l.over.bench = known }
+    l.open = open
+    l.away = Three {
+        sheet: covered && open.sheet && (before.sheet || l.over.sheet && !holds.sheet)
+        cost: covered && open.cost && (before.cost || l.over.cost && !holds.cost)
+        bench: covered && open.bench && (before.bench || l.over.bench && !holds.bench)
+    }
+    l.away != before
+}
+
+/// The player asks for a window with the icon by the clock while it is aside: it counts as closed, so that it opens
+/// here and now, and not closes unseen.
+pub fn asked_for(mut a: App, what: str) {
+    match what {
+        "sheet" | "find" => if a.looks.away.sheet { a.sheet.open = false; a.looks.open.sheet = false; a.looks.away.sheet = false }
+        "prices" => if a.looks.away.cost { a.cost.open = false; a.looks.open.cost = false; a.looks.away.cost = false }
+        "adviser" => if a.looks.away.bench { a.bench.open = false; a.looks.open.bench = false; a.looks.away.bench = false }
+        _ => ()
+    }
+}
+
+// ---------- the log ----------
+/// The crystals before and after some news, for the log: to see afterwards how good the counting in the maps was.
+pub fn crystals_line(read: bool, had: Option<(i64, i64)>, now: Option<(i64, i64)>) -> Option<str> {
+    let (.Some(h), .Some(n)) = (had, now) else { return .None }
+    if h.0 == n.0 { .None } else if read { .Some("crystals: ${h.0} counted, ${n.0} at the console") } else { .Some("crystals: ${n.0}, one from a beacon") }
+}
+
+/// A line with the time in the log.
+priv fn note(k: Kit, text: str) needs { std.sys.Fs, std.sys.Clock } { app.log.event(k.folder, today(), k.zone, text) }

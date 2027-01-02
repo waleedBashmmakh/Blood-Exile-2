@@ -1,5 +1,6 @@
-/// The frame on the item itself, with the next step on its corner. For a few seconds after each look it says it in words
-/// too. Clicks go through it to the game. A frame stays while its item is there to be seen, and only then.
+/// The frame on the item itself, with the next step on its corner, and above it whether this item has failed or what it is
+/// still good for. For a few seconds after each look it says the next step in words too. Clicks go through it to the game.
+/// A frame stays while its item is there to be seen, or something lies over it for a moment.
 namespace app.frame
 
 /// Where an item lay when it was copied, and what it looked like there.
@@ -16,6 +17,8 @@ pub struct Spot {
 /// The frame of one item on the bench.
 pub struct Frame {
     pub spot: Option<Spot> = .None
+    /// whether the player wants frames (the setting `craft_frame`); the place is known without one too
+    pub on: bool = false
     pub shown: bool = false
     pub state: State = .Wait
     /// the next step: what kind it is, what is used for it, and how likely it brings something
@@ -23,18 +26,26 @@ pub struct Frame {
     pub item: str = ""
     pub chance: f64 = 1.0
     pub words: str = ""
+    /// the verdict on the item, and how good it is: below 0 bad, above 0 good
+    pub says: str = ""
+    pub good: i64 = 0
+    /// a new step is worked out; the one before stays meanwhile, only the verdict makes room for the news
+    pub waits: bool = false
+    /// when the item was seen at its place last, in seconds
+    priv seen: f64 = -1.0e9
     /// when the words go, in seconds; it is counted from when they could first be read
     priv until: Option<f64> = .None
-    /// the mouse is on the item: only the frame stays, for the game's own item box opens there
+    /// the mouse is on the item, and the game's own item box opens above: the verdict then stands below
     pub quiet: bool = false
-    /// another item is open in the window
+    /// another item is open in the window, or something lies over this one
     pub faint: bool = false
 }
 
 pub fn Frame.new() -> Frame { Frame {} }
 
 priv const READ: f64 = 7.0          // seconds the words stay
-priv const PAD: f64 = 46.0          // room around the item for the corner, and for the words at its sides
+priv const PATIENCE: f64 = 6.0      // seconds without a sight of the item until its frame goes
+priv const PAD: f64 = 74.0          // room around the item for the corner and two lines of words, and for the words at its sides
 priv const SIDE: f64 = 190.0
 priv const SMALL: u64 = 24
 
@@ -109,8 +120,18 @@ pub fn Frame.is_at(f: Frame, at: eyes.Rect) -> bool {
     (s.at.x - at.x).abs() + (s.at.y - at.y).abs() < std.f64.min(at.w, at.h) / 2.0
 }
 
+/// Whether the item lies in the bag; else it is in the stash.
+pub fn Spot.in_bag(s: Spot) -> bool {
+    let g = eyes.grids(s.game.w.to_u64(), s.game.h.to_u64())[0]
+    let (x, y) = (s.at.x + s.at.w / 2.0 - s.game.x.to_f64() - g.left, s.at.y + s.at.h / 2.0 - s.game.y.to_f64() - g.top)
+    x >= 0.0 && y >= 0.0 && x <= g.cols.to_f64() * g.cell && y <= g.rows.to_f64() * g.cell
+}
+
+pub fn Spot.on(s: Spot, x: f64, y: f64) -> bool { s.at.x <= x && x < s.at.x + s.at.w && s.at.y <= y && y < s.at.y + s.at.h }
+
 /// The item was copied here. on: whether frames are wanted (the setting `craft_frame`).
 pub fn Frame.put(mut f: Frame, move spot: Option<Spot>, on: bool, plan: Option<view craft.Plan>, goals: bool) {
+    f.on = on
     f.shown = spot.is_some() && on
     f.spot = move spot
     if !f.shown { return }
@@ -119,16 +140,31 @@ pub fn Frame.put(mut f: Frame, move spot: Option<Spot>, on: bool, plan: Option<v
     f.faint = false
 }
 
-/// What the corner shows: the next step, a tick when it is finished, nothing while it is worked out. goals: whether
-/// anything is wished for.
+/// What the corner shows: the next step, a tick when it is finished. While a new one is worked out the one before stays.
+/// goals: whether anything is wished for.
 pub fn Frame.tell(mut f: Frame, plan: Option<view craft.Plan>, goals: bool) {
+    f.until = .None
+    f.waits = plan.is_none() && goals
+    if f.waits && !(f.state is .Wait) {
+        f.words = "Checking …"
+        return
+    }
     f.state = .Wait
     f.kind = ""
     f.item = ""
     f.chance = 1.0
+    f.says = ""
+    f.good = 0
     let title: str = ""
+    let lost = false                            // then the verdict says all there is to say
     if plan is .Some(p) {
         f.state = if p.done { .Done } else if !p.trouble.is_empty() { .Stuck } else { .Go }
+        if !p.done {
+            let (says, good) = craft.verdict(p)
+            f.says = says
+            f.good = good
+        }
+        if p.odds is .Some(o) { lost = o.state == "failed" }
         if p.steps.len() > 0 {
             let st = p.steps[0]
             f.kind = st.kind.clone()
@@ -137,8 +173,7 @@ pub fn Frame.tell(mut f: Frame, plan: Option<view craft.Plan>, goals: bool) {
             title = st.title.clone()
         }
     }
-    f.until = .None
-    f.words = if !goals { "What do you want on it?" } else {
+    f.words = if !goals { "What do you want on it?" } else if lost { "" } else {
         match f.state {
             .Wait => ""
             .Done => "Finished"
@@ -149,19 +184,30 @@ pub fn Frame.tell(mut f: Frame, plan: Option<view craft.Plan>, goals: bool) {
 }
 
 /// Some three times a second while there are frames. mouse: in pixels of the screen; bright: this item is open in the
-/// window, or all are; now: seconds. Returns whether something changed.
-pub fn Frame.watch(mut f: Frame, mouse: (i64, i64), bright: bool, game: Option<win.Rect>, now: f64, peek: (win.Rect) -> Option<eyes.Shot>) -> bool {
+/// window, or all are; open: whether the bag or the stash it lies in is open; now: seconds. Returns whether something changed.
+pub fn Frame.watch(mut f: Frame, mouse: (i64, i64), bright: bool, open: bool, game: Option<win.Rect>, now: f64, peek: (win.Rect) -> Option<eyes.Shot>) -> bool {
     let .Some(s) = f.spot else { return false }
+    if !f.on { return false }
     let before = (f.quiet, f.faint, f.shown, f.words.is_empty())
-    let (x, y) = (mouse.0.to_f64(), mouse.1.to_f64())
-    f.quiet = s.at.x <= x && x < s.at.x + s.at.w && s.at.y <= y && y < s.at.y + s.at.h
-    f.faint = !bright
-    // an orb in the hand covers the item under the mouse
-    if !f.quiet || !f.shown || game.is_none() { f.shown = f.in_place(game, peek) }
+    let over = s.on(mouse.0.to_f64(), mouse.1.to_f64())
+    let there = over && f.shown && game.is_some() || f.in_place(game, peek)          // an orb in the hand covers the item under the mouse
+    if there { f.seen = now }
+    // what lies over it for a moment, such as the box of another item, is no reason to go; a closed bag is
+    f.shown = there || game.is_some() && now - f.seen < PATIENCE && open && !f.empty(game, peek)
+    f.quiet = over
+    f.faint = !bright || !there
     if f.shown && !f.quiet && !f.faint && !f.words.is_empty() {
         if f.until is .Some(end) { if now >= end { f.words = "" } } else { f.until = .Some(now + READ) }
     }
     before != (f.quiet, f.faint, f.shown, f.words.is_empty())
+}
+
+/// Whether the item was taken out of its place.
+priv fn Frame.empty(f: Frame, game: Option<win.Rect>, peek: (win.Rect) -> Option<eyes.Shot>) -> bool {
+    let .Some(s) = f.spot else { return true }
+    if game != Option.Some(s.game) { return true }
+    let .Some(now) = peek(win.Rect { x: whole(s.at.x), y: whole(s.at.y), w: whole(s.at.w), h: whole(s.at.h) }) else { return true }
+    eyes.spot.empty(now.picture())
 }
 
 // ---------- the window ----------
@@ -173,6 +219,12 @@ pub struct Drawn {
     pub state: State
     pub faint: bool
     pub words: str
+    /// the verdict, or that it is worked out, and how good it is; below the item when the mouse is on it
+    pub says: str
+    pub good: i64
+    pub below: bool
+    /// it is no better than a new base: everything is light red
+    pub failed: bool
     /// the sign or picture on the corner, or nothing
     pub corner: bool
     pub kind: str
@@ -187,8 +239,10 @@ pub struct Frames { pub at: win.Rect, pub s: f64, pub list: Vec<Drawn> }
 pub fn Frame.add(f: Frame, mut to: Vec<Drawn>) {
     if !f.shown { return }
     let .Some(p) = f.spot else { return }
+    let says = if f.faint { "" } else if f.waits { if f.quiet { "Checking …" } else { "" } } else { f.says.clone() }
     to.push(Drawn {
         at: p.at, game: p.game, state: f.state, faint: f.faint, words: if f.quiet || f.faint { "" } else { f.words.clone() }
+        says, good: if f.waits { 2 } else { f.good }, below: f.quiet, failed: f.good < 0 && f.says.starts_with("Failed")
         corner: !f.quiet && (f.state is .Go || f.state is .Done), kind: f.kind.clone(), item: f.item.clone(), chance: f.chance
     })
 }
@@ -231,10 +285,10 @@ pub fn Frames.draw<M>(all: Frames, k: f64, pics: app.icons.Shown, mut v: ui.View
 }
 
 priv fn one<M>(d: Drawn, ix: u64, s: f64, k: f64, room: f64, pics: app.icons.Shown, mut v: ui.View<M>) {
-    let color = match d.state { .Done => app.look.good(), .Stuck => app.look.warn(), _ => app.look.live() }
+    let color = if d.failed { app.look.warn() } else { match d.state { .Done => app.look.good(), .Stuck => app.look.warn(), _ => app.look.live() } }
     let (x, y, w, h) = (d.at.x * k, d.at.y * k, d.at.w * k, d.at.h * k)
     // a soft light around a clear line; faint: only a thin one
-    let lines: Vec<(f64, f64)> = if d.faint { [(1.8, 0.745)] } else { [(9.0, 0.149), (5.0, 0.314), (2.4, 1.0)] }
+    let lines: Vec<(f64, f64)> = if d.faint { [(1.8, 0.55)] } else { [(9.0, 0.033), (5.0, 0.15), (2.4, 1.0)] }          // `ui` mixes light, Qt mixes numbers: 0.149 there looks like 0.033 here
     for i in 0..lines.len() {
         let (wide, strong) = lines[i]
         let out = k + wide * s / 2.0
@@ -244,14 +298,13 @@ priv fn one<M>(d: Drawn, ix: u64, s: f64, k: f64, room: f64, pics: app.icons.Sho
         v.end(move g)
     }
     let dark = ui.Color.from_rgb(0x0c0c0eu32, 0.965)
-    if !d.words.is_empty() {
-        let font = app.look.face((app.hud.letter(14.0 * s / k) * k).to_f32(), true, .Center)
-        let wide = v.measure_text(d.words, font).to_f64() + 22.0 * s
-        let left = std.f64.max(0.0, std.f64.min(std.f64.max(x + w / 2.0 - wide / 2.0, 4.0 * s), room - wide - 4.0 * s))
-        let ground = v.style(ui.Style { bg: .Some(dark), border: .Some(color), border_w: (1.3 * k).to_f32(), radius: (6.0 * s).to_f32() })
-        let st = v.style(ui.Style { font, color: .Some(app.look.text()), text_trim: .Cap })
-        app.hud.tag(mut v, "words", ix, eyes.Rect { x: left, y: std.f64.max(0.0, y - 36.0 * s), w: wide, h: 27.0 * s }, d.words, ground, st)
+    let top = y - 9.0 * s
+    if !d.says.is_empty() {
+        let ink = if d.good < 0 { app.look.warn() } else if d.good == 0 { app.look.bright() } else if d.good == 1 { app.look.good() } else { app.look.text() }
+        line(mut v, "verdict", ix, x + w / 2.0, if d.below { y + h + 34.0 * s } else { top }, d.says, 13.0, ink, color, s, k, room)
+        top -= 28.0 * s
     }
+    if !d.words.is_empty() { line(mut v, "words", ix, x + w / 2.0, top, d.words, 14.0, app.look.text(), color, s, k, room) }
     if !d.corner { return }
     let r = 21.0 * s
     let round = v.style(ui.Style { bg: .Some(dark), border: .Some(color), border_w: (2.0 * s).to_f32(), corners: .Circle })
@@ -275,4 +328,14 @@ priv fn one<M>(d: Drawn, ix: u64, s: f64, k: f64, room: f64, pics: app.icons.Sho
     let ground = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x08080au32, 0.933)), radius: (5.0 * s).to_f32() })
     let st = v.style(ui.Style { font, color: .Some(ink), text_trim: .Cap })
     app.hud.tag(mut v, "chance", ix, eyes.Rect { x: std.f64.max(0.0, x + w - r - wide + 6.0 * s), y: y + h - s, w: wide, h: 18.0 * s }, says, ground, st)
+}
+
+/// A line of words above or below the item; it stays inside the game. low: its lower edge.
+priv fn line<M>(mut v: ui.View<M>, key: str, ix: u64, middle: f64, low: f64, words: str, px: f64, ink: ui.Color, edge: ui.Color, s: f64, k: f64, room: f64) {
+    let font = app.look.face((app.hud.letter(px * s / k) * k).to_f32(), true, .Center)
+    let wide = v.measure_text(words, font).to_f64() + 22.0 * s
+    let left = std.f64.max(0.0, std.f64.min(std.f64.max(middle - wide / 2.0, 4.0 * s), room - wide - 4.0 * s))
+    let ground = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x0c0c0eu32, 0.965)), border: .Some(edge), border_w: (1.3 * k).to_f32(), radius: (6.0 * s).to_f32() })
+    let st = v.style(ui.Style { font, color: .Some(ink), text_trim: .Cap })
+    app.hud.tag(mut v, key, ix, eyes.Rect { x: left, y: std.f64.max(0.0, low - 25.0 * s), w: wide, h: 25.0 * s }, words, ground, st)
 }

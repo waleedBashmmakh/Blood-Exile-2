@@ -1,0 +1,212 @@
+/// What other packages need of the work with pictures: sizes as Pillow makes them, numpy's files, drawing for made-up
+/// pictures, and the search for small pictures in a large one.
+namespace eyes
+
+// ---------- sizes ----------
+/// How a picture gets another size, named as in Pillow.
+@derive(Copy, Eq)
+pub enum Scaling { Box, Bicubic, Lanczos }
+
+priv fn _filter(s: Scaling) -> Filter {
+    match s {
+        .Box => .Box,
+        .Bicubic => .Bicubic,
+        .Lanczos => .Lanczos,
+    }
+}
+
+/// The picture in another size, to the last bit as Pillow's Image.resize makes it.
+pub fn resized(p: Picture, w: u64, h: u64, how: Scaling) -> Shot {
+    let ch = p.order.size()
+    let bytes = if p.stride == p.width * ch { _resize(p.bytes, p.width, p.height, ch, w, h, _filter(how), .None) } else {
+        let whole: Vec<u8> = Vec.with_capacity(p.width * p.height * ch)
+        for y in 0..p.height { whole.push_bytes(p.bytes[y * p.stride..y * p.stride + p.width * ch]) }
+        _resize(whole, p.width, p.height, ch, w, h, _filter(how), .None)
+    }
+    Shot { width: w, height: h, stride: w * ch, order: p.order, bytes: move bytes }
+}
+
+/// The same of a picture with an opacity in the fourth byte, by Lanczos: colours count as much as they can be seen.
+pub fn resized_rgba(bytes: [u8], w: u64, h: u64, to_w: u64, to_h: u64) -> Vec<u8> { _resize_rgba(bytes, w, h, to_w, to_h, .Lanczos) }
+
+// ---------- numpy's files ----------
+/// One array: kind is numpy's name of its type, such as |u1 or <f8.
+pub struct Stack { pub name: str, pub kind: str, pub shape: Vec<u64>, pub bytes: Vec<u8> }
+
+priv fn _stack(move a: Array) -> Stack {
+    let Array { name, kind, shape, bytes } = move a
+    Stack { name, kind, shape, bytes }
+}
+
+/// The arrays of a .npz file.
+pub fn npz(raw: [u8]) -> Vec<Stack> fails { BadData } { [_stack(move a) for a in move _npz(raw)?] }
+
+/// The array of a .npy file.
+pub fn npy(raw: [u8]) -> Stack fails { BadData } { _stack(_npy("array", raw.to_vec())?) }
+
+/// The texts of an array of texts.
+pub fn Stack.texts(s: Stack) -> Vec<str> {
+    _texts(Array { name: s.name.clone(), kind: s.kind.clone(), shape: s.shape.clone(), bytes: s.bytes.clone() })
+}
+
+// ---------- drawing ----------
+/// Lays a picture over this one (red, green, blue), as Pillow pastes it. ch: 1 grey, 3 colours, 4 with an opacity.
+pub fn Shot.lay(mut on: Shot, bytes: [u8], ch: u64, w: u64, h: u64, left: i64, top: i64) { _lay(mut on, bytes, ch, w, h, left, top) }
+
+/// Fills a part of it with one colour.
+pub fn Shot.fill(mut on: Shot, x0: i64, y0: i64, x1: i64, y1: i64, colour: (u8, u8, u8)) { _fill(mut on, x0, y0, x1, y1, colour.0, colour.1, colour.2) }
+
+// ---------- the search ----------
+// The large picture is searched tile by tile: that needs little room, and the small pictures have to be made ready only once,
+// whatever the size of the large one.
+priv const TILE_W: u64 = 288
+priv const TILE_H: u64 = 270
+
+/// Looks for small pictures in large ones. Of both only the brightness counts.
+pub struct Hunt {
+    priv grid: Grid,
+    priv rooms: Vec<Spectrum>,  // the transforms of a tile and of its squares go in, the answers come out
+    priv pairs: Vec<Pair>,
+    priv planes: Vec<Vec<f32>>,
+    priv rated: Vec<f32>,
+}
+
+/// Small pictures that share a mask, made ready for a Hunt.
+pub struct Small { pub w: u64, pub h: u64, priv n: f32, priv looks: Vec<Spectrum> }
+
+pub fn Hunt.new() -> Hunt {
+    Hunt { grid: grid_new(TILE_W, TILE_H), rooms: [], pairs: [], planes: [], rated: Vec.filled(TILE_W * _eights(TILE_H), 0.0) }
+}
+
+/// small: one or more pictures of w x h, how bright. mask: 1 for the pixels that count, 0 for the others; the same for all of them.
+pub fn Hunt.ready(mut u: Hunt, small: [Vec<f32>], mask: [f32], w: u64, h: u64) -> Small {
+    let side = std.num.max(_eights(w), _eights(h))
+    let empty: Vec<f32> = Vec.filled(side * side, 0.0)
+    let n: f64 = 0.0
+    for v in mask { n += v.to_f64() }
+    let looks: Vec<Spectrum> = []
+    for a in small {
+        let (sum, power) = (0.0f64, 0.0f64)
+        for i in 0..w * h { sum += a[i].to_f64() * mask[i].to_f64() }
+        for i in 0..w * h {
+            let v = (a[i].to_f64() - sum / n) * mask[i].to_f64()
+            power += v * v
+        }
+        let t: Vec<f32> = Vec.filled(side * side, 0.0)
+        for i in 0..w * h { t[i / w * side + i % w] = ((a[i].to_f64() - sum / n) * mask[i].to_f64() / power.sqrt()).to_f32() }
+        looks.push(_look_for(mut u.grid, t, empty, side))
+    }
+    let m: Vec<f32> = Vec.filled(side * side, 0.0)
+    for i in 0..w * h { m[i / w * side + i % w] = mask[i] }
+    looks.push(_look_for(mut u.grid, m, empty, side))
+    Small { w, h, n: n.to_f32(), looks }
+}
+
+/// How well each of the small pictures fits at every place of g, from -1 to 1: one plane of w x h for each, where a number
+/// is for the upper left corner. Where it does not fit in, there is -1. g: w x h, how bright, 0 to 255.
+/// Parts that are nearly of one brightness count as if they had a spread of 5, so that noise does not look like something.
+pub fn Hunt.scores(mut u: Hunt, g: [f32], w: u64, h: u64, small: Small) -> Vec<Vec<f32>> {
+    let many = small.looks.len() - 1
+    let out: Vec<Vec<f32>> = [Vec.filled(w * h, -1.0f32) for _ in 0..many]
+    if w < small.w || h < small.h { return out }
+    while u.rooms.len() < many + 2 + many % 2 { u.rooms.push(spectrum_new(u.grid)) }
+    while u.pairs.len() < many + 2 { u.pairs.push(_pair(u.grid)) }
+    while u.planes.len() < many + 2 + many % 2 { u.planes.push(Vec.filled(TILE_W * _eights(TILE_H), 0.0)) }
+    let (wide, tall) = (w - small.w + 1, h - small.h + 1)       // where it can lie, in the picture and in a tile
+    let (across, down) = (TILE_W - small.w + 1, TILE_H - small.h + 1)
+    let top: u64 = 0
+    while top < tall {
+        let left: u64 = 0
+        while left < wide {
+            _tile(mut u, g, w, h, left, top, small, std.num.min(down, tall - top))
+            for i in 0..many {
+                _rated(u.planes[i], u.planes[many], u.planes[many + 1], small.n, mut u.rated)
+                let n = std.num.min(across, wide - left)
+                for y in 0..std.num.min(down, tall - top) {
+                    let to = out[i].slice_mut((top + y) * w + left, (top + y) * w + left + n)
+                    let _ = std.slice.copy_from(mut to, u.rated.view_of()[y * TILE_W..y * TILE_W + n])
+                }
+            }
+            left += across
+        }
+        top += down
+    }
+    out
+}
+
+/// One tile of the picture, with its corner at (left, top): into the planes go how alike each place is to each small
+/// picture, then the sums under the mask, then the sums of the squares. rows: how many of the answer are wanted.
+@overflow(wrap)
+priv fn _tile(mut u: Hunt, g: [f32], w: u64, h: u64, left: u64, top: u64, small: Small, rows: u64) {
+    let many = small.looks.len() - 1
+    let kept = _eights(rows)
+    let (a, b) = (std.mem.take(mut u.planes[0]), std.mem.take(mut u.planes[1]))
+    let deep = std.num.min(TILE_H, h - top)
+    _squared(g, w, left, top, std.num.min(TILE_W, w - left), deep, mut a, mut b)
+    let (sa, sb) = (_lent(mut u.rooms[0]), _lent(mut u.rooms[1]))
+    _rows_in(mut u.grid, a, b, TILE_W, _eights(deep), mut sa, mut sb)
+    u.planes[0] = move a
+    u.planes[1] = move b
+    u.rooms[0] = move sa
+    u.rooms[1] = move sb
+    for k in 0..u.grid.blocks {
+        let start = k * u.grid.high * 8
+        if _column(u.grid.down, u.rooms[0], start, mut u.grid.ar, mut u.grid.ai, mut u.grid.br, mut u.grid.bi) {
+            for i in 0..many + 1 { _multiply(u.grid.ar, u.grid.ai, small.looks[i], start, TILE_H, true, mut u.pairs[i]) }
+        } else {
+            for i in 0..many + 1 { _multiply(u.grid.br, u.grid.bi, small.looks[i], start, TILE_H, true, mut u.pairs[i]) }
+        }
+        if _column(u.grid.down, u.rooms[1], start, mut u.grid.ar, mut u.grid.ai, mut u.grid.br, mut u.grid.bi) {
+            _multiply(u.grid.ar, u.grid.ai, small.looks[many], start, TILE_H, true, mut u.pairs[many + 1])
+        } else {
+            _multiply(u.grid.br, u.grid.bi, small.looks[many], start, TILE_H, true, mut u.pairs[many + 1])
+        }
+        for i in 0..many + 2 { _back(mut u.grid, u.pairs[i], start, kept, mut u.rooms[i]) }
+    }
+    let i: u64 = 0
+    while i < many + 2 {
+        let (p, q) = (std.mem.take(mut u.planes[i]), std.mem.take(mut u.planes[i + 1]))
+        _rows_out(mut u.grid, u.rooms[i], u.rooms[i + 1], mut p, mut q, TILE_W, kept)
+        u.planes[i] = move p
+        u.planes[i + 1] = move q
+        i += 2
+    }
+}
+
+priv fn _lent(mut s: Spectrum) -> Spectrum { std.mem.replace(mut s, Spectrum { re: [], im: [] }) }
+
+/// A tile of a picture less a middle brightness, which changes no result but keeps the numbers small; and its squares.
+@overflow(wrap)
+priv fn _squared(g: [f32], w: u64, left: u64, top: u64, wide: u64, deep: u64, mut a: [f32], mut b: [f32]) {
+    let middle = std.simd.f32x8.splat(MIDDLE)
+    for y in 0..deep {
+        let (row, at) = (g[(top + y) * w + left..(top + y) * w + left + wide], y * TILE_W)
+        let x: u64 = 0
+        while x + 8 <= wide {
+            let v = std.simd.f32x8.load_slice(row, x) - middle
+            std.simd.f32x8.store_slice(v, mut a, at + x)
+            std.simd.f32x8.store_slice(v * v, mut b, at + x)
+            x += 8
+        }
+        while x < TILE_W {
+            let v = if x < wide { row[x] - MIDDLE } else { 0.0 }
+            a[at + x] = v
+            b[at + x] = v * v
+            x += 1
+        }
+    }
+    _clear(mut a, deep * TILE_W, a.len())
+    _clear(mut b, deep * TILE_W, b.len())
+}
+
+@overflow(wrap)
+priv fn _rated(like: [f32], sums: [f32], squares: [f32], n: f32, mut to: [f32]) {
+    let (share, least) = (std.simd.f32x8.splat(1.0 / n), std.simd.f32x8.splat(25.0 * n))
+    let i: u64 = 0
+    while i + 8 <= to.len() {
+        let sum = std.simd.f32x8.load_slice(sums, i)
+        let spread = std.simd.f32x8.max(std.simd.f32x8.load_slice(squares, i) - sum * sum * share, least)
+        std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(like, i) / std.simd.f32x8.sqrt(spread), mut to, i)
+        i += 8
+    }
+}

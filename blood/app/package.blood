@@ -1,8 +1,22 @@
 Package {
     name: "app"
+    version: "1.6.0"                // tools/build.ps1 puts the number from the file VERSION here
     entry: "app.main"
     test_caps: [.Env, .Stdio, .Fs, .Clock]
-    ffi: Ffi { symbols: [] }        // none of its own; it hands the connection of `trade` to a thread
+    ffi: Ffi {
+        symbols: []                 // none of its own; it hands the connection of `trade` to a thread
+        // the C runtime's own part goes into the program, so it runs on a PC without the Visual C++ package, and it
+        // gets no console window
+        windows: Link {
+            libs: ["libvcruntime"]
+            ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"]
+        }
+    }
+    windows: Windows {
+        icon: "icon.ico"
+        product: "Blood Exile 2"
+        description: "Blood Exile 2"
+    }
     deps: [
         Dep { name: "items" }
         Dep { name: "trade", allow_ffi: true }

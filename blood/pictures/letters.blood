@@ -1,0 +1,167 @@
+/// The letters the stash reader looks for, drawn from a font file, so that no font has to come with the program.
+namespace pictures
+
+/// How large they are drawn.
+const SIZE: u32 = 256
+const WORDS: [str; 3] = ["Stash", "Guild Stash", "Temple Console"]
+
+/// The shapes of some letters as areas: for every point what this row adds to those on the right of it. Summed up from the left that
+/// is exactly how much of each point lies inside.
+struct Ink { w: u64, h: u64, area: Vec<f32>, scale: f32, left: f32, top: f32, at: (f32, f32), start: (f32, f32) }
+
+fn Ink.new(w: u64, h: u64, scale: f32, left: f32, top: f32) -> Ink {
+    Ink { w, h, area: Vec.filled<f32>((w + 2) * h, 0.0), scale, left, top, at: (0.0, 0.0), start: (0.0, 0.0) }
+}
+
+/// From the numbers of the font, which count upwards, to points.
+fn Ink.place(k: Ink, x: f32, y: f32) -> (f32, f32) { (x * k.scale + k.left, k.top - y * k.scale) }
+
+fn Ink.line(mut k: Ink, to: (f32, f32)) {
+    let (a, b) = (k.at, to)
+    k.at = to
+    if a.1 == b.1 { return }
+    let (way, x0, y0, x1, y1) = if a.1 < b.1 { (1.0f32, a.0, a.1, b.0, b.1) } else { (-1.0f32, b.0, b.1, a.0, a.1) }
+    let slope = (x1 - x0) / (y1 - y0)
+    let (top, bottom) = (std.f32.max(y0, 0.0), std.f32.min(y1, k.h.to_f32()))
+    if top >= bottom { return }
+    let x = x0 + (top - y0) * slope
+    for row in std.f32.floor(top).to_u64()..std.num.min(std.f32.ceil(bottom).to_u64(), k.h) {
+        let tall = std.f32.min(row.to_f32() + 1.0, bottom) - std.f32.max(row.to_f32(), top)
+        let next = x + slope * tall
+        let d = tall * way
+        let (left, right) = (std.f32.min(x, next), std.f32.max(x, next))
+        x = next
+        let most = k.w.to_f32()
+        let (l, r) = (std.f32.min(std.f32.max(left, 0.0), most), std.f32.min(std.f32.max(right, 0.0), most))
+        let first = std.f32.floor(l).to_u64()
+        let last = std.f32.ceil(r).to_u64()
+        let row_at = row * (k.w + 2)
+        if last <= first + 1 {
+            let mid = (l + r) / 2.0 - first.to_f32()
+            k.area[row_at + first] += d * (1.0 - mid)
+            k.area[row_at + first + 1] += d * mid
+            continue
+        }
+        // the line crosses several points: each gets what lies right of the line inside it, those after it all
+        let per = 1.0 / (r - l)
+        let before: f32 = 0.0
+        for c in first..last {
+            let now = covered(c, l, r, per)
+            k.area[row_at + c] += d * (now - before)
+            before = now
+        }
+        k.area[row_at + last] += d * (1.0 - before)
+    }
+}
+
+/// How much of a point in column c lies right of a line that goes evenly from l to r. per: 1 / (r - l).
+priv fn covered(c: u64, l: f32, r: f32, per: f32) -> f32 {
+    let (from, to) = (std.f32.max(c.to_f32(), l), std.f32.min(c.to_f32() + 1.0, r))
+    (from - l) * per + (to - from) * per * (c.to_f32() + 1.0 - (from + to) / 2.0)
+}
+
+impl text.font.OutlineSink for Ink {
+    fn move_to(mut k: Ink, x: f32, y: f32) { k.at = k.place(x, y); k.start = k.at }
+    fn line_to(mut k: Ink, x: f32, y: f32) { k.line(k.place(x, y)) }
+    fn quad_to(mut k: Ink, cx: f32, cy: f32, x: f32, y: f32) {
+        let (a, c, b) = (k.at, k.place(cx, cy), k.place(x, y))
+        for i in 1..33u64 {
+            let t = i.to_f32() / 32.0
+            let u = 1.0 - t
+            k.line((u * u * a.0 + 2.0 * u * t * c.0 + t * t * b.0, u * u * a.1 + 2.0 * u * t * c.1 + t * t * b.1))
+        }
+    }
+    fn cubic_to(mut k: Ink, c1x: f32, c1y: f32, c2x: f32, c2y: f32, x: f32, y: f32) {
+        let (a, c, e, b) = (k.at, k.place(c1x, c1y), k.place(c2x, c2y), k.place(x, y))
+        for i in 1..33u64 {
+            let t = i.to_f32() / 32.0
+            let u = 1.0 - t
+            let (p, q, r, s) = (u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t)
+            k.line((p * a.0 + q * c.0 + r * e.0 + s * b.0, p * a.1 + q * c.1 + r * e.1 + s * b.1))
+        }
+    }
+    fn close(mut k: Ink) { let to = k.start; k.line(to) }
+}
+
+fn Ink.points(k: Ink) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(k.w * k.h)
+    for y in 0..k.h {
+        let sum: f32 = 0.0
+        for x in 0..k.w {
+            sum += k.area[y * (k.w + 2) + x]
+            out.push(std.f32.min(std.f32.floor(sum.abs() * 255.0 + 0.5), 255.0).to_u8())
+        }
+    }
+    out
+}
+
+/// Where the letters of a text stand, in numbers of the font: each and its place, and how far the text reaches. They are not
+/// moved closer together in pairs such as Te: the titles in the game are found with letters drawn like this.
+priv fn row(face: text.font.Face, text_: str, round: f32) -> (Vec<(text.font.GlyphId, f32)>, f32) fails { Bad } {
+    let out: Vec<(text.font.GlyphId, f32)> = []
+    let x: f32 = 0.0
+    for c in text_.chars() {
+        let n: u32 = c
+        let .Some(g) = face.glyph_id(n) else { fail Bad { what: "the font lacks a letter of $text_" } }
+        out.push((g, x))
+        x += whole(face.advance_width(g).to_f32(), round)
+    }
+    (out, x)
+}
+
+/// Letters stand on whole points. round: how many numbers of the font one point has.
+priv fn whole(x: f32, round: f32) -> f32 { std.f32.floor(x / round + 0.5) * round }
+
+/// Everything for data/glyphs.npz.
+pub fn letters_of(font: [u8]) -> Vec<u8> fails { Bad, text.font.Error, zip.Error } {
+    let face = text.font.Face.from_bytes(font)?
+    let m = face.metrics()
+    let scale = SIZE.to_f32() / m.units_per_em.to_f32()
+    let ascent = std.f32.ceil(m.ascent.to_f32() * scale).to_u64()
+    let scratch = text.font.Scratch.new()
+    let out = Arrays.new()
+    out.int("size", SIZE.to_u64())?
+    out.int("ascent", ascent)?
+    let advances: Vec<f64> = []
+    let widest: f64 = 0.0
+    for d in "0123456789".chars() {
+        let one: str = ""
+        one.push_char(d)
+        let (_, to) = row(face, one, 1.0 / scale)?
+        advances.push((to * scale).to_f64())
+        widest = std.f64.max(widest, advances[advances.len() - 1])
+    }
+    out.reals("advances", advances)?
+    let (w, h) = (widest.to_u64() + SIZE.to_u64() / 4, ascent + SIZE.to_u64() / 4)
+    let digits: Vec<u8> = []
+    for d in "0123456789".chars() {
+        let one: str = ""
+        one.push_char(d)
+        let (all, _) = row(face, one, 1.0 / scale)?
+        let ink = Ink.new(w, h, scale, 0.0, ascent.to_f32())
+        for g in all { face.outline_into(g.0, mut scratch, mut ink)? }
+        digits.push_bytes(ink.points())
+    }
+    out.put("digits", "|u1", [10, h, w], digits)?
+    for text_ in WORDS {
+        let (all, to) = row(face, text_, 1.0 / scale)?
+        // the room the text takes: from the start to the end of the last letter, and from the highest to the lowest point
+        let (left, right, top, bottom) = (0.0f32, to * scale, -1000.0f32, 1000.0f32)
+        for g in all {
+            if face.glyph_bounds(g.0)? is .Some(b) {
+                left = std.f32.min(left, std.f32.floor((g.1 + b.x_min.to_f32()) * scale))
+                right = std.f32.max(right, std.f32.ceil((g.1 + b.x_max.to_f32()) * scale))
+                top = std.f32.max(top, std.f32.ceil(b.y_max.to_f32() * scale))
+                bottom = std.f32.min(bottom, std.f32.floor(b.y_min.to_f32() * scale))
+            }
+        }
+        let (tw, th) = ((right - left).to_u64(), (top - bottom).to_u64())
+        let ink = Ink.new(tw, th, scale, 0.0, top)
+        for g in all {
+            ink.left = g.1 * scale - left
+            face.outline_into(g.0, mut scratch, mut ink)?
+        }
+        out.put(text_, "|u1", [th, tw], ink.points())?
+    }
+    out.pack()
+}

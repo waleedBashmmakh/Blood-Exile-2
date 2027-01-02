@@ -59,6 +59,8 @@ fn picture(file: str) -> eyes.Shot needs { std.sys.Fs } {
     out
 }
 
+fn craft_state(name: str) -> bool { ["goal", "half", "near", "failed"].to_vec().contains(name) }
+
 /// Everything a window can show, put together by the same functions that the program uses.
 fn fill(mut s: State, folder: str, what: str, file: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, eyes.BadData, book.Unreadable } {
     let eye = eyes.Eyes.load(folder)?
@@ -87,9 +89,10 @@ fn fill(mut s: State, folder: str, what: str, file: str) needs { std.sys.Fs, std
     s.hud.choice.overall = what != "bare"
     s.hud.rect = .Some(game)
     match what {
-        "core" | "dark" | "full" => {
+        "core" | "dark" | "full" | "doubt" => {
             s.hud.choice.run_paid = what == "core"
-            s.hud.on_crystals(eyes.Stock { crystals: match what { "core" => 15, "dark" => 2, _ => 60 }, limit: 60, paid: .None })
+            s.hud.login = if what == "doubt" { 1000001 } else { 0 }
+            s.hud.on_crystals(eyes.Stock { crystals: match what { "core" | "doubt" => 15, "dark" => 2, _ => 60 }, limit: 60, paid: .None }, 1000000.0)
         }
         "vault" => {
             s.hud.on_console_open(true)
@@ -115,6 +118,29 @@ fn fill(mut s: State, folder: str, what: str, file: str) needs { std.sys.Fs, std
             }
             s.hud.items = app.frame.window(move all)
         }
+        "verdicts" => {                                         // what can stand above an item and below it
+            let all: Vec<app.frame.Drawn> = []
+            let kinds = ["goal", "half", "near", "failed", "goal", "near", "goal", "restart", "reveal", "sure"]
+            for i in 0..kinds.len() {
+                let state = kinds[i]
+                let step = match state {
+                    "restart" => craft.Step { kind: "restart", title: "Take a white one", items: [] }
+                    "reveal" => craft.Step { kind: "reveal", title: "Reveal it at the Well of Souls", items: [], chance: 0.4 }
+                    "sure" => craft.Step { kind: "essence", title: "Use an Essence", items: ["Greater Essence of the Body"], chance: 1.0 }
+                    _ => craft.Step { kind: "exalt", title: "Use one", items: ["Greater Exalted Orb"], chance: if state == "half" { 0.6 } else { 0.087 } }
+                }
+                let plan = craft.Plan { item: items.Item { cls: "Rings", rarity: "Rare", name: "x", base: "y" }, steps: [step] }
+                let sure = state == "sure"
+                plan.odds = .Some(craft.Odds { own: if sure { 0.8 } else { 0.021 }, state: if craft_state(state) { state.clone() } else { "goal" }, now: 50.0, full: 900.0, half: if sure { 1.0 } else { 0.3 }, share: 0.5, near: .Some(craft.Near { chance: 0.4, share: 0.3, without: [], goals: [] }) })
+                let f = app.frame.Frame.new()
+                let at = eyes.Rect { x: 220.0 + (i % 5).to_f64() * 340.0, y: 300.0 + (i / 5).to_f64() * 300.0, w: if i % 2 == 0 { 52.65 } else { 105.3 }, h: if i % 3 == 0 { 105.3 } else { 52.65 } }
+                f.put(.Some(app.frame.Spot { game, at, look: [] }), true, .Some(plan), true)
+                f.quiet = i == 4 || i == 6                      // the mouse is on these two
+                if i == 5 || i == 6 { f.tell(.None, true) }     // and these are worked out again
+                f.add(mut all)
+            }
+            s.hud.items = app.frame.window(move all)
+        }
         _ => {
             let r = eyes.StashReader.new()
             let hover: Option<(f64, f64)> = if what == "plain" || what == "bare" { .None } else { .Some((264.0, 240.0)) }
@@ -135,7 +161,7 @@ pub fn main() -> u8 {
         fill(mut s, args[0], what, if args.len() > 2 { args[2] } else { "" }) catch { _ => { std.sys.Stdio.eprintln("the data could not be read"); return 1 } }
         let seen = s.hud.panes()
         for w in seen { std.sys.Stdio.eprintln("$w") }
-        let pane = match what { "bar" | "bare" | "chaos" => app.hud.Pane.Bar, "button" => app.hud.Pane.Stashes, "core" | "dark" | "full" | "vault" => app.hud.Pane.Aside, "map" => app.hud.Pane.Map, "items" => app.hud.Pane.Items, _ => app.hud.Pane.Stash }
+        let pane = match what { "bar" | "bare" | "chaos" => app.hud.Pane.Bar, "button" => app.hud.Pane.Stashes, "core" | "dark" | "full" | "doubt" | "vault" => app.hud.Pane.Aside, "map" => app.hud.Pane.Map, "items" | "verdicts" => app.hud.Pane.Items, _ => app.hud.Pane.Stash }
         let at = win.Rect { x: 0, y: 0, w: 10, h: 10 }
         for w in seen { if w.pane == pane { at = w.at } }
         let tracks = what.starts_with("tracker")
@@ -150,6 +176,8 @@ pub fn main() -> u8 {
             if tracks { s.tracker.draw(still, mut v) } else { app.hud.draw(s.hud, pane, 1.0, s.pics, quiet, mut v) }
         }, { mut _s, move _m, mut _c => () }) {
             app.icons.give(mut r, .Hud, s.hud.pictures(pane), s.icons, mut s.pics)
+            s.tracker.open = tracks
+            app.tracker.bars(mut r, .Hud, mut s.tracker)
             turns += 1
             if turns > 12 { r.request_quit() }
         }

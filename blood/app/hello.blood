@@ -1,0 +1,202 @@
+/// The window that says the app is running. It opens at the first start, when the app is started once more, and with a
+/// click on the icon by the clock. It is an ordinary window with a frame of Windows, beside the game and not on it.
+namespace app.hello
+
+pub const TITLE: str = "Blood Exile 2"
+/// In points. It gets as tall as its words need: `tall` is measured after each drawing, and is never less than `TALL`.
+pub const WIDE: f32 = 526.0
+pub const TALL: f32 = 600.0
+/// How tall it mostly is, and at most.
+pub const USUAL: f32 = 712.0
+pub const MOST: f32 = 860.0
+priv const ROOM: f32 = 470.0
+
+@derive(Eq) pub enum Msg {
+    Close
+    /// the two ticks: the blood core beside the minimap, and the overlay for the viewers of a stream
+    Count
+    Stream
+}
+
+@derive(Eq, Show) pub enum Wish { Nothing, Count { on: bool }, Stream { on: bool } }
+
+/// What it shows. `tell` renews what can change while it is open.
+pub struct Hello {
+    pub open: bool = false
+    /// more to say, such as about a second version that was started
+    pub note: str = ""
+    pub there: bool = false
+    pub keys: Vec<(str, str)> = []
+    pub count: bool = true
+    pub known: str = ""
+    pub streams: bool = false
+    pub version: str = ""
+    pub tall: f32 = TALL
+}
+
+pub fn Hello.show(mut h: Hello, note: str, set: app.settings.Settings, version: str) {
+    if !h.open { h.tall = TALL }
+    h.open = true
+    h.note = note.clone()
+    h.version = version.clone()
+    h.streams = set.share && set.large
+    h.keys = keys(set)
+}
+
+/// there: whether the game runs. True: something is different now.
+pub fn Hello.tell(mut h: Hello, there: bool, runs: (bool, str)) -> bool {
+    let same = h.there == there && h.count == runs.0 && h.known == runs.1
+    h.there = there
+    h.count = runs.0
+    h.known = runs.1.clone()
+    !same
+}
+
+pub fn Hello.on(mut h: Hello, m: Msg) -> Wish {
+    match m {
+        .Close => h.open = false
+        .Count => {
+            h.count = !h.count
+            return .Count { on: h.count }
+        }
+        .Stream => {
+            h.streams = !h.streams
+            return .Stream { on: h.streams }
+        }
+    }
+    .Nothing
+}
+
+// ---------- what it says ----------
+pub fn game_words(there: bool) -> str {
+    if there { "Path of Exile 2 is open. Click into the game, then use these keys:" } else { "Path of Exile 2 is not open yet. Start it, then use these keys in the game:" }
+}
+
+/// The keys that do something with these settings, and what.
+pub fn keys(s: app.settings.Settings) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if s.sheet { out.push(("Ctrl+Alt+G", "Cheat sheet: what helps where you are")) }
+    if s.prices && s.ask_prices { out.push(("Ctrl+C", "On an item: what it costs")) }
+    out.push(("Alt+C", "On an item: how to craft it, in your hideout and in towns"))
+    out.push(("Ctrl+Alt+S", "What your stash is worth. Open a currency tab first"))
+    out
+}
+
+/// What of the PC is known for the blood core.
+pub struct Around {
+    /// whether the small map is on in the game's options; `.None`: that cannot be read
+    pub small_map: Option<bool> = .None
+    /// whether the game's log was found, and when a character was last picked, in seconds since 1970
+    pub log: bool = true
+    pub login: i64 = 0
+    /// seconds east of UTC
+    pub zone: i64 = 0
+}
+
+/// Whether the number of crystals is that of the character that is played: none was picked since the console told it.
+pub fn runs_sure(s: app.settings.Settings, login: i64) -> bool { !(0 < s.crystals_at && s.crystals_at < login) }
+
+/// (whether the blood core is shown, what the app knows for it).
+pub fn runs(s: app.settings.Settings, a: Around) -> (bool, str) {
+    let off = if a.small_map == .Some(false) { " The small map is switched off in the game's options (Show Corner Map). Switch it on: the app counts the beacons there." } else { "" }
+    let .Some(got) = s.crystals else {
+        return (s.show_crystals, "Open the Temple Console in the game once, for a few seconds: there the app reads how many crystals you have. Then the core appears.$off")
+    }
+    let many = got.0 / eyes.PER_RUN.to_i64() + if s.run_paid { 1 } else { 0 }
+    let words = "$many run${if many == 1 { "" } else { "s" }}, ${got.0} of ${got.1} crystals."
+    if s.crystals_at > 0 { words = "$words Read at the Temple Console on ${day_and_time(s.crystals_at + a.zone)}, ${if s.crystals_won > 0 { "${s.crystals_won}" } else { "none" }} counted in maps since." }
+    if !runs_sure(s, a.login) { words = "$words Each character has crystals of its own, and you picked one since: open the console once." }
+    if !a.log { words = "$words The game's log was not found." }
+    (s.show_crystals, "$words$off The core hides while the stash, the bag or the world map is open.")
+}
+
+priv const MONTHS: [str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+
+/// "05 March, 18:04" of a time on the player's own clock.
+priv fn day_and_time(t: i64) -> str {
+    let days = if t >= 0 { t / 86400 } else { (t - 86399) / 86400 }
+    let d = std.time.civil_from_days(days)
+    let left = t - days * 86400
+    "${two(d.day.to_i64())} ${MONTHS[(d.month - 1).to_u64()]}, ${two(left / 3600)}:${two(left / 60 % 60)}"
+}
+
+priv fn two(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// Another version was started while this one runs.
+pub fn other_version(theirs: str, ours: str) -> str {
+    if theirs == ours { return "" }
+    "You started version $theirs, but version $ours was running already. To use the other one, right-click the icon by the clock, choose Quit and start it again."
+}
+
+// ---------- how it looks ----------
+/// It lies in a column: a stack would cut it where the window ends.
+pub fn body_id() -> ui.Id { ui.key("root").child("body") }
+
+/// How tall its words are. `.None` before the first drawing.
+pub fn measure(s: ui.Scene<app.Msg>) -> Option<f32> {
+    match s.rect_of(body_id()) { .Some(r) if r.h > 1.0 => .Some(std.f32.ceil(r.h)), _ => .None }
+}
+
+/// A line of words that may become several.
+priv fn words(mut v: ui.View<app.Msg>, key: str, text: str, px: f32, color: ui.Color, wide: f32 = ROOM) {
+    let st = app.look.letters(mut v, px, color)
+    v.text_box(key, text, .Fixed(wide), .Hug, st)
+}
+
+priv fn tick(mut v: ui.View<app.Msg>, key: str, text: str, on: bool, move msg: Msg) {
+    let edge = if on { app.look.bright() } else { app.look.blood() }
+    let dot = v.style(ui.Style {
+        bg: .Some(if on { app.look.live() } else { app.look.tile() }), border: .Some(edge), hover_border: .Some(if on { edge } else { app.look.live() }), border_w: 1.0, radius: 4.0, inherit_hover: true
+    })
+    v.row(key, ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+        v.on_click(.Hello { m: msg })
+        v.rect("box", ui.Box { w: .Fixed(20.0), h: .Fixed(20.0), style: dot })
+        let st = v.style(ui.Style { font: app.look.face(15.0), color: .Some(app.look.text()), text_trim: .Cap })
+        v.text_box("words", text, .Hug, .Fixed(20.0), st)
+    }
+}
+
+pub fn draw(h: Hello, mut v: ui.View<app.Msg>) {
+    let root = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x0c0c0eu32, 1.0)) })
+    v.col("root", ui.Box { w: .Fill, h: .Fill, style: root }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .Hello { m: .Close })
+        v.col("body", ui.Box { w: .Fixed(WIDE), h: .Hug, pad: ui.Insets { left: 28.0, right: 28.0, top: 24.0, bottom: 24.0 }, gap: 14.0 }) { mut v =>
+            app.look.say(mut v, "title", "Blood Exile 2 is running", 23.0, app.look.bright(), true)
+            words(mut v, "game", "${if h.there { "✓" } else { "○" }}  ${game_words(h.there)}", 15.0, if h.there { app.look.good() } else { app.look.bright() })
+            if !h.note.is_empty() { words(mut v, "note", h.note, 15.0, app.look.warn()) }
+            line(mut v, "line1")
+            v.col("keys", ui.Box { gap: 9.0 }) { mut v => for i in 0..h.keys.len() { key_row(mut v, i, h.keys[i].0, h.keys[i].1) } }
+            line(mut v, "line2")
+            tick(mut v, "count", "Blood core: show my temple runs beside the minimap", h.count, .Count)
+            words(mut v, "known", h.known, 14.0, app.look.dim())
+            tick(mut v, "stream", "I stream: show the overlay to my viewers, in larger letters", h.streams, .Stream)
+            words(mut v, "share", "Share your whole screen for that (OBS: Display Capture, Discord: the entire screen). When only the game's window is shared, nobody sees an overlay.", 14.0, app.look.dim())
+            line(mut v, "line3")
+            words(mut v, "mode", "The game must run in Windowed Fullscreen or Windowed.", 14.0, app.look.dim())
+            words(mut v, "icon", "This app has no window of its own. Its icon, a D in a red ring, sits by the clock; Windows may hide it behind the ^. Right-click it for the options and Quit, click it to see this again.", 14.0, app.look.dim())
+            v.row("end", ui.Box { w: .Fixed(ROOM) }) { mut v =>
+                v.spacer("left", .Fill, .Fixed(1.0))
+                let st = v.style(ui.Style {
+                    font: app.look.face(15.0, true, .Center), color: .Some(app.look.bright()), text_trim: .Cap
+                    bg: .Some(app.look.pressed()), hover_bg: .Some(ui.Color.from_rgb(0x8a1725u32, 1.0)), pressed_bg: .Some(app.look.hot()), border: .Some(app.look.live()), border_w: 1.0, radius: 4.0
+                })
+                v.button_box("ok", "OK", .Fixed(75.0), .Fixed(38.0), st, .Hello { m: .Close })
+            }
+            app.look.say(mut v, "version", "Version ${h.version}", 14.0, app.look.dim())
+        }
+    }
+}
+
+priv fn line(mut v: ui.View<app.Msg>, key: str) {
+    let st = v.style(ui.Style { bg: .Some(app.look.blood()) })
+    v.rect(key, ui.Box { w: .Fixed(ROOM), h: .Fixed(1.0), style: st })
+}
+
+priv fn key_row(mut v: ui.View<app.Msg>, n: u64, key: str, what: str) {
+    v.row_ix(n, ui.Box { align: .Center, gap: 16.0 }) { mut v =>
+        let st = v.style(ui.Style { font: app.look.face(15.0, true, .Center), color: .Some(app.look.bright()), text_trim: .Cap })
+        let frame = v.style(ui.Style { bg: .Some(app.look.tile()), border: .Some(app.look.blood()), border_w: 1.0, radius: 4.0 })
+        v.stack("key", ui.Box { w: .Fixed(99.0), h: .Fixed(30.0), style: frame }) { mut v => v.text_box("name", key, .Fill, .Fill, st) }
+        words(mut v, "what", what, 15.0, app.look.text(), 355.0)
+    }
+}

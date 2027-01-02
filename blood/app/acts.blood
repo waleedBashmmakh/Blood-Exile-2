@@ -1,0 +1,231 @@
+/// What the entries of the icon's menu do, the start window, and what comes with time: prices, leagues, newer versions.
+namespace app
+
+/// Renews the menu of the icon after something changed.
+fn menu(mut a: App, mut desk: win.Desk) { desk.set_menu(a.numbers.menu(app.tray.lines(a.set, a.more), a.side)) }
+
+/// An entry of the menu was chosen.
+fn picked(mut a: App, mut k: Kit, id: u32, mut desk: win.Desk) needs { win.Windows, book.Steam, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    if a.numbers.act(id) is .Some(what) { act(mut a, mut k, what, mut desk) } else { a.side.picked(id) }
+}
+
+fn act(mut a: App, mut k: Kit, what: app.tray.Act, mut desk: win.Desk) needs { win.Windows, book.Steam, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    match what {
+        .Unit { at } => set_unit(mut a, k, trade.UNITS[at])
+        .Adviser => hit(mut a, mut k, "adviser", mut desk)
+        .Frame => {
+            a.set.craft_frame = !a.set.craft_frame
+            a.set.save()
+            if !a.set.craft_frame { a.bench.drop_frames() }
+        }
+        .Follow => {
+            a.set.craft_follow = !a.set.craft_follow
+            a.bench.follows = a.set.craft_follow
+            a.set.save()
+        }
+        .UsePrices => {                                     // off: no window, no shortcut and no question to the trade site, for another app does it
+            a.set.prices = !a.set.prices
+            a.set.save()
+            desk.keys.with_prices(a.set.prices)
+            if !a.set.prices {
+                a.cost.open = false
+                a.cost.soon = false
+                k.soon = .None                              // what was just clicked is not asked any more
+            }
+        }
+        .Prices => hit(mut a, mut k, "prices", mut desk)
+        .AskPrices => { a.set.ask_prices = !a.set.ask_prices; a.set.save() }
+        .UseSheet => {
+            a.set.sheet = !a.set.sheet
+            a.set.save()
+            desk.keys.with_sheet(a.set.sheet)
+            if !a.set.sheet { let _ = a.sheet.on(.Close, a.shop) }
+        }
+        .Sheet => hit(mut a, mut k, "sheet", mut desk)
+        .Find => hit(mut a, mut k, "find", mut desk)
+        .SheetKey { f } => {
+            a.set.sheet_key = if f == 0 { .None } else { .Some("F$f") }
+            a.set.save()
+            desk.keys.pick(a.set.sheet_key.clone())
+        }
+        .Labels => { a.set.labels = !a.set.labels; chosen(mut a, k) }
+        .Missing => { a.set.missing = !a.set.missing; chosen(mut a, k) }
+        .Temple => {
+            a.set.temple = !a.set.temple
+            chosen(mut a, k)
+            let more = k.planner.keep.want(a.set.temple)
+            k.tasks.append_move(more)
+        }
+        .Size { at } => { app.sizes.all(mut a.set, app.sizes.NAMED[at].1); a.set.save() }
+        .Share => {
+            a.set.share = !a.set.share                      // the windows follow by themselves, see `shell` and `looks_turn`
+            a.set.save()
+        }
+        .Large => { app.sizes.large(mut a.set, !a.set.large); chosen(mut a, k) }
+        .Crystals => { a.set.show_crystals = !a.set.show_crystals; chosen(mut a, k) }
+        .Map => { a.set.map = !a.set.map; chosen(mut a, k) }
+        .Bonuses => hit(mut a, mut k, "missing", mut desk)
+        .Again => hit(mut a, mut k, "refresh", mut desk)
+        .Planner => hit(mut a, mut k, "planner", mut desk)
+        .Tracker => hit(mut a, mut k, "tracker", mut desk)
+        .Stashes => { a.set.overall = !a.set.overall; chosen(mut a, k) }
+        .Track => {
+            a.set.track = !a.set.track
+            chosen(mut a, k)
+            if keep_tab(a, mut k) { redraw(mut a, k) }      // the tab that is open counts from now on, or no longer
+        }
+        .League { name } => { if (a.more.leagues.any { n => n == name }) && name != a.set.league { set_league(mut a, mut k, name) } }
+        .Refresh => ask_book(mut a, mut k, true)
+        .Update => if !a.more.updating && k.newer is .Some(v) {
+            a.more.updating = true
+            let _ = k.asks.send(.Update { found: v.clone(), home: k.home.clone() })
+        }
+        .LookNow => look_for_update(a, mut k, true)
+        .Updates => { a.set.updates = !a.set.updates; a.set.save() }
+        .Help => greet(mut a, k, "")
+        .Quit => a.quit = true
+    }
+    a.hello.streams = a.set.share && a.set.large
+    menu(mut a, mut desk)
+}
+
+// ---------- the start window ----------
+/// Opens it, or brings it to the front. note: more to say.
+fn greet(mut a: App, k: Kit, note: str) needs { win.Windows, std.sys.Env, std.sys.Fs, std.sys.Clock, book.Steam } {
+    let there = a.hello.open
+    a.hello.show(note, a.set, a.more.version)
+    let _ = tell_hello(mut a, k)
+    if there { let _ = win.raise(win.window_named(app.hello.TITLE)) }        // a new one comes to the front by itself
+    if !a.set.greeted {
+        a.set.greeted = true
+        a.set.save()
+    }
+}
+
+/// What can change while it is open. True: something did.
+fn tell_hello(mut a: App, k: Kit) -> bool needs { win.Windows, std.sys.Fs, book.Steam } {
+    let around = app.hello.Around { small_map: book.small_map(), log: book.log_file().is_some(), login: k.place.login, zone: k.zone }
+    a.hello.tell(win.game_open(), app.hello.runs(a.set, around))
+}
+
+/// The program opens no window of its own after the first time, so it says that it runs.
+fn started(mut a: App, k: Kit, desk: win.Desk) needs { win.Windows, std.sys.Env, std.sys.Fs, std.sys.Clock, book.Steam } {
+    if a.set.greeted { desk.tell("Blood Exile 2", "It is running. Click its icon by the clock to see the keys.") } else { greet(mut a, k, "") }
+}
+
+// ---------- prices and leagues ----------
+fn ask_book(mut a: App, mut k: Kit, anyway: bool, playing: bool = true) {
+    let from_: Option<f64> = match a.shop.book { .Some(b) => .Some(b.when), .None => .None }
+    if k.asking.prices(from_, playing, a.shop.now, anyway) { let _ = k.asks.send(.Book { league: a.set.league.clone() }) }
+}
+
+/// What is asked for again and again. playing: the game is in front.
+fn ask_in_time(mut a: App, mut k: Kit, playing: bool) {
+    ask_book(mut a, mut k, false, playing)
+    let wanted = a.cost.open || a.sheet.open || a.hud.console_open || !a.hud.vaults.is_empty()          // at the console a vault may be next, and there are many pages
+    if a.shop.book.is_some() && k.asking.the_uniques(wanted, a.set.league, a.shop.now) { let _ = k.asks.send(.Uniques { league: a.set.league.clone() }) }
+    look_for_update(a, mut k, false)
+}
+
+/// The player, or the site, has another league: nothing of the old one counts any more.
+fn set_league(mut a: App, mut k: Kit, name: str) needs { win.Windows, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    leave_league(mut a, mut k, name)
+    ask_book(mut a, mut k, true)
+}
+
+priv fn leave_league(mut a: App, mut k: Kit, name: str) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let _ = k.keeper.leave(mut k.tracker) catch { std.sys.IoError { .. } => false }          // what is on the screen belongs to the league it was read in
+    a.set.league = name.clone()
+    a.shop.book = .None
+    a.shop.uniques = Map.new()
+    chosen(mut a, k)
+    fresh_prices(mut a, k)
+}
+
+/// Everything that says a price says the new one.
+fn fresh_prices(mut a: App, k: Kit) needs { std.sys.Clock } {
+    redraw(mut a, k)
+    a.hud.draw_vaults(a.shop)
+    fresh_sheet(mut a, k)
+}
+
+/// The leagues there are. One that is over gives its place to the newest.
+fn got_leagues(mut a: App, mut k: Kit, names: [str]) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    if names.is_empty() { return }
+    a.more.leagues = [n.clone() for n in names]
+    if !(names.any { n => n == a.set.league }) { leave_league(mut a, mut k, names[0]) }
+}
+
+/// Today's prices, or `.None`: poe.ninja can't be reached, and the last ones stay.
+fn got_book(mut a: App, mut k: Kit, move fresh: Option<trade.Book>) needs { win.Windows, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    k.asking.busy = false
+    k.asking.failed = fresh.is_none()
+    a.hud.failed = k.asking.failed
+    let other = false
+    if move fresh is .Some(b) {
+        if b.league == a.set.league {
+            trade.save(b, "${k.folder}/prices.json") catch { std.sys.IoError { .. } => () }
+            use_book(mut a, mut k, move b)
+            if a.bench.open {                               // the plans were made with the prices before
+                a.bench.reprice()
+                ask_way(mut a, k)
+            }
+        } else { other = true }                             // the league was changed while this was on its way
+    } else if a.shop.book.is_none() {                       // those of the last time are better than none, when they are of this league
+        if trade.load("${k.folder}/prices.json", a.set.league) is .Some(b) { use_book(mut a, mut k, move b) }
+    }
+    fresh_prices(mut a, k)
+    if other { ask_book(mut a, mut k, true) }
+}
+
+fn use_book(mut a: App, mut k: Kit, move b: trade.Book) {
+    k.tracker.set_book(b.league, b.divine, book.Rates { exalted: b.rates.get_cloned("exalted") ?? 380.0, chaos: b.rates.get_cloned("chaos") ?? 15.0 })
+    a.shop.book = .Some(move b)
+}
+
+fn got_uniques(mut a: App, mut k: Kit, league: str, prices: Map<str, (f64, f64, i64)>, facts: Map<str, (str, Vec<str>, Option<f64>)>) {
+    k.asking.got_uniques(league, !prices.is_empty(), a.shop.now)
+    if league != a.set.league { return }                    // asked before the league was changed
+    a.hud.no_uniques = prices.is_empty() && a.shop.uniques.is_empty()
+    if !prices.is_empty() {
+        a.shop.uniques = prices.clone()
+        a.shop.unique_facts = facts.clone()
+    }
+    a.hud.draw_vaults(a.shop)
+    fresh_sheet(mut a, k)
+}
+
+// ---------- newer versions: found by itself, installed only when asked ----------
+fn look_for_update(a: App, mut k: Kit, loud: bool) {
+    if !a.more.repository || k.newer.is_some() || !k.asking.version(a.set.updates, a.shop.now, loud) { return }
+    let _ = k.asks.send(.Version { home: k.home.clone(), loud })
+}
+
+fn got_version(mut a: App, mut k: Kit, move found: Option<trade.Newer>, wrong: str, loud: bool, mut desk: win.Desk) needs { win.Windows } {
+    let say = if !wrong.is_empty() { wrong.clone() } else { "This is the newest version" }
+    if move found is .Some(v) {
+        desk.set_tip("Version ${v.version} is available: right-click to update")
+        say = "Version ${v.version} is available: right-click the icon to update"
+        a.more.newer = .Some(v.version.clone())
+        k.newer = .Some(move v)
+        menu(mut a, mut desk)
+    }
+    if loud { desk.tell("Blood Exile 2", say) }
+}
+
+/// ready: the new version waits beside this one. `.Some(false)`: Windows does not let us write there.
+fn got_update(mut a: App, mut k: Kit, ready: Option<bool>, wrong: str, mut desk: win.Desk) needs { win.Windows, std.sys.Fs } {
+    a.more.updating = false
+    if ready == .Some(true) {                               // the new one starts when everything of this one is closed
+        k.restart = true
+        a.quit = true
+        return
+    }
+    menu(mut a, mut desk)
+    if ready == .Some(false) {
+        let _ = win.open_page("https://github.com/${trade.repository(k.home) ?? ""}/releases/latest")
+        desk.tell("Blood Exile 2", "This update needs the full download. Its page is open in your browser.")
+        return
+    }
+    desk.tell("Blood Exile 2", wrong)
+}

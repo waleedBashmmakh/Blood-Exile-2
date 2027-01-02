@@ -1,0 +1,10 @@
+/// Rolls real items against the promises of the crafting adviser. A package of its own because a library's folder can't
+/// hold programs; it has to be named in `workspace.blood` ("craft/simulator").
+Package {
+    name: "craft.simulator"
+    entry: "craft.simulator.main"
+    deps: [
+        Dep { name: "items" }
+        Dep { name: "craft" }
+    ]
+}

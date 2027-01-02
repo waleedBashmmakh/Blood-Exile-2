@@ -4,12 +4,14 @@ namespace app.watch
 
 /// What the main program wants of it.
 pub enum Order {
-    /// Vaal Beacons are looked for: in maps
+    /// Vaal Beacons are looked for: in maps. Each such order begins anew, for it stands for another area.
     Beacons { on: bool }
     /// the temple planner is there
     Console { on: bool }
     /// the campaign map is read
     Campaign { on: bool }
+    /// our windows are seen in a screen share, and so in every picture of the screen: ask for the game's window alone
+    Share { on: bool }
     /// forget what was seen of the console, or only look once more
     Fresh
     Again
@@ -17,9 +19,14 @@ pub enum Order {
 
 pub enum Seen {
     News { n: eyes.News }
-    /// the player's bag is open or closed
+    /// the player's bag can be seen, or not any more
     Bag { on: bool }
+    /// something for the log
+    Say { text: str }
 }
+
+/// The bag is looked for after so many seconds again.
+const BAG: f64 = 0.4
 
 pub linear struct Watch { orders: std.sync.Channel<Order>, out: std.sync.Sink<Seen>, bell: win.Bell, data: str, shared: bool }
 
@@ -38,15 +45,20 @@ pub fn watch(move w: Watch) needs { std.sys.Fs, win.Windows } {
         let known: Vec<str> = names(data)
         let screen = win.Screen.open(shared)
         let small = win.Screen.open(shared)
-        let reader = win.Eye.open()
+        let reader: Option<win.Eye> = .None                                   // Windows' text reader, from the first console on
         let see = eyes.Watcher.new()
         let bag = false
+        let (bag_at, was): (f64, Option<win.Rect>) = (0.0, .None)
         while !orders.is_closed() {
             while (orders.try_recv()) is .Ok(o) {
                 match o {
-                    .Beacons { on } => if on != see.beacons.is_some() { see.beacons = if on { .Some(eyes.Beacons.new()) } else { .None } }
+                    .Beacons { on } => see.beacons = if on { .Some(eyes.Beacons.new()) } else { .None }
                     .Console { on } => see.want_console = on
                     .Campaign { on } => see.want_map = on
+                    .Share { on } => {
+                        screen.shared = on
+                        small.shared = on
+                    }
                     .Fresh => see.fresh = true
                     .Again => see.again = true
                 }
@@ -55,19 +67,31 @@ pub fn watch(move w: Watch) needs { std.sys.Fs, win.Windows } {
             let rect = win.game_rect()
             let news = false
             let pause = see.look(mut e, area(rect), win.cursor(), began.to_f64() / 1.0e9, { x, y, wide, tall => shot(mut screen, x, y, wide, tall) },
-                { part, tall => vault(reader, known, part, tall) }, { => orders.is_closed() || win.game_rect() != rect }, { n =>
+                { part, tall =>
+                if reader.is_none() {
+                    let eye = win.Eye.open()
+                    if !eye.ready() { let _ = out.send(.Say { text: "text reader: this Windows has none" }) }      // an old one: do without
+                    let old = std.mem.replace(mut reader, .Some(move eye))
+                    if move old is .Some(o) { o.close() }
+                }
+                let (name, lost) = if reader is .Some(eye) { vault(eye, known, part, tall) } else { (Option<str>.None, Option<str>.None) }
+                if lost is .Some(text) { let _ = out.send(.Say { text }) }
+                name
+            }, { => orders.is_closed() || win.game_rect() != rect }, { n =>
                 let _ = out.send(.News { n: n.clone() })
                 news = true
             })
-            let open = match rect {
-                .Some(r) => eyes.bag_open({ x, y, wide, tall => shot(mut small, r.x + x, r.y + y, wide, tall) }, r.w.to_u64(), r.h.to_u64())
-                .None => false
+            // while the game is away nothing is known of the bag; back again it is looked for at once
+            if rect is .Some(r) && (rect != was || began.to_f64() / 1.0e9 - bag_at > BAG) {
+                bag_at = began.to_f64() / 1.0e9
+                let open = eyes.bag_open({ x, y, wide, tall => glimpse(mut small, r.x + x, r.y + y, wide, tall) }, r.w.to_u64(), r.h.to_u64())
+                if open != bag {
+                    bag = open
+                    let _ = out.send(.Bag { on: open })
+                    news = true
+                }
             }
-            if open != bag {
-                bag = open
-                let _ = out.send(.Bag { on: open })
-                news = true
-            }
+            was = rect
             if news { bell.ring() }
             if rect.is_none() { screen.rest() }
             let gone = (std.perf.now_ns() - began).to_f64() / 1.0e9
@@ -75,7 +99,7 @@ pub fn watch(move w: Watch) needs { std.sys.Fs, win.Windows } {
             let next = orders.recv_timeout((left * 1.0e9).to_u64())           // an order ends the sleep
             if move next is .Ok(o) { let _ = orders.try_send(move o) }
         }
-        reader.close()
+        if move reader is .Some(eye) { eye.close() }
         screen.close()
         small.close()
     }
@@ -91,17 +115,27 @@ priv fn names(data: str) -> Vec<str> needs { std.sys.Fs } {
 
 /// A piece of the screen, or `.None`.
 pub fn shot(mut s: win.Screen, x: i64, y: i64, w: i64, h: i64) -> Option<eyes.Shot> needs { win.Windows } {
-    if w <= 0 || h <= 0 { return .None }
     let p = win.Picture {}
-    if !s.grab(x, y, w, h, mut p) { return .None }
+    if w > 0 && h > 0 && s.grab(x, y, w, h, mut p) { as_shot(move p) } else { .None }
+}
+
+/// The same just as the player sees it, with our windows if they are seen in a screen share: cheap for a small place.
+pub fn glimpse(mut s: win.Screen, x: i64, y: i64, w: i64, h: i64) -> Option<eyes.Shot> needs { win.Windows } {
+    let p = win.Picture {}
+    if w > 0 && h > 0 && s.peek(x.to_f64(), y.to_f64(), w.to_f64(), h.to_f64(), mut p) { as_shot(move p) } else { .None }
+}
+
+priv fn as_shot(move p: win.Picture) -> Option<eyes.Shot> {
     let win.Picture { w: wide, h: tall, rgb } = move p
     .Some(eyes.Shot { width: wide, height: tall, stride: wide * 3, order: .Rgb, bytes: move rgb })
 }
 
-/// The unique named in the open box of a Reliquary Vault.
-priv fn vault(reader: win.Eye, known: [str], part: eyes.Luma, tall: u64) -> Option<str> needs { win.Windows } {
-    if !reader.ready() { return .None }
-    let lines = reader.read(part.bytes(), part.width, part.height) catch { win.Failed { .. } => return .None }
+/// The unique named in the open box of a Reliquary Vault, and what to note in the log when there is a box without one.
+priv fn vault(reader: win.Eye, known: [str], part: eyes.Luma, tall: u64) -> (Option<str>, Option<str>) needs { win.Windows } {
+    if !reader.ready() { return (.None, .None) }
+    let lines = reader.read(part.bytes(), part.width, part.height) catch { win.Failed { .. } => return (.None, .None) }
     let rows: Vec<(str, f64, f64, f64, f64)> = [(l.text.clone(), l.left, l.top, l.right, l.bottom) for l in lines]
-    trade.find(rows, known, tall.to_f64())
+    let name = trade.find(rows, known, tall.to_f64())
+    let lost: Option<str> = if name == .Some("") { .Some("vault box without a known name: ${trade.text_of(rows)}") } else { .None }
+    (name, lost)
 }

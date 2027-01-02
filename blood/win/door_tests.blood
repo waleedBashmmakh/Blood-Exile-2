@@ -1,0 +1,42 @@
+namespace win
+
+test "the name at the door is the one of the Python version" {
+    assert door_name("C:/Users/Some One/AppData/Local/poe2-stash-overlay") == "blood-exile-2-038ba1343c08c020"
+    assert door_name("c:\\users\\some one\\appdata\\local\\POE2-stash-overlay") == door_name("C:/Users/Some One/AppData/Local/poe2-stash-overlay")
+}
+
+test "a version fits into a message" {
+    for v in ["1.6.0", "2.0.13", "0.0.0", "12.345.6789"] { assert unpacked(packed(v)) == v }
+    assert unpacked(packed("1.7")) == "1.7.0" && unpacked(packed("what")) == "0.0.0"
+}
+
+test "who knocks is heard, and the one that knocks knows it" {
+    provide { Windows } {
+        let d = Desk.open()?
+        let _ = Os.unlisten(d.hwnd)
+        d.answer("C:/a folder of a test")
+        assert Desktop.title_of(d.hwnd) == door_name("C:/a folder of a test")
+        let heard: u64 = 0
+        let _ = Os.send_timeout(d.hwnd, MSG_KNOCK, packed("1.7.2"), 0, 2, 2000, mut heard)
+        assert heard == 1 && d.next() == .Some(.Knocked { version: "1.7.2" }) && d.next().is_none()
+        assert !knock("C:/a folder of a test", "1.7.2")             // the only one there is this program itself
+        assert !knock_python("C:/a folder of a test", "1.7.2")
+        d.close()
+    }
+}
+
+test "whether a file is held, without touching it" {
+    provide { Windows, std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = "${dir.path()}/running.lock".replace("\\", "/")
+        assert !Lock.held(path) && !(std.sys.Fs.exists(path)?)          // it is not made by asking
+        std.sys.Fs.write_atomic(path, std.bytes.of_str("123\n"))?
+        assert !Lock.held(path)
+        assert std.sys.Fs.read_text(path)? == "123\n"
+        let .Some(l) = Lock.take(path) else { assert false; return }
+        assert Lock.held(path)
+        l.release()
+        assert !Lock.held(path)
+    }
+}

@@ -1,0 +1,59 @@
+/// What the helpers in the background do that needs neither the internet nor the screen.
+namespace app.work_tests
+
+test "a file is a picture or it is not" {
+    provide { std.sys.Host } {
+        let img = image.Image { w: 3, h: 2, pixels: [10, 20, 30, 255, 40, 50, 60, 255, 70, 80, 90, 255, 1, 2, 3, 255, 4, 5, 6, 255, 7, 8, 9, 255] }
+        let .Some(p) = app.work.open_picture(image.png_encode(img)?.view_of()) else { assert false; return }
+        assert p.w == 3 && p.h == 2
+        assert p.rgb == [10u8, 20, 30, 40, 50, 60, 70, 80, 90, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+        assert app.work.open_picture(std.bytes.of_str("Item Class: Rings").view_of()).is_none()
+        assert app.work.open_picture([]).is_none()                     // a folder, or a file that is gone
+    }
+}
+
+/// tests/test_craft.py, test_windows_reads_a_real_picture; the picture is from cases_picture.py.
+@tag("pc")
+test "Windows reads the modifiers in a picture" {
+    provide { std.sys.Host, win.Windows } {
+        let eye = win.Eye.open()
+        let able = eye.ready()
+        eye.close()
+        if !able { std.sys.Stdio.eprintln("left out: this Windows has no text reader"); return }
+        let .Some(p) = app.work.open_picture(std.sys.Fs.read("app/cases/picture.png")?.view_of()) else { assert false; return }
+        let lines = app.work.read_item(p)
+        let facts = items.load_facts("../data")?
+        let pool = items.Pool.new(facts, "Sapphire Ring")?
+        let (goals, _) = items.goals_from_lines(lines, pool, [])
+        std.test.assert_eq(std.text.join(lines, " | "), [craft.tiny(g, pool).split(" T")[0].clone() for g in goals] == ["Life", "Fire Res", "Chaos Res", "Rarity %"], true)
+        assert items.class_in(lines, facts) == .Some("Sapphire Ring")
+    }
+}
+
+priv shareable service Ended { fn how_often() -> u64 }
+
+/// A program that goes on after its end, and counts how often it was ended.
+priv layer Lives: std.sys.Process, Ended {
+    let ends: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    fn run_status(_cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } { fail std.sys.io(.Denied, "") }
+    fn self_path() -> str fails { std.sys.IoError } { "" }
+    fn pid() -> u32 { 5 }
+    fn kill(_pid: u64, _sig: i32) fails { std.os.Errno } { fail std.os.Errno { code: std.os.ESRCH } }
+    fn ignore_sigpipe() { () }
+    fn exit(_code: u8) { let _ = ends.fetch_add(1, .Relaxed) }
+    fn how_often() -> u64 { ends.load(.Relaxed) }
+}
+
+test "the program ends without a site that does not answer, and waits for one that is nearly done" {
+    provide { std.sys.Host } {
+        provide { Lives, std.sys.Threads.Live } {
+            for (slow, ends) in [(100i64, 0u64), (2500, 1)] {
+                let began = std.perf.now_ns()
+                let t = std.sys.Thread.spawn(slow, std.sys.Thread.Options {}, { move n => std.sys.Clock.sleep(std.time.Duration { ns: n * 1_000_000 }) })
+                match move t { .Ok(t) => app.work.leave(move t), .Err(_) => { assert false } }
+                assert Ended.how_often() == ends
+                assert (std.perf.now_ns() - began) / 1_000_000 < 4000
+            }
+        }
+    }
+}

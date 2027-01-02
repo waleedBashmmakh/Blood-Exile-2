@@ -1,0 +1,49 @@
+/// What happened, a line for each event, for later: log.txt in the folder of the settings. Every start begins it anew.
+namespace app.log
+
+/// It is emptied, not replaced: the program's own complaints go into the same file, which is open for them (`win.log_to`).
+pub fn begin(folder: str) needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open("$folder/log.txt", .Truncate) catch { _ => return }
+    std.sys.Fs.close_quiet(move fd)
+}
+
+/// One line more. What cannot be written is no reason to stop.
+pub fn say(folder: str, text: str) needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open("$folder/log.txt", .Append) catch { _ => return }
+    let _ = std.sys.Fs.write_all(fd, std.bytes.of_str("$text\n")) catch { _ => () }
+    std.sys.Fs.close_quiet(move fd)
+}
+
+/// The same with the day and the time before it. when: seconds since 1970; zone: seconds east of UTC.
+pub fn event(folder: str, when: f64, zone: i64, text: str) needs { std.sys.Fs } { say(folder, "${app.hud.clock(when, zone, "%Y-%m-%d %H:%M:%S")} $text") }
+
+test "every start begins a new log, and every event is a line" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir<()>("log") { folder =>
+            begin(folder)
+            say(folder, "first")
+            begin(folder)
+            event(folder, 1000000.0, 3600, "crystals: 8, one from a beacon")
+            say(folder, "“Ä”")
+            assert (std.sys.Fs.read_text("$folder/log.txt") catch { _ => "" }) == "1970-01-12 14:46:40 crystals: 8, one from a beacon\n“Ä”\n"
+            say("$folder/no such folder", "nobody hears this")
+        }?
+    }
+}
+
+test "what the program itself has to say stands in the same file" {
+    provide { std.sys.Host, win.Os } {
+        std.test.with_temp_dir<()>("log") { folder =>
+            let file = "$folder/log.txt"
+            let held = win.shared_log(file)
+            assert held != std.u64.MAX
+            begin(folder)
+            say(folder, "an event")
+            let n: u32 = 0
+            assert win.Os.write_file(held, std.bytes.of_str("a complaint\n"), 12, mut n, 0) != 0 && n == 12
+            say(folder, "another")
+            assert (std.sys.Fs.read_text(file) catch { _ => "" }) == "an event\na complaint\nanother\n"
+            let _ = win.Os.close_handle(held)
+        }?
+    }
+}

@@ -1,0 +1,61 @@
+/// The menu of the icon as the Python version had it (cases/menu.json), and what its entries mean.
+namespace app.tray_tests
+
+@derive(std.Json) struct MenuCase { cfg: str, leagues: Vec<str>, repository: bool, newer: str, updating: bool, lines: Vec<str> }
+@derive(std.Json) struct Cases { menus: Vec<MenuCase> }
+
+fn cases() -> Cases needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad } { std.json.decode_bytes<Cases>(std.sys.Fs.read("app/cases/menu.json")?)? }
+
+/// The lines as text: two blanks for each level, "-" a rule, "> " a menu of its own, "* " and "o " one of several, "+ " and "- " a tick.
+fn written(all: [app.tray.Line]) -> Vec<str> {
+    let out: Vec<str> = []
+    let deep = ""
+    for l in all {
+        match l {
+            .Do { words, .. } => out.push("$deep$words")
+            .Tick { words, on, .. } => out.push("$deep${if on { "+" } else { "-" }} $words")
+            .One { words, on, .. } => out.push("$deep${if on { "*" } else { "o" }} $words")
+            .Rule => out.push("$deep-")
+            .Sub { words } => { out.push("$deep> $words"); deep.push("  ") }
+            .End => deep = deep[2..].clone()
+            .Side => ()
+        }
+    }
+    out
+}
+
+test "the same entries in the same order, with the same ticks" {
+    provide { std.sys.Host } {
+        for c in cases()?.menus {
+            let set = app.settings.Settings.from_json(c.cfg)
+            let more = app.tray.State { leagues: c.leagues.clone(), version: "1.2.3", repository: c.repository, newer: if c.newer.is_empty() { .None } else { .Some(c.newer.clone()) }, updating: c.updating }
+            let now = written(app.tray.lines(set, more))
+            for i in 0..std.num.min(now.len(), c.lines.len()) { if now[i] != c.lines[i] { std.sys.Stdio.eprintln("line $i: ${now[i]} / ${c.lines[i]}") } }
+            assert now == c.lines
+        }
+    }
+}
+
+test "every entry has a number of its own, and keeps it when the menu changes" {
+    let set = app.settings.Settings {}
+    let more = app.tray.State { leagues: ["One", "Two"], version: "1.2.3", repository: true }
+    let n = app.tray.Numbers.new()
+    let acts = fn_acts(app.tray.lines(set, more))
+    let first: Vec<u32> = []
+    for a in acts { first.push(n.of(a)) }
+    for i in 0..first.len() {
+        for j in 0..i { assert first[i] != first[j] }
+        assert first[i] > 0 && first[i] < 1000 && n.act(first[i]) == .Some(acts[i].clone())
+    }
+    set.sheet = false
+    more.leagues = ["Two", "Three"]                         // while the menu is open the old numbers still say the same
+    let _ = n.menu(app.tray.lines(set, more), app.side.Live {})
+    for i in 0..first.len() { assert n.act(first[i]) == .Some(acts[i].clone()) }
+    assert n.act(0).is_none() && n.act(1000).is_none()
+}
+
+fn fn_acts(all: [app.tray.Line]) -> Vec<app.tray.Act> {
+    let out: Vec<app.tray.Act> = []
+    for l in all { match l { .Do { act, .. } | .Tick { act, .. } | .One { act, .. } => out.push(act.clone()), _ => () } }
+    out
+}

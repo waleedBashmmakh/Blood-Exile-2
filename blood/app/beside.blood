@@ -1,0 +1,107 @@
+/// The windows that stand beside the game, with a frame and a title bar of Windows: the one that says that the app is
+/// running, and the stash tracker. And what every window needs to know about screens.
+namespace app
+
+/// Points of `ui` for a place on the screen: each screen begins at a pixel of its own, and only what follows is enlarged.
+pub fn point_on(m: win.Monitor, x: f64, y: f64) -> ui.app.Point {
+    let (left, top) = (m.area.x.to_f64(), m.area.y.to_f64())
+    ui.app.Point.new((left + (x - left) / m.scale).to_f32(), (top + (y - top) / m.scale).to_f32())
+}
+
+/// The screen that has the middle of this place.
+pub fn screen_of(all: [win.Monitor], r: win.Rect) -> Option<win.Monitor> {
+    for m in all { if m.area.has(r.x + r.w / 2, r.y + r.h / 2) { return .Some(m) } }
+    .None
+}
+
+/// A screen came or went, or has another size or scale now. Our windows belong to the game's screen; without the game, or
+/// when its screen is gone, to the main one.
+pub fn App.on_screens(mut a: App, all: [win.Monitor]) {
+    if all.is_empty() { return }                            // for a moment, while Windows switches
+    let main = all[0]
+    for m in all { if m.primary { main = m } }
+    let here: Option<win.Monitor> = match a.rect { .Some(r) => screen_of(all, r), .None => .None }
+    a.lost = a.rect.is_some() && here.is_none()
+    a.monitor = here ?? main
+    a.dots = a.monitor.scale
+    let hello: Option<win.Monitor> = .None
+    for m in all { if m.area == a.hello_on.area { hello = .Some(m) } }
+    a.hello_on = hello ?? main
+    if !a.hello.open { a.hello_in = put_hello(a.hello_on) }
+}
+
+/// So much of the height of a screen the title bar takes.
+priv const BAR: f64 = 32.0
+
+/// How such a window opens. Later it is where the player moved it.
+@derive(Copy, Eq, Show)
+pub struct Beside { pub at: ui.app.Point = ui.app.Point { x: 60.0, y: 60.0 }, pub wide: f32 = 0.0, pub tall: f32 = 0.0 }
+
+/// A second screen keeps a window off the game: this is it. here: the screen with the mouse.
+pub fn other_screen(all: [win.Monitor], here: Option<win.Monitor>) -> Option<win.Monitor> {
+    for m in all { if here != .Some(m) { return .Some(m) } }
+    here
+}
+
+/// In the middle of this screen, and no larger than it is.
+pub fn in_middle(m: win.Monitor, wide: f32, tall: f32) -> Beside {
+    let (w, h) = (m.work.w.to_f64() / m.scale, m.work.h.to_f64() / m.scale)
+    let size = (std.f64.min(wide.to_f64(), w - 60.0), std.f64.min(tall.to_f64(), h - 60.0))
+    let corner = point_on(m, m.work.x.to_f64(), m.work.y.to_f64())
+    let (x, y) = ((w - size.0) / 2.0, (h - size.1 - BAR) / 2.0)
+    Beside { at: ui.app.Point.new(corner.x + x.to_f32(), corner.y + y.to_f32()), wide: size.0.to_f32(), tall: size.1.to_f32() }
+}
+
+/// The stash tracker opens: on the other screen, if there is one.
+fn put_tracker(mut a: App) needs { win.Windows } {
+    let all = win.monitors()
+    let main = a.monitor
+    for m in all { if m.primary { main = m } }
+    let (x, y) = win.cursor()
+    let here = if a.rect.is_some() { win.monitor_at(x, y) ?? main } else { main }
+    a.track_in = in_middle(other_screen(all, .Some(here)) ?? main, app.tracker.WIDE, app.tracker.TALL)
+}
+
+fn tracker_spec(a: App) -> ui.app.WindowSpec {
+    let b = a.track_in
+    let least = ui.Size.new(std.num.min<f32>(app.tracker.LEAST_WIDE, b.wide), std.num.min<f32>(app.tracker.LEAST_TALL, b.tall))
+    ui.app.WindowSpec { kind: .Standard { initial_size: ui.Size.new(b.wide, b.tall), initial_origin: .Some(b.at), min: .Some(least) }, capacity: app.tracker.NODES, screen_share_private: !a.set.share }
+}
+
+// ---------- the window that says the app is running ----------
+/// It is as tall as what it says, which is known only when it was drawn once: until then it stays hidden.
+fn hello_spec(a: App) -> ui.app.WindowSpec {
+    let size = ui.Size.new(app.hello.WIDE, a.hello.tall)
+    ui.app.WindowSpec { kind: .Standard { initial_size: size, initial_origin: .Some(a.hello_in.at), min: .Some(size), visible: a.drawn.contains(.Hello) }, screen_share_private: !a.set.share }
+}
+
+/// Where it opens, on this screen: whole, also with the most it ever says.
+pub fn put_hello(m: win.Monitor) -> Beside {
+    let b = in_middle(m, app.hello.WIDE, app.hello.USUAL)
+    let room = m.work.h.to_f64() / m.scale
+    let top = point_on(m, m.work.x.to_f64(), m.work.y.to_f64()).y.to_f64()
+    let y = std.f64.min((room - app.hello.USUAL.to_f64() - BAR) / 2.0, room - app.hello.MOST.to_f64() - BAR)
+    Beside { at: ui.app.Point.new(b.at.x, (top + std.f64.max(0.0, y)).to_f32()), ..b }
+}
+
+/// How large it is drawn, in thousandths: smaller where the screen is too low for it.
+pub fn hello_scale(tall: f32, m: win.Monitor) -> u64 {
+    let room = m.work.h.to_f64() / m.scale - BAR
+    (std.f64.min(std.f64.max(room / tall.to_f64(), 0.75), 1.0) * 1000.0).to_u64()
+}
+
+/// Once in every turn. True: something is to be drawn anew.
+fn fit_hello(mut a: App, mut r: ui.app.Runner<Win, Msg>) -> bool needs { ui.WindowHost } {
+    let .Some(at) = r.find_slot(.Hello) else { return a.drawn.remove(.Hello) }
+    let tall: Option<f32> = .None
+    if r.take_slot(at) is .Some(w) {
+        tall = app.hello.measure(w.session.scene)
+        r.restore_slot(at, move w)
+    }
+    let .Some(new) = tall else { return true }                          // not drawn yet
+    let news = a.drawn.insert(.Hello)
+    if new > a.hello.tall { a.hello.tall = new; news = true }              // it only grows, as `min` does
+    let milli = hello_scale(a.hello.tall, a.hello_on)
+    let _ = r.with_window(.Hello) { mut w => if (w.ui_scale().to_f64() * 1000.0 + 0.5).to_u64() != milli { if w.set_ui_scale(milli) { news = true } } }
+    news
+}

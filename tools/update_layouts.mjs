@@ -1,5 +1,5 @@
 // Rebuilds data/layouts.json (where every stash slot is) from the installed game, and copies
-// the number font out of it for update_glyphs.py. Only needed when a patch changes the stash tabs. Reads files on disk
+// the number font out of it, for `blood run pictures.main -- glyphs FONT.ttf`. Only needed when a patch changes the stash tabs. Reads files on disk
 // only; the game does not have to run.
 //
 //   cd tools

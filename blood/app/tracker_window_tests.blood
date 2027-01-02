@@ -108,3 +108,85 @@ test "how long ago and how much" {
     assert [app.tracker.ago(1000000.0 - s, 1000000.0) for s in [0.0f64, 59.0, 60.0, 3599.0, 3600.0, 172799.0, 172800.0, 864000.0]] == ["now", "now", "1 min ago", "59 min ago", "1 h ago", "47 h ago", "2 days ago", "10 days ago"]
     assert [app.tracker.signed(v) for v in [0.0f64, 1.5, -1234.0, -0.01]] == ["0", "+1.5", "−1.2k", "−<0.1"]
 }
+
+// ---------- with the mouse ----------
+struct Bed { w: app.tracker.Window, wishes: Vec<app.tracker.Wish> = [] }
+struct Live { s: ui.Session<app.tracker.Msg>, sh: ui.FakeShell = ui.FakeShell {}, ns: u64 = 1_000_000_000 }
+
+fn draw(b: Bed, mut v: ui.View<app.tracker.Msg>) { b.w.draw({ m => m.clone() }, mut v) }
+fn on(mut b: Bed, move m: app.tracker.Msg, move c: ui.Cmds<app.tracker.Msg>) -> ui.Cmds<app.tracker.Msg> { b.wishes.push(b.w.on(move m)); move c }
+fn rest(mut l: Live, mut b: Bed) {
+    for _ in 0..4u64 {
+        l.ns += 200_000_000
+        l.s.scene.input_with(mut b, .Tick { now_ns: l.ns }, draw, on)
+        l.s.scene.invalidate()
+        let _ = l.s.scene.step_with(b, mut l.sh, ui.OutlineText {}, draw)
+        let _ = b.w.settle(mut l.s)
+    }
+}
+fn send(mut l: Live, mut b: Bed, ev: ui.Input) { l.s.scene.input_with(mut b, ev, draw, on); rest(mut l, mut b) }
+/// The button is there, whole in the window, and does this.
+fn does(mut l: Live, mut b: Bed, id: ui.Id) -> Vec<app.tracker.Wish> {
+    b.wishes = []
+    let .Some(r) = l.s.scene.rect_of(id) else { return [] }
+    let size = l.s.scene.vp()
+    if r.x < 0.0 || r.y < 0.0 || r.x + r.w > size.w || r.y + r.h > size.h { return [] }
+    let (x, y) = (r.x + r.w / 2.0, r.y + r.h / 2.0)
+    send(mut l, mut b, .Move { x, y })
+    send(mut l, mut b, .Down { x, y })
+    send(mut l, mut b, .Up { x, y })
+    b.wishes.retain { w => w != .Nothing }
+    std.mem.take(mut b.wishes)
+}
+
+test "every button of the tracker does its own, in a small window and in a large one" {
+    provide { std.sys.Host } {
+        let layouts = eyes.layouts_from(std.sys.Fs.read_text("../data/layouts.json")?)?
+        for size in [(820.0f32, 560.0f32), (980.0, 760.0), (1700.0, 1000.0)] {
+            let prices = app.hud_sample.prices(layouts)
+            let b = Bed { w: app.tracker.Window { open: true, range: 3 } }
+            b.w.show_now(app.hud_sample.tracker(layouts, prices), "Runes of Aldur", "exalted", 1000000.0, layouts)
+            let l = Live { s: ui.Session.open<app.tracker.Msg>(app.tracker.NODES, size.0, size.1) }
+            rest(mut l, mut b)
+            let body = ui.key("root").child("body")
+            for unit in trade.UNITS { assert does(mut l, mut b, body.child("top").child("units").child(unit)) == [app.tracker.Wish.Unit { unit: unit.clone() }] }
+            for i in [0u64, 2, 1, 3] { assert does(mut l, mut b, body.child("mid").child("range$i")) == [app.tracker.Wish.Again] && b.w.range == i }
+            assert does(mut l, mut b, body.child("mid").child("new")) == [app.tracker.Wish.NewSession]
+            for answer in ["no", "yes"] {
+                let _ = does(mut l, mut b, body.child("mid").child("clear"))
+                assert b.w.asks
+                assert does(mut l, mut b, body.child("mid").child(answer)) == (if answer == "yes" { [app.tracker.Wish.Clear] } else { [] }) && !b.w.asks
+            }
+            let which = body.child("low").child("right").child("which")
+            let _ = does(mut l, mut b, which.child("changed"))
+            assert b.w.changed && l.s.scene.rect_of(body.child("low").child("right").child("items")).is_some()
+            let _ = does(mut l, mut b, which.child("all"))
+            assert !b.w.changed
+            // the chart says what was there, and the list goes on with the wheel
+            let .Some(c) = l.s.scene.rect_of(body.child("chart")) else { assert false; return }
+            send(mut l, mut b, .Move { x: c.x + c.w / 2.0, y: c.y + c.h / 2.0 })
+            assert b.w.point.is_some()
+            let list = body.child("low").child("right").child("every").child("both").child("rows")
+            let .Some(r) = l.s.scene.rect_of(list) else { assert false; return }
+            assert r.h > 60.0 && r.y + r.h < size.1
+            send(mut l, mut b, .Move { x: r.x + 50.0, y: r.y + 30.0 })
+            send(mut l, mut b, .Wheel { x: r.x + 50.0, y: r.y + 30.0, dy: 100.0, notch: true })
+            assert l.s.scene.scroll_of(list) > 50.0 && b.w.point.is_none() && b.w.open
+            // the bar beside it: pulled to the end, held on the way back, and let go
+            let reach = b.w.reach[2]
+            assert reach.most > 1000.0 && reach.top == l.s.scene.scroll_of(list)
+            let .Some(track) = l.s.scene.rect_of(body.child("low").child("right").child("every").child("both").child("bar")) else { assert false; return }
+            assert track.x + track.w <= size.0 - 18.0 && track.h == r.h
+            let x = track.x + 6.0
+            send(mut l, mut b, .Down { x, y: track.y + reach.bar().0 + 3.0 })
+            assert b.w.held == .Some(2) && (b.w.reach[2].top - reach.top).abs() < 1.0       // taken where it is, it does not jump
+            send(mut l, mut b, .Move { x: x - 30.0, y: size.1 - 5.0 })
+            assert b.w.reach[2].top == reach.most
+            send(mut l, mut b, .Move { x: x - 30.0, y: track.y + track.h / 2.0 })
+            assert b.w.reach[2].top > reach.most * 0.3 && b.w.reach[2].top < reach.most * 0.7
+            send(mut l, mut b, .Up { x: x - 30.0, y: track.y + track.h / 2.0 })
+            send(mut l, mut b, .Move { x, y: track.y + 1.0 })
+            assert b.w.held.is_none() && b.w.reach[2].top > reach.most * 0.3 && b.w.open
+        }
+    }
+}

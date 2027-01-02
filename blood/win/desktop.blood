@@ -1,7 +1,8 @@
 /// The questions to Windows about the game window, the mouse and the keys, and the one thing we ever send.
 ///
 /// No handle to the game process is opened, no memory is read and nothing is injected. One thing is ever sent, and only
-/// when the player presses Alt+C: the game's own Ctrl+C, so that it copies the item under the mouse.
+/// when the player presses Alt+C or clicks on the item that the adviser works on: the game's own Ctrl+C, so that it
+/// copies the item under the mouse.
 namespace win
 
 /// Title and class of the game's window.
@@ -37,6 +38,8 @@ pub shareable service Desktop default Desktop.Live {
     fn pointer() -> Option<(i64, i64)>
     fn down(key: i32) -> bool
     fn press(keys: [Press]) -> u32
+    /// Gives a window the keyboard, if Windows allows it.
+    fn front(hwnd: u64) -> bool
     fn claim_key(hwnd: u64, id: i32, mods: u32, key: u32)
     fn free_key(hwnd: u64, id: i32)
     fn affinity(hwnd: u64, kind: u32) -> bool
@@ -91,6 +94,7 @@ pub layer Desktop.Live: Desktop needs { Os } {
     }
     fn down(key: i32) -> bool { Os.key_state(key) < 0 }
     fn press(keys: [Press]) -> u32 { Os.send_input(keys.len().to_u32(), keys, 40) }
+    fn front(hwnd: u64) -> bool { Os.set_foreground(hwnd) != 0 }
     fn claim_key(hwnd: u64, id: i32, mods: u32, key: u32) { let _ = Os.register_hotkey(hwnd, id, mods, key) }
     fn free_key(hwnd: u64, id: i32) { let _ = Os.unregister_hotkey(hwnd, id) }
     fn affinity(hwnd: u64, kind: u32) -> bool { Os.set_affinity(hwnd, kind) != 0 }
@@ -109,6 +113,9 @@ pub fn game_rect() -> Option<Rect> needs { Desktop } {
         _ => .None
     }
 }
+
+/// Whether the game runs, in front or not.
+pub fn game_open() -> bool needs { Os } { Os.named_window(wide(GAME.1), wide(GAME.0)) != 0 }
 
 /// Whether the game can still be seen although something else has the keyboard: another overlay, such as PoE Overlay II,
 /// or a program on the other screen. Only a window that really covers it counts, not the small ones that lie on it.
@@ -139,15 +146,18 @@ pub fn held(keys: [i32]) -> bool needs { Desktop } {
     true
 }
 
-/// Presses Ctrl+C once, for the game in front. The keys the player holds stay as they are.
-pub fn copy_item() -> bool needs { Desktop } {
-    let keys: [Press; 4] = [        // Ctrl down, C down, C up, Ctrl up
-        Press { vk: 0x11, scan: 0x1D },
-        Press { vk: 0x43, scan: 0x2E },
-        Press { vk: 0x43, scan: 0x2E, flags: 2 },
-        Press { vk: 0x11, scan: 0x1D, flags: 2 },
-    ]
-    Desktop.press(keys) == 4
+/// Presses Ctrl+C once, for the game in front. The keys the player holds stay as they are. names: with Alt as well, so
+/// that the game names every modifier. Whoever asks for it may have looked a moment ago: when the game is not in front at
+/// this very moment nothing is pressed, for the keys would go to one of our lines or to another program.
+pub fn copy_item(names: bool = false) -> bool needs { Desktop } {
+    if game_rect().is_none() { return false }
+    let keys: Vec<Press> = [Press { vk: 0x11, scan: 0x1D }]         // Ctrl down, C down, C up, Ctrl up
+    if names { keys.push(Press { vk: 0x12, scan: 0x38 }) }
+    keys.push(Press { vk: 0x43, scan: 0x2E })
+    keys.push(Press { vk: 0x43, scan: 0x2E, flags: 2 })
+    if names { keys.push(Press { vk: 0x12, scan: 0x38, flags: 2 }) }
+    keys.push(Press { vk: 0x11, scan: 0x1D, flags: 2 })
+    Desktop.press(keys) == keys.len().to_u32()
 }
 
 /// Keeps one of our windows out of the pictures we take, and out of every screen share,

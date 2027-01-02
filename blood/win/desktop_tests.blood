@@ -26,6 +26,7 @@ priv layer Play(stage: u64): Desktop needs { Os } {
         for k in keys { note(stage, "${k.kind}:${k.vk}:${k.scan}:${k.flags}") }
         keys.len().to_u32()
     }
+    fn front(hwnd: u64) -> bool { note(stage, "front $hwnd"); true }
     fn claim_key(hwnd: u64, id: i32, mods: u32, key: u32) { note(stage, "claim $hwnd $id $mods $key") }
     fn free_key(hwnd: u64, id: i32) { note(stage, "free $hwnd $id") }
     fn affinity(hwnd: u64, kind: u32) -> bool { note(stage, "affinity $hwnd $kind"); true }
@@ -70,6 +71,15 @@ test "mouse, keys and the one copy" {
         assert held([0x12, 0x45]) && !held([0x12, 0x43]) && held([])
         assert copy_item()
         assert said(stage) == ["1:17:29:0", "1:67:46:0", "1:67:46:2", "1:17:29:2"]
+        assert copy_item(true)              // with Alt around the C
+        assert said(stage) == ["1:17:29:0", "1:18:56:0", "1:67:46:0", "1:67:46:2", "1:18:56:2", "1:17:29:2"]
+        // another program, one of our own lines or nothing at all is in front by now: no key is pressed
+        for other in ["Notepad", "BloodUiWindowClass"] {
+            std.hot.with_box_mut<Stage, ()>(stage) { mut s => s.class = other.clone() }
+            assert !copy_item() && !copy_item(true)
+        }
+        std.hot.with_box_mut<Stage, ()>(stage) { mut s => s.class = GAME.1.clone(); s.front = 0 }
+        assert !copy_item() && said(stage).is_empty()
         assert hide_from_capture(9, false) && hide_from_capture(9, true)
         assert said(stage) == ["affinity 9 17", "affinity 9 0"]
     } }

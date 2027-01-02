@@ -1,0 +1,13 @@
+/// Makes the small pictures in ../data: of items, uniques, map symbols, marks and letters. Nothing of the overlay needs this
+/// package; it runs only after a patch or a new league. `main.blood` says how.
+Package {
+    name: "pictures"
+    entry: "pictures.main"
+    test_caps: [.Fs, .Stdio]
+    deps: [
+        Dep { name: "trade", allow_ffi: true }
+        Dep { name: "image", source: .Blood }
+        Dep { name: "zip", source: .Blood }
+        Dep { name: "text.font", source: .Blood }
+    ]
+}

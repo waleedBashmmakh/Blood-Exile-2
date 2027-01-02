@@ -1,0 +1,59 @@
+/// When the internet is asked for prices, for the prices of uniques and for a newer version. All times are seconds since
+/// 1970. Nothing is asked twice at once, and after a failure a minute passes before the next try.
+namespace app.asking
+
+/// Between two tries when there was no answer.
+pub const PAUSE: f64 = 60.0
+/// Uniques change their price slowly, and there are many pages of them.
+pub const UNIQUES: f64 = 1800.0
+
+pub struct Asking {
+    /// the question is on its way
+    pub busy: bool = false
+    /// the last answer was none: what is shown is from before
+    pub failed: bool = false
+    priv tried: f64 = 0.0
+    pub uniques_busy: bool = false
+    /// the league of the uniques that are there, and since when
+    pub uniques: Option<(str, f64)> = .None
+    priv uniques_tried: f64 = 0.0
+    priv version_tried: f64 = 0.0
+}
+
+pub fn Asking.new() -> Asking { Asking {} }
+
+/// Whether to ask for prices now. from: when the ones at hand were made. playing: the game is in front; when nobody looks
+/// the price site is left alone. anyway: the player wants it, or the league is another one. The first question is always
+/// asked: with the answer come the leagues there are, for the menu.
+pub fn Asking.prices(mut q: Asking, from_: Option<f64>, playing: bool, now: f64, anyway: bool = false) -> bool {
+    if q.busy { return false }
+    if !anyway && q.tried > 0.0 {
+        if from_ is .Some(t) { if now - t < trade.REFRESH || !playing { return false } }
+        if now - q.tried < PAUSE { return false }
+    }
+    q.busy = true
+    q.tried = now
+    true
+}
+
+/// Whether to ask for the uniques: wanted, when a window that says their prices is open.
+pub fn Asking.the_uniques(mut q: Asking, wanted: bool, league: str, now: f64) -> bool {
+    if q.uniques_busy || !wanted { return false }
+    if q.uniques is .Some(got) && got.0 == league && (now - got.1 < UNIQUES || now - q.uniques_tried < PAUSE) { return false }
+    q.uniques_busy = true
+    q.uniques_tried = now
+    true
+}
+
+/// The uniques came, or not.
+pub fn Asking.got_uniques(mut q: Asking, league: str, some: bool, now: f64) {
+    q.uniques_busy = false
+    q.uniques = .Some((league.clone(), if some { now } else { 0.0 }))
+}
+
+/// Whether to look for a newer version: once a day, if the player has nothing against it.
+pub fn Asking.version(mut q: Asking, allowed: bool, now: f64, anyway: bool = false) -> bool {
+    if !anyway && (!allowed || q.version_tried > 0.0 && now - q.version_tried < trade.EVERY) { return false }
+    q.version_tried = now
+    true
+}

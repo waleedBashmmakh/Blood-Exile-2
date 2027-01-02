@@ -1,0 +1,78 @@
+/// How large the windows are that the player sizes: the cheat sheet, the prices and the crafting adviser. Each keeps a
+/// size of its own, drawn with its lower right corner, and everything in the window grows with it.
+namespace app.sizes
+
+pub const SIZED: [str; 3] = ["sheet", "price", "craft"]
+/// The corner that is dragged, in points of the window, and the one of a small window in pixels.
+pub const CORNER: f64 = 20.0
+/// No window gets smaller than this.
+pub const LEAST: f64 = 0.5
+/// The names of the sizes in the menu.
+pub const NAMED: [(str, f64); 4] = [("Small", 0.8), ("As usual", 1.0), ("Large", 1.25), ("Very large", 1.5)]
+
+/// The size of a window nobody sized: larger for those who watch a stream of it.
+pub fn usual(large: bool) -> f64 { if large { 1.5 } else { 1.0 } }
+
+/// How large a window is drawn in a game of this height: with the game, but never too small to read, and never larger
+/// than the screen. size: what the player made of it, 1 is as usual.
+pub fn scale(height: i64, size: f64) -> f64 {
+    let h = height.to_f64()
+    std.f64.min(std.f64.max(h / 1600.0, 0.82) * size, h / 900.0)
+}
+
+/// The same for one of the three by its name.
+pub fn of(s: app.settings.Settings, name: str, height: i64) -> f64 { scale(height, s.sizes.get_cloned(name) ?? usual(s.large)) }
+
+/// The player drew a window to the scale `to`. 0: as usual again.
+pub fn sized(mut s: app.settings.Settings, name: str, to: f64, height: i64) {
+    let _ = s.sizes.shift_remove(name)
+    if to > 0.0 { s.sizes.insert(name.clone(), rounded(to / scale(height, 1.0))) } else if s.large { s.sizes.insert(name.clone(), 1.0) }
+}
+
+priv fn rounded(x: f64) -> f64 { std.f64.round_ties_even(x * 1000.0) / 1000.0 }
+
+/// The menu: all three get the same size.
+pub fn all(mut s: app.settings.Settings, size: f64) {
+    s.sizes = Map.new()
+    for n in SIZED { s.sizes.insert(n.clone(), size) }
+}
+
+/// Larger letters on or off. What the player made of the windows with the corner is forgotten.
+pub fn large(mut s: app.settings.Settings, on: bool) {
+    s.sizes = Map.new()
+    s.large = on
+}
+
+/// The size all three have, if they have one in common.
+pub fn common(s: app.settings.Settings) -> Option<f64> {
+    let first = s.sizes.get_cloned(SIZED[0]) ?? usual(s.large)
+    for n in SIZED { if (s.sizes.get_cloned(n) ?? usual(s.large)) != first { return .None } }
+    .Some(first)
+}
+
+/// A window whose corner is being dragged: how large it was at the start (scale, width and height in pixels), and where its corner at the top is.
+@derive(Copy, Eq, Show)
+pub struct Pull { pub scale: f64, pub w: f64, pub h: f64, pub x: f64, pub y: f64 }
+
+/// What the corner says when the mouse went so far. Its upper left stays where it is, and the whole window on the screen.
+pub fn Pull.to(p: Pull, dx: f64, dy: f64, area: Option<win.Rect>) -> f64 {
+    let most = 9.0
+    if area is .Some(a) {
+        most = std.f64.min((a.x.to_f64() + a.w.to_f64() - p.x) / p.w, std.f64.min((a.y.to_f64() + a.h.to_f64() - 4.0 - p.y) / p.h, a.h.to_f64() / 900.0 / p.scale))
+    }
+    std.f64.max(LEAST, p.scale * std.f64.min(((p.w + dx) / p.w + (p.h + dy) / p.h) / 2.0, std.f64.max(most, 0.1)))
+}
+
+/// Ctrl and the wheel: one notch.
+pub fn notch(s: f64, up: bool, area: Option<win.Rect>) -> f64 {
+    std.f64.max(LEAST, std.f64.min(if up { s * 1.07 } else { s / 1.07 }, match area { .Some(a) => a.h.to_f64() / 900.0, .None => 9.0 }))
+}
+
+/// How `ui` gets a window to this size: the scale it knows itself, in thousandths, and what is left for our own drawing.
+/// It takes 0.75 to 1.6 only, and letters are sharpest when it does all of it.
+pub fn split(scale: f64, dots: f64) -> (u64, f64) {
+    let want = scale / dots
+    let part = std.f64.min(std.f64.max(want, 0.75), 1.6)
+    let milli = (part * 1000.0 + 0.5).to_u64()
+    (milli, want / (milli.to_f64() / 1000.0))
+}

@@ -1,0 +1,65 @@
+/// A second start of the program: it knocks at the one that runs, which then shows itself, and ends.
+///
+/// The one that runs is found by the title of its hidden window (`Desk.answer`), made from the folder of its settings.
+/// The Python version is asked in its own way, through its pipe, so that the two never run side by side.
+namespace win
+
+const MSG_KNOCK: u32 = 0x8004
+
+/// The name at the door of the program with this folder of settings. The Python version makes it in the same way.
+pub fn door_name(folder: str) -> str {
+    let low = std.text.lower(folder.replace("/", "\\"))
+    "blood-exile-2-${std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(low)))[..16]}"
+}
+
+/// From now on this program hears who knocks.
+pub fn Desk.answer(d: Desk, folder: str) needs { Os } { let _ = Os.set_title(d.hwnd, wide(door_name(folder))) }
+
+/// Tells the one that runs to show itself. False: nobody hears it, so it is an older version.
+pub fn knock(folder: str, version: str) -> bool needs { Os, Desktop } {
+    let class = wide(DESK_CLASS)
+    let name = door_name(folder)
+    let hwnd: u64 = 0
+    while true {
+        hwnd = Os.next_window(0, hwnd, class, 0)
+        if hwnd == 0 { return false }
+        if is_ours(hwnd) || Desktop.title_of(hwnd) != name { continue }
+        let pid: u32 = 0
+        let _ = Os.window_process(hwnd, mut pid)
+        let _ = Os.allow_front(pid)                 // the player just started us, so we may hand that on: its window comes to the front
+        let heard: u64 = 0
+        let _ = Os.send_timeout(hwnd, MSG_KNOCK, packed(version), 0, 2, 2000, mut heard)
+        if heard == 1 { return true }
+    }
+    false
+}
+
+/// The same for the Python version.
+pub fn knock_python(folder: str, version: str) -> bool needs { Os } {
+    let pipe = Os.create_file(wide("\\\\.\\pipe\\${door_name(folder)}"), 0xC0000000, 0, 0, 3, 0, 0)
+    if pipe == std.u64.MAX { return false }
+    let line = std.bytes.of_str("$version\n")
+    let written: u32 = 0
+    let sent = Os.write_file(pipe, line, line.len().to_u32(), mut written, 0) != 0
+    Os.sleep(300)                                   // it reads when its turn comes; closing takes back what was not read
+    let _ = Os.close_handle(pipe)
+    sent
+}
+
+/// Whether a program holds this file, in the way of `Lock`. The file is only looked at.
+pub fn Lock.held(path: str) -> bool needs { Os } {
+    let file = Os.create_file(wide(path), 0xC0000000, 1, 0, 3, 0x80, 0)
+    if file == std.u64.MAX { return Os.error() == 32 }          // somebody else writes to it
+    let _ = Os.close_handle(file)
+    false
+}
+
+/// "1.12.3" as one number, for a message of Windows carries nothing else.
+fn packed(version: str) -> u64 {
+    let out: u64 = 0
+    let parts = version.split(".")
+    for i in 0..3u64 { out = out * 65536 + (if i < parts.len() { (std.num.parse_u64(parts[i]) ?? 0) & 0xFFFF } else { 0 }) }
+    out
+}
+
+fn unpacked(n: u64) -> str { "${n >> 32 & 0xFFFF}.${n >> 16 & 0xFFFF}.${n & 0xFFFF}" }

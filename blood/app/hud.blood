@@ -33,9 +33,14 @@ pub struct Choice {
     pub show_crystals: bool = true
     /// (how many, how many there is room for), once they were read
     pub crystals: Option<(i64, i64)> = .None
+    /// when the console told it, in seconds since 1970, and how many were counted in maps since
+    pub crystals_at: i64 = 0
+    pub crystals_won: i64 = 0
     /// a run is paid for already and waits at the console
     pub run_paid: bool = false
     pub temple_seed: i64 = 0
+    /// larger letters, for those who watch a stream
+    pub large: bool = false
     /// character -> what the campaign map showed, {bonus: "open" or "done"}
     pub seen: Map<str, Map<str, str>> = Map.new()
 }
@@ -51,7 +56,7 @@ pub struct Hud {
     pub stash_open: bool = false
     /// the bag is open
     pub bag: bool = false
-    /// something fills the screen, such as the world map
+    /// a panel of the game fills its screen, such as the world map. The main loop and its additions read it here.
     pub covered: bool = false
     pub console_open: bool = false
     /// poe.ninja could not be reached for prices, or for those of uniques
@@ -73,6 +78,8 @@ pub struct Hud {
     pub vaults: Vec<str> = []
     /// the list for all acts was asked for with its key
     pub listed: bool = false
+    /// when a character was picked last, in seconds since 1970; 0: the game's log does not say
+    pub login: i64 = 0
     priv tip: Tip = Tip {}
     /// counts the states of the stash
     priv turn: u64 = 0
@@ -119,7 +126,7 @@ pub fn Hud.panes(h: Hud) -> Vec<Wanted> {
     if h.bar is .Some(b) { out.push(Wanted { pane: .Bar, at: b.at, clicks: true, nodes: 64 }) }
     if h.button is .Some(b) { out.push(Wanted { pane: .Stashes, at: b.at, clicks: true, nodes: 16 }) }
     if h.vault is .Some(v) { out.push(Wanted { pane: .Aside, at: v.at, nodes: 64 }) }
-    else if h.core is .Some(c) { if !h.near { out.push(Wanted { pane: .Aside, at: c.at, nodes: 64 }) } }
+    else if h.core is .Some(c) { if !h.near { out.push(Wanted { pane: .Aside, at: c.at, nodes: 96 }) } }
     if h.map is .Some(m) { out.push(Wanted { pane: .Map, at: m.at }) }
     out
 }
@@ -267,6 +274,8 @@ priv fn inside(rects: [eyes.Rect], but: u64, left: f64, right: f64, top: f64, bo
 @derive(Eq, Show) pub struct Stash {
     pub at: win.Rect
     pub s: f64
+    /// how much larger the letters on the slots are
+    pub zoom: f64 = 1.0
     /// how wide the stash itself is; the rest is for what stands beside it
     pub panel: f64
     pub labels: Vec<Label> = []
@@ -375,7 +384,7 @@ priv fn Hud.stash_windows(h: Hud, k: Known) -> (Option<Stash>, Option<Bar>, Opti
     if labels.is_empty() && item.is_empty() && list.is_none() { return (.None, .Some(bar), button) }
     // always as large as with everything in it: a window that changes its size has to be made anew by the graphics card
     let at = placed(gx, gy, pw.to_f64() + BESIDE * s, ph.to_f64())
-    (.Some(Stash { at, s, panel: pw.to_f64(), labels, item, list }), .Some(bar), button)
+    (.Some(Stash { at, s, zoom: if c.large { 1.25 } else { 1.0 }, panel: pw.to_f64(), labels, item, list }), .Some(bar), button)
 }
 
 pub fn rate_of(r: book.Rates, unit: str) -> f64 { match unit { "exalted" => r.exalted, "chaos" => r.chaos, _ => r.divine } }
@@ -472,6 +481,8 @@ pub fn Hud.looks(h: Hud) -> Option<u64> {
     pub filled: i64
     /// no room for more: the ring is closed
     pub full: bool
+    /// false: another character may be played since the console told the number, and each has crystals of its own
+    pub sure: bool = true
 }
 
 const CORE: f64 = 66.0              // across, in the units of eyes.reader
@@ -489,9 +500,11 @@ pub fn Core.near(c: Core, x: i64, y: i64) -> bool {
     x >= c.at.x - n && x < c.at.x + c.at.w + n && y >= c.at.y - n && y < c.at.y + c.at.h + n
 }
 
-/// Read at the console. The settings are to be saved after this one, and after the next two when they say so.
-pub fn Hud.on_crystals(mut h: Hud, stock: eyes.Stock) {
+/// Read at the console. now: seconds since 1970. The settings are to be saved after this one, and after the next two when they say so.
+pub fn Hud.on_crystals(mut h: Hud, stock: eyes.Stock, now: f64) {
     h.choice.crystals = .Some((stock.crystals.to_i64(), stock.limit.to_i64()))
+    h.choice.crystals_at = now.round_ties_even().to_i64()
+    h.choice.crystals_won = 0
     if stock.paid is .Some(paid) { h.choice.run_paid = paid }
     h.draw_crystals()
 }
@@ -501,9 +514,13 @@ pub fn Hud.on_crystal_won(mut h: Hud) -> bool {
     let .Some((count, limit)) = h.choice.crystals else { return false }
     if count >= limit { return false }
     h.choice.crystals = .Some((count + 1, limit))
+    h.choice.crystals_won += 1
     h.draw_crystals()
     true
 }
+
+/// Whether the number is that of the character that is played: none was picked since the console told it.
+pub fn Hud.runs_sure(h: Hud) -> bool { !(0 < h.choice.crystals_at && h.choice.crystals_at < h.login) }
 
 /// The player went somewhere: a new temple uses up the run that was paid for. Coming back through a portal is no new run.
 pub fn Hud.on_place(mut h: Hud, code: Option<str>, seed: i64) -> bool {
@@ -514,9 +531,10 @@ pub fn Hud.on_place(mut h: Hud, code: Option<str>, seed: i64) -> bool {
     true
 }
 
-/// Whether to look out for beacons: in a map, once the crystals were read.
+/// Whether to look out for beacons, once the crystals were read: where they can be. Without the game's log that is
+/// everywhere, for then nothing tells the area.
 pub fn Hud.minds_beacons(h: Hud, may_craft: bool, code: Option<str>) -> bool {
-    h.choice.crystals.is_some() && h.choice.show_crystals && !may_craft && !(code ?? "").starts_with("Incursion")
+    h.choice.crystals.is_some() && h.choice.show_crystals && (match code { .Some(c) => !may_craft && !c.starts_with("Incursion"), .None => true })
 }
 
 pub fn Hud.draw_crystals(mut h: Hud) {
@@ -528,7 +546,7 @@ pub fn Hud.draw_crystals(mut h: Hud) {
     let d = std.f64.max(CORE * s, CORE_LEAST)
     let (runs, filled, full) = tries(count, limit, h.choice.run_paid)
     // beside the minimap, which is some 402 units wide; below 310 begin the quests and the bonuses of the area
-    h.core = .Some(Core { at: placed((r.x + r.w).to_f64() - 414.0 * s - d, r.y.to_f64() + 304.0 * s - d, d, d), tries: runs, filled, full })
+    h.core = .Some(Core { at: placed((r.x + r.w).to_f64() - 414.0 * s - d, r.y.to_f64() + 304.0 * s - d, d, d), tries: runs, filled, full, sure: h.runs_sure() })
 }
 
 pub fn Hud.on_panel(mut h: Hud, covered: bool) { h.covered = covered; h.draw_crystals() }
@@ -565,7 +583,7 @@ pub fn Hud.hear(mut h: Hud, n: eyes.News, k: Known, table: eyes.Table, bonuses: 
         .StashOpen { on } => { h.on_stash_open(on); false }
         .Console { .. } => false
         .ConsoleOpen { on } => { h.on_console_open(on); false }
-        .Crystals { stock } => { h.on_crystals(stock); true }
+        .Crystals { stock } => { h.on_crystals(stock, k.shop.now); true }
         .CrystalWon => h.on_crystal_won()
         .Panel { on } => { h.on_panel(on); false }
         .Vault { name } => { h.on_vault(name, k.shop); false }
@@ -752,7 +770,8 @@ pub fn Keeper.track(mut p: Keeper, state: Option<eyes.StashState>, c: Choice, mu
     stored
 }
 
-priv fn Keeper.leave(mut p: Keeper, mut t: book.Tracker) -> bool needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+/// The stash is closed, or its league is no longer the player's.
+pub fn Keeper.leave(mut p: Keeper, mut t: book.Tracker) -> bool needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     let stored = p.flush(mut t)?
     p.open = .None
     stored

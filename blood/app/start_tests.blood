@@ -1,0 +1,74 @@
+/// How the program starts: where it looks for its data, and when it gives way to a newer version.
+namespace app.start
+
+/// A program file in `P:/Blood Exile 2`, or where a test wants it.
+priv layer Lies(path: str): std.sys.Process {
+    fn run_status(_cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } { fail std.sys.io(.Denied, "") }
+    fn self_path() -> str fails { std.sys.IoError } { path.clone() }
+    fn pid() -> u32 { 5 }
+    fn kill(_pid: u64, _sig: i32) fails { std.os.Errno } { fail std.os.Errno { code: std.os.ESRCH } }
+    fn ignore_sigpipe() { () }
+    fn exit(_code: u8) { () }
+}
+
+priv shareable service Started { fn last() -> str }
+
+priv layer Pretend: trade.Programs, Started {
+    let line: std.sync.Shared<std.sync.Mutex<str>> = std.sync.Shared.new_mutex<str>("")
+    fn start(program: str, args: Vec<str>) -> bool {
+        let now = "$program ${std.text.join(args, " ")}".replace("\\", "/")
+        std.sync.Shared.with_mutex<str, bool>(line, |mut l: str| -> bool { l = now.clone(); true })
+    }
+    fn good(_program: str, _args: Vec<str>) -> bool { true }
+    fn me() -> u64 { 5 }
+    fn runs(_process: u64) -> bool { false }
+    fn pause() { () }
+    fn last() -> str { std.sync.Shared.with_mutex<str, str>(line, |mut l: str| -> str { l.clone() }) }
+}
+
+priv fn put(path: str) needs { std.sys.Fs } fails { std.sys.IoError, std.NotFound } {
+    std.sys.Fs.make_dir_all(std.path.parent(path)?)?
+    std.sys.Fs.write_atomic(path, "x")?
+}
+
+priv fn said(b: Begin) -> str { match b { .Run { data, home } => "$data | $home", .End { code } => "end $code", .Alone => "alone" } }
+
+test "where the data is" {
+    provide { std.sys.MemFs, Pretend } {
+        provide { Lies("P:\\Blood Exile 2\\Blood Exile 2.exe") } {
+            assert said(begin([])) == "alone"                              // clicked inside the zip
+            put("P:/Blood Exile 2/data/layouts.json")?
+            assert said(begin([])) == "P:/Blood Exile 2/data | P:/Blood Exile 2"
+            assert said(begin(["--stay"])) == "P:/Blood Exile 2/data | P:/Blood Exile 2"
+            assert said(begin(["S:\\source\\data"])) == "alone"
+            put("S:/source/data/layouts.json")?
+            assert said(begin(["S:\\source\\data"])) == "S:\\source\\data | S:/source"
+            assert said(begin(["--check"])) == "end 1"                     // more than one file is missing
+            assert said(begin(["--settle", "9"])) == "end 1"               // only a new version may do that
+        }
+    }
+    assert home_of("../data") == "../data/.." && home_of("C:/a/data") == "C:/a" && home_of("C:/a/other") == "C:/a/other/.."
+}
+
+test "a new version that waits goes first, and is not started in circles" {
+    provide { std.sys.MemFs, Pretend } {
+        for f in ["data/layouts.json", "Blood Exile 2.exe", "update.new/Blood Exile 2.exe", "update.new/data/layouts.json"] { put("P:/$f")? }
+        provide { Lies("P:\\Blood Exile 2.exe") } {
+            assert said(begin(["--stay"])) == "P:/data | P:/" && Started.last() == ""
+            assert said(begin([])) == "end 0"
+            assert Started.last() == "P:/update.new/Blood Exile 2.exe --settle 5"
+        }
+        provide { Lies("P:\\update.new\\Blood Exile 2.exe") } {
+            assert said(begin(["--settle", "5"])) == "end 0"
+            assert Started.last() == "P:/Blood Exile 2.exe --stay"
+        }
+        provide { Lies("P:\\Blood Exile 2.exe") } { assert said(begin([])) == "P:/data | P:/" }
+    }
+}
+
+test "the data of this folder is whole, and a damaged file is named" {
+    provide { std.sys.Host } {
+        assert wrong("../data").is_none()
+        assert (wrong("../temple") ?? "").contains("sheet.json.gz")
+    }
+}

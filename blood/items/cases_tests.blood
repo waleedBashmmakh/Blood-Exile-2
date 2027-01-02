@@ -172,6 +172,12 @@ priv fn answer(q: Vec<str>, facts: Facts) -> Vec<Vec<str>> fails { NotFound, std
             let .Some(b) = parse(q[2], facts) else { fail NotFound {} }
             [[flag(a.same_as(b))]]
         }
+        "range" => {
+            let (plain, every) = unspan(q[1])
+            let out: Vec<str> = []
+            if every is .Some(all) { for r in all { out.push("${num(r.low)}..${num(r.high)}") } }
+            [[move plain, if every.is_none() { "-" } else { std.text.join(out, " ") }]]
+        }
         "rows" => {
             let found: Vec<Seen> = []
             let c = std.json.Pull.new(q[1])

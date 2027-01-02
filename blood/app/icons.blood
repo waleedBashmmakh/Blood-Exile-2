@@ -52,8 +52,10 @@ priv fn unpacked(bytes: [u8]) -> Option<image.Image> {
     .Some(move img)
 }
 
-/// Gives a window the pictures it needs and has not got yet.
+/// Gives a window the pictures it needs and has not got yet. They go with the window: one that stepped aside for another
+/// program comes back as a new one, without any.
 pub fn give(mut r: ui.app.Runner<app.Win, app.Msg>, win: app.Win, names: [str], icons: Icons, mut shown: Shown) needs { ui.WindowHost } {
+    if r.find_slot(win).is_none() { shown = Shown {}; return }
     let new = shown.wants(names)
     if new.is_empty() { return }
     for n in new {

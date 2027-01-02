@@ -206,7 +206,7 @@ test "the soul core follows the game" {
             let on = !w.args.is_empty() && w.args[0] == 1
             match w.what {
                 "won" => { let had = h.choice.crystals; assert h.on_crystal_won() == (had != h.choice.crystals) }
-                "read" => h.on_crystals(eyes.Stock { crystals: w.args[0].to_u64(), limit: w.args[1].to_u64(), paid: match w.args[2] { -1 => .None, 0 => .Some(false), _ => .Some(true) } })
+                "read" => h.on_crystals(eyes.Stock { crystals: w.args[0].to_u64(), limit: w.args[1].to_u64(), paid: match w.args[2] { -1 => .None, 0 => .Some(false), _ => .Some(true) } }, 1000.0)
                 "go" => {
                     let _ = h.on_place(.Some(w.code.clone()), w.args[1])
                     std.test.assert_eq("step $i", h.minds_beacons(false, .Some(w.code.clone())), w.beacons)
@@ -411,4 +411,15 @@ test "a window is asked for in points of its screen" {
     let .OverlayHud { size, origin, ignores_mouse, .. } = spec.kind else { assert false; return }
     assert size == ui.Size.new(600.0, 30.0) && origin == .Some(ui.app.Point.new(1960.0, 600.0)) && !ignores_mouse
     assert spec.screen_share_private && !w.spec(m, true).screen_share_private
+}
+
+test "every item of the stash has a description, without the marks of the game's own texts" {
+    provide { std.sys.Host } {
+        let words = about()?
+        for l in layouts()? { for s in l.slots { if s.name is .Some(n) { assert words.contains(n) } } }
+        for n in words.keys_view() {
+            let text = words.get_cloned(n) ?? ""
+            assert !text.contains("[") && !text.contains("{") && !text.contains("|")
+        }
+    }
 }

@@ -1,0 +1,300 @@
+/// Windows that another package adds, with the mouse and the keyboard; nothing is shown. The addition here is made up.
+namespace app.side_tests
+
+/// A head, lines of text, two things to click, and the line to write in.
+fn paint(p: app.side.Ink, t: app.side.Tools, mut v: ui.View<app.Msg>) {
+    v.text("head", "Helper", v.style(ui.Style { font: t.face(19.0, true) }))
+    v.col("words", ui.Box { pad: ui.Insets.xy(t.pt(16.0), 0.0) }) { mut v =>
+        for i in 0..p.words.len() { v.stack_ix(i, ui.Box { h: .Fixed(t.pt(30.0)) }) { mut v => v.text("w", p.words[i], v.style(ui.Style { font: t.face(15.0) })) } }
+    }
+    v.row("picks", ui.Box { pad: ui.Insets.xy(t.pt(16.0), t.pt(8.0)), gap: t.pt(8.0) }) { mut v =>
+        for i in 0..2u64 {
+            v.stack_ix(i, ui.Box { w: .Fixed(t.pt(120.0)), h: .Fixed(t.pt(27.0)) }) { mut v => v.text("w", "pick $i", v.style(ui.Style { font: t.face(14.0) })) }
+            v.on_click(app.side.act(t, "pick:$i"))
+        }
+    }
+    if !t.grey.is_empty() { app.side.line(t, mut v, 16.0, 36.0) }
+}
+
+struct Bed { live: app.side.Live, win: u64, told: Vec<app.side.Told> = [], keys: u64 = 0, game: u64 = 0, mouse: (i64, i64) }
+
+fn draw(b: Bed, mut v: ui.View<app.Msg>) { app.side.draw(b.live, b.win, paint, mut v) }
+fn done(mut b: Bed, move w: app.side.Wish) {
+    match move w {
+        .Tell { told } => b.told.push(told)
+        .Keys { .. } => b.keys += 1
+        .Game => b.game += 1
+        .Pull { win, phase, corner } => { let next = b.live.pull(win, phase, b.mouse, corner); if move next is .Tell { told } { b.told.push(told) } }
+        _ => ()
+    }
+}
+fn on(mut b: Bed, move m: app.Msg, move c: ui.Cmds<app.Msg>) -> ui.Cmds<app.Msg> {
+    if move m is .Side { m: s } { let w = b.live.on(move s); done(mut b, move w) }
+    move c
+}
+
+struct Shown { s: ui.Session<app.Msg>, sh: ui.FakeShell = ui.FakeShell {}, ns: u64 = 1_000_000_000 }
+
+fn rest(mut l: Shown, mut b: Bed) {
+    for _ in 0..30u64 {
+        l.ns += 16_000_000
+        l.s.scene.input_with(mut b, .Tick { now_ns: l.ns }, draw, on)
+        l.s.scene.invalidate()
+        let _ = l.s.scene.step_with(b, mut l.sh, ui.OutlineText {}, draw)
+    }
+}
+fn send(mut l: Shown, mut b: Bed, ev: ui.Input) { l.s.scene.input_with(mut b, ev, draw, on) }
+/// The mouse goes there, in points of the window; on the screen it is there too.
+fn go(mut l: Shown, mut b: Bed, x: f32, y: f32) {
+    b.mouse = (x.to_f64().to_i64(), y.to_f64().to_i64())
+    send(mut l, mut b, .Move { x, y })
+}
+fn click(mut l: Shown, mut b: Bed, x: f32, y: f32) {
+    go(mut l, mut b, x, y)
+    send(mut l, mut b, .Down { x, y })
+    rest(mut l, mut b)
+    send(mut l, mut b, .Up { x, y })
+    rest(mut l, mut b)
+}
+fn click_on(mut l: Shown, mut b: Bed, id: ui.Id, across: f32 = 0.5) -> bool {
+    let .Some(r) = l.s.scene.rect_of(id) else { return false }
+    click(mut l, mut b, r.x + r.w * across, r.y + r.h / 2.0)
+    true
+}
+fn drag(mut l: Shown, mut b: Bed, from_: (f32, f32), by: (f32, f32)) {
+    go(mut l, mut b, from_.0, from_.1)
+    send(mut l, mut b, .Down { x: from_.0, y: from_.1 })
+    rest(mut l, mut b)
+    for i in 1..11u64 {
+        let k = i.to_f64().to_f32() / 10.0
+        go(mut l, mut b, from_.0 + by.0 * k, from_.1 + by.1 * k)
+        rest(mut l, mut b)
+    }
+    send(mut l, mut b, .Up { x: from_.0 + by.0, y: from_.1 + by.1 })
+    rest(mut l, mut b)
+}
+
+fn page(words: u64) -> app.side.Page { app.side.Page { win: 7, at: (100.0, 120.0), size: (430.0, 230.0), fit: true, ink: app.side.Ink { words: ["line $i" for i in 0..words] }, line: .Some("Write here") } }
+fn bed() -> Bed {
+    let l = app.side.Live {}
+    l.now = 1_000_000_000
+    let _ = l.hear(.Show { page: page(3) })
+    Bed { live: l, win: 7, mouse: (0, 0) }
+}
+fn live(mut b: Bed) -> Shown {
+    let l = Shown { s: ui.Session.open<app.Msg>(20_000, 430.0, 230.0) }
+    rest(mut l, mut b)
+    l
+}
+fn told(b: Bed) -> Vec<str> {
+    [(match t {
+        .Click { win, act } => "$win $act"
+        .Typed { win, text } => "$win wrote $text"
+        .Moved { win, at, scale } => "$win at ${at.0.to_i64()} ${at.1.to_i64()} x ${(scale * 100.0 + 0.5).to_i64()}"
+        _ => "?"
+    }) for t in b.told]
+}
+fn whole(b: Bed, l: Shown) -> bool { b.live.pages.len() == 1 && b.live.pages[0].page.ink.words.len() == 3 && l.s.scene.rect_of(app.side.page_id().child("head")).is_some() }
+
+test "every part of something to click says what it is, and the window stays as it is" {
+    let b = bed()
+    let l = live(mut b)
+    for i in 0..2u64 {
+        for part in [0.04f32, 0.5, 0.96] {
+            b.told = []
+            assert click_on(mut l, mut b, app.side.page_id().child("picks").index(i), part)
+            assert told(b) == ["7 pick:$i"] && whole(b, l)
+        }
+    }
+    b.told = []
+    click(mut l, mut b, 300.0, 60.0)                            // on nothing
+    assert b.told.is_empty() && whole(b, l) && b.keys == 0 && b.live.pages[0].at == (100.0, 120.0)
+}
+
+test "a click into the line asks for the keyboard; letters, Enter and Escape do there what they say" {
+    let b = bed()
+    let l = live(mut b)
+    assert click_on(mut l, mut b, app.side.line_id(), 0.9)
+    assert b.keys == 1 && l.s.scene.focused() == app.side.line_id() && b.told.is_empty() && whole(b, l)
+    for c in ["h", "i", " ", "y", "o", "u"] { send(mut l, mut b, .Commit { text: c.clone() }) }
+    rest(mut l, mut b)
+    assert b.live.pages[0].typed == "hi you"
+    send(mut l, mut b, .Key { key: .Enter })
+    rest(mut l, mut b)
+    assert told(b) == ["7 wrote hi you"] && b.live.pages[0].typed == "" && b.game == 0
+    send(mut l, mut b, .Commit { text: "x" })
+    rest(mut l, mut b)
+    assert b.live.pages[0].typed == "x"                         // the line is still the one that takes the keys
+    send(mut l, mut b, .Key { key: .Escape })
+    rest(mut l, mut b)
+    assert b.live.pages[0].typed == "" && b.game == 0 && whole(b, l)
+    send(mut l, mut b, .Key { key: .Escape })
+    rest(mut l, mut b)
+    assert b.game == 1 && whole(b, l) && told(b).len() == 1     // empty already: the game gets the keyboard, the window stays
+    send(mut l, mut b, .Key { key: .Enter })
+    assert told(b).len() == 1                                   // nothing in it, so nothing is sent
+}
+
+test "what is typed stays when the addition draws the window anew" {
+    let b = bed()
+    let l = live(mut b)
+    let _ = click_on(mut l, mut b, app.side.line_id())
+    for c in ["a", "b"] { send(mut l, mut b, .Commit { text: c.clone() }) }
+    rest(mut l, mut b)
+    let _ = b.live.hear(.Show { page: page(5) })
+    rest(mut l, mut b)
+    send(mut l, mut b, .Commit { text: "c" })
+    rest(mut l, mut b)
+    assert b.live.pages[0].typed == "abc" && l.s.scene.focused() == app.side.line_id()
+}
+
+test "the window is moved by every part that is nothing to click, and then stays there" {
+    let b = bed()
+    let l = live(mut b)
+    drag(mut l, mut b, (200.0, 40.0), (3.0, 1.0))               // a hand that slips moves nothing
+    assert b.told.is_empty() && b.live.pages[0].at == (100.0, 120.0)
+    drag(mut l, mut b, (200.0, 40.0), (150.0, 60.0))
+    assert told(b) == ["7 at 250 180 x 100"] && b.live.pages[0].at == (250.0, 180.0) && whole(b, l)
+    let _ = b.live.hear(.Show { page: page(3) })                // a page from before the addition heard of it
+    assert b.live.pages[0].at == (250.0, 180.0)
+    let p = page(3)
+    p.at = (260.0, 200.0)
+    let _ = b.live.hear(.Show { page: p })
+    assert b.live.pages[0].at == (260.0, 200.0)
+}
+
+test "a click is only a click, however far the mouse is when it gets its turn" {
+    let b = bed()
+    b.live.area = win.Rect { x: 0, y: 0, w: 2560, h: 1440 }
+    let l = live(mut b)
+    for p in [(200.0f32, 40.0f32), (424.0, 224.0)] {
+        go(mut l, mut b, p.0, p.1)
+        send(mut l, mut b, .Down { x: p.0, y: p.1 })
+        b.mouse = (900, 700)                                    // the player went on at once, and the windows were busy
+        send(mut l, mut b, .Move { x: p.0 + 1.0, y: p.1 })
+        send(mut l, mut b, .Up { x: p.0 + 1.0, y: p.1 })
+        rest(mut l, mut b)
+        assert b.told.is_empty() && b.live.pages[0].at == (100.0, 120.0) && b.live.pages[0].scale == 1.0
+    }
+}
+
+test "its corner makes it larger, twice clicked it is as usual, and Ctrl with the wheel does it too" {
+    let b = bed()
+    b.live.area = win.Rect { x: 0, y: 0, w: 2560, h: 1440 }
+    let l = live(mut b)
+    drag(mut l, mut b, (424.0, 224.0), (215.0, 115.0))
+    assert told(b) == ["7 at 100 120 x 150"] && whole(b, l)
+    b.live.pages[0].scale = 1.0
+    b.told = []
+    rest(mut l, mut b)
+    go(mut l, mut b, 424.0, 224.0)
+    for _ in 0..2u64 { send(mut l, mut b, .Down { x: 424.0, y: 224.0 }); send(mut l, mut b, .Up { x: 424.0, y: 224.0 }) }
+    assert told(b) == ["7 at 100 120 x 0"] && whole(b, l)
+    b.told = []
+    go(mut l, mut b, 200.0, 40.0)
+    send(mut l, mut b, .Wheel { x: 200.0, y: 40.0, dy: -40.0 })
+    assert b.told.is_empty() && whole(b, l)                     // without Ctrl it is nothing; a test cannot hold that key
+    let w = b.live.on(.Wheel { win: 7, up: true })
+    done(mut b, move w)
+    assert told(b) == ["7 at 100 120 x 107"]
+}
+
+test "a window fits what it has to say, stays inside the game, and is drawn smaller when it is too tall" {
+    let l = app.side.Live {}
+    l.area = win.Rect { x: 10, y: 0, w: 1000, h: 600 }
+    let p = page(3)
+    p.at = (900.0, 500.0)
+    let _ = l.hear(.Show { page: p })
+    assert l.place(l.pages[0]).0 == win.Rect { x: 580, y: 366, w: 430, h: 230 }
+    assert l.measured(7, 300.0) && l.place(l.pages[0]).0.h == 300 && !l.measured(7, 300.0)
+    assert l.measured(7, 100.0) && l.place(l.pages[0]).0.h == 230                       // never less than the least
+    assert l.measured(7, 1000.0)
+    let (r, scale) = l.place(l.pages[0])
+    assert scale < 0.6 && r.h <= 584 && r.h > 500 && r.y >= 4 && r.y + r.h <= 596
+    l.area = win.Rect { x: 0, y: 0, w: 2560, h: 1440 }
+    assert l.place(l.pages[0]).1 == 1.0                                                 // room again: as before
+}
+
+test "the keyboard is looked after until it came" {
+    let l = app.side.Live {}
+    let _ = l.hear(.Show { page: page(1) })
+    l.now = 1_000_000_000
+    assert l.on(.Press { win: 7 }) is .Keys { win: 7 }
+    assert l.unsure(false).is_empty() && l.rest(200) <= 61
+    l.now += 61_000_000
+    assert l.unsure(false) == [7u64]
+    for _ in 0..3u64 { l.now += 81_000_000; assert l.unsure(false) == [7u64] }
+    l.now += 81_000_000
+    assert l.unsure(false).is_empty() && l.rest(200) == 200                             // four times, then it is left alone
+    let _ = l.on(.Press { win: 7 })
+    l.now += 61_000_000
+    assert l.unsure(true).is_empty() && l.rest(200) == 200
+    assert l.pressed(7, true) && !l.pressed(7, true) && !l.pressed(7, false) && l.pressed(7, true)
+}
+
+test "what moves by itself is drawn as often as it says, and nothing else wakes the loop" {
+    let l = app.side.Live {}
+    let p = page(1)
+    let _ = l.hear(.Show { page: p.clone() })
+    assert l.rest(200) == 200 && l.due().is_empty()
+    p.often = 30
+    let _ = l.hear(.Show { page: p })
+    assert l.rest(200) <= 34
+    l.now += 40_000_000
+    assert l.due() == [7u64] && l.due().is_empty()
+    let _ = l.hear(.Hide { win: 7 })
+    assert l.pages.is_empty() && l.rest(200) == 200
+}
+
+test "both ends hear each other, also from a second thread and at the end" {
+    provide { win.Windows } {
+        let (side, mate) = app.side.Side.new(paint)
+        side.tell(.Menu { row: 2 })
+        assert mate.hear(10) is .Some(.Menu { row: 2 })
+        assert mate.hear(1).is_none()
+        let more = mate.again()
+        let _ = more.send(.Again)
+        more.release()
+        assert mate.hear(10) is .Some(.Again)
+        mate.say(.Hide { win: 3 })
+        assert side.says.try_recv() is .Ok(.Hide { win: 3 })
+        side.close()
+        assert mate.hear(10) is .Some(.Quit)
+        mate.close()
+    }
+}
+
+test "the addition hears where its windows lie, but not while the player has one in the hand" {
+    let l = app.side.Live {}
+    let _ = l.hear(.Show { page: page(3) })
+    l.placed()
+    assert l.out.is_empty()                                     // nobody knows yet how tall it is
+    assert l.measured(7, 300.0)
+    l.placed()
+    l.placed()
+    assert placed(mut l) == ["7 at 100 120 430 x 300"]          // once
+    let _ = l.pull(7, .Down, (110, 130), false)
+    let _ = l.pull(7, .Move, (210, 130), false)
+    l.placed()
+    assert placed(mut l).is_empty()
+    let _ = l.pull(7, .Up, (210, 130), false)
+    l.placed()
+    assert placed(mut l) == ["7 at 200 120 430 x 300"]
+    let _ = l.hear(.Show { page: app.side.Page { win: 8, kind: .Over, at: (0.0, 0.0), size: (800.0, 600.0) } })
+    l.placed()
+    assert placed(mut l).is_empty()                             // what lies over the whole game has no place of its own
+}
+fn placed(mut l: app.side.Live) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in move std.mem.take(mut l.out) { if t is .Placed { win, at } { out.push("$win at ${at.x} ${at.y} ${at.w} x ${at.h}") } }
+    out
+}
+
+test "what moves by itself draws only its own window" {
+    let l = app.side.Live {}
+    assert l.only(.Show { page: page(3) }).is_none()            // a new window
+    let _ = l.hear(.Show { page: page(3) })
+    assert l.only(.Show { page: page(5) }) == .Some([7u64])
+    assert l.only(.Show { page: app.side.Page { at: (90.0, 120.0), ..page(3) } }).is_none() && l.only(.Hide { win: 7 }).is_none()
+    assert l.only(.Picture { name: "a", w: 1, h: 1, rgba: [] }) == .Some([])
+}

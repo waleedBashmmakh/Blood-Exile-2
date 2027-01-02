@@ -1,0 +1,77 @@
+/// After a click on the item that is worked on, perhaps with an orb, the game copies it once more by itself. It is looked
+/// at up to three times, because the change comes from the server, and only while the mouse is on it; when that has left
+/// already, as soon as it comes back.
+namespace app.follow
+
+/// Times are milliseconds, items the numbers of the jobs on the bench.
+pub struct Follow {
+    /// the item that the mouse went down on
+    pub clicked: Option<u64> = .None
+    /// the one something was used on
+    pub changed: Option<u64> = .None
+    /// how often it is looked at still, and from when on
+    pub looks: u64 = 0
+    pub look_from: u64 = 0
+    /// until then a copy is the answer
+    pub until: u64 = 0
+}
+
+/// Some 25 times a second. on: it may look at all: the player wants it, the game is in front, the adviser is open, and
+/// nothing attacks here; over: the item on the bench that the mouse is on; down: the left button is; keys: Shift, Ctrl or
+/// Alt is held. Returns whether the game is to copy the item now.
+pub fn Follow.watch(mut f: Follow, on: bool, over: Option<u64>, down: bool, keys: bool, now: u64) -> bool {
+    if !on {
+        f.clicked = .None
+        f.changed = .None
+        return false
+    }
+    if down {
+        if f.clicked.is_none() { f.clicked = over }
+        return false
+    }
+    if f.clicked.is_some() {
+        if f.clicked == over {
+            f.changed = over
+            f.looks = 3
+            f.look_from = now + 250
+        }
+        f.clicked = .None
+    }
+    if f.changed.is_none() || f.looks == 0 || over != f.changed || now < f.look_from || keys { return false }
+    f.looks -= 1
+    f.look_from = now + 600
+    f.until = now + 500
+    true
+}
+
+/// Whether what was copied just now is the answer to that.
+pub fn Follow.expects(f: Follow, now: u64) -> bool { now < f.until && f.changed.is_some() }
+
+/// The item that was copied by itself. Only a change is news: then the place on the bench of the item it belongs to.
+pub fn Follow.news(mut f: Follow, later: items.Item, b: app.bench.Bench) -> Option<u64> {
+    f.until = 0
+    let .Some(id) = f.changed else { return .None }
+    let .Some(at) = b.jobs.find_index { j => j.id == id } else { return .None }
+    let .Some(was) = b.jobs[at].item else { return .None }
+    if later.base != was.base || same(later, was) { return .None }
+    f.changed = .None
+    .Some(at)
+}
+
+/// The item on the bench that the mouse is on.
+pub fn under(b: app.bench.Bench, mouse: (i64, i64), game: Option<win.Rect>) -> Option<u64> {
+    for j in b.jobs { if j.frame.spot is .Some(s) && game == Option.Some(s.game) && s.on(mouse.0.to_f64(), mouse.1.to_f64()) { return .Some(j.id) } }
+    .None
+}
+
+/// Whether nothing was done to an item.
+priv fn same(a: items.Item, b: items.Item) -> bool {
+    if a.rarity != b.rarity || a.locked != b.locked || a.quality != b.quality || a.affixes.len() != b.affixes.len() { return false }
+    lines(a) == lines(b)
+}
+
+priv fn lines(it: items.Item) -> Vec<str> {
+    let out: Vec<str> = ["${x.text}\t${x.kind}" for x in it.affixes]
+    out.sort()
+    out
+}

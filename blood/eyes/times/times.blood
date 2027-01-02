@@ -1,6 +1,7 @@
-/// How long the looks take:  blood build eyes.times.main --release -o times.exe, then  times.exe ../data ../tests
-/// (cases.py --times does the same in Python, with the same pictures). With a third word it looks at a few things once and
-/// then waits for the end of its input, so that somebody can see how much memory is left in use.
+/// How long the looks take:  blood build eyes.times.main --release -o times.exe, then  times.exe ../data fixtures
+/// It is no member of the workspace, so build it in a copy of `eyes` with a workspace.blood that names "eyes" and "eyes/times".
+/// With a third word it looks at a few things once and then waits for the end of its input, so that somebody can see how much
+/// memory is left in use.
 namespace eyes.times
 
 /// The middle of many runs, in milliseconds.
@@ -31,9 +32,16 @@ priv fn evening(mut e: eyes.Eyes, pictures: str) needs { std.sys.Fs } fails { st
     for name in ["Stash", "Guild Stash", "Temple Console"] { let _ = e.title_score(eyes.luma(p.part(308, 65, 578, 123)), name, 0.9) }
     let _ = e.read_counter(p)
     let _ = e.panel_open(eyes.luma(p.part(1090, 0, 1470, 70)), 0.9)
-    let _ = e.beacons(p.part(2287, 106, 2453, 272), 0.9)
-    let _ = e.beacons(p.part(1134, 552, 1426, 844), 0.9)
+    let b = eyes.Beacons.new()
+    for t in 0..3u64 { let _ = b.look(mut e, { (x: i64, y: i64, a: i64, b: i64) -> Option<eyes.Shot> => .Some(tight(p.part(x, y, x + a, y + b))) }, 2560, 1440, t.to_f64()) }
     let _ = eyes.mapreader.find(e, p, { () -> bool => false }, { _ => {} })
+}
+
+/// A picture of its own, as the caller of a look hands it over.
+priv fn tight(cut: eyes.Picture) -> eyes.Shot {
+    let bytes: Vec<u8> = []
+    for row in 0..cut.height { bytes.push_bytes(cut.bytes[row * cut.stride..row * cut.stride + cut.width * 3]) }
+    eyes.Shot { width: cut.width, height: cut.height, stride: cut.width * 3, order: .Rgb, bytes }
 }
 
 pub fn main() fails { std.sys.IoError, eyes.BadData, eyes.BadScene, std.json.Bad } {
@@ -78,11 +86,30 @@ pub fn main() fails { std.sys.IoError, eyes.BadData, eyes.BadScene, std.json.Bad
             let b = eyes.title_box("stash", w, s)
             let box = p.part(b.x, b.y, b.x + b.w, b.y + b.h)
             time("$h one title", 20, { () -> str => "${e.title_score(eyes.luma(box), "Stash", s)}" })?
-            for (name, cx, cy, reach) in [("small", w.to_f64() - 211.1 * s, 210.0 * s, 80.0f64), ("large", w.to_f64() / 2.0, 775.6 * s, 150.0f64)] {
+            for (name, cx, cy, reach) in [("small", w.to_f64() - 211.1 * s, 210.0 * s, 196.0f64), ("large", w.to_f64() / 2.0, 775.6 * s, 150.0f64), ("large again,", w.to_f64() / 2.0, 775.6 * s, 290.0f64)] {
                 let half = std.f64.round_ties_even(reach * s + 22.0 / 0.9 * s / 2.0).to_i64()
                 let (left, top) = (std.f64.round_ties_even(cx).to_i64() - half, std.f64.round_ties_even(cy).to_i64() - half)
                 let part = p.part(left, top, left + 2 * half, top + 2 * half)
                 time("$h beacons, $name map", 40, { () -> str => "${e.beacons(part, s).len()} found" })?
+            }
+            // whole turns as the watcher makes them, without the copying of the screen: while the player runs about, and with a tab open
+            let look = eyes.Watcher.new()
+            look.beacons = .Some(eyes.Beacons.new())
+            let clock: f64 = 0.0
+            let wild = e.scene(w, h, std.json.Value.parse("[[\"rough\",8,10,1]]")?, pictures, .None)?
+            for (name, page) in [("a turn without a beacon", wild.picture()), ("a turn beside a beacon", p.part(0, 0, 1, 1)), ("a turn with a tab open", p)] {
+                let beside = name == "a turn beside a beacon"
+                time("$h $name", 20, { () -> str =>
+                    clock += 0.45
+                    let n: u64 = 0
+                    let _ = look.look(mut e, .Some(eyes.Area { x: 0, y: 0, w: w.to_i64(), h: h.to_i64() }), (0, 0), clock, { (x: i64, y: i64, a: i64, b: i64) -> Option<eyes.Shot> =>
+                        n += 1
+                        // beside a beacon: the map in the corner is the one with the beacon, everything else is nothing
+                        let from_ = if !beside { page } else if x > w.to_i64() * 7 / 10 { p } else { wild.picture() }
+                        .Some(tight(from_.part(x, y, x + a, y + b)))
+                    }, { (_g: eyes.Luma, _h: u64) -> Option<str> => .None }, { () -> bool => false }, { _ => {} })
+                    "$n pictures"
+                })?
             }
             let q = eyes.panel_box(w, s)
             let top = p.part(q.x, q.y, q.x + q.w, q.y + q.h)
@@ -91,11 +118,7 @@ pub fn main() fails { std.sys.IoError, eyes.BadData, eyes.BadScene, std.json.Bad
             time("$h paid", 20, { () -> str => if eyes.paid(p) is .Some(x) { "$x" } else { "nothing" } })?
             let bag = eyes.grids(w, h)[0]
             let (x, y) = ((bag.left - 12.0).to_i64(), (bag.top - 12.0).to_i64())
-            let part = eyes.Shot { width: 0, height: 0, stride: 0, order: .Rgb, bytes: [] }
-            let cut = p.part(x, y, w.to_i64(), y + (bag.rows.to_f64() * bag.cell + 26.0).to_i64())
-            let tight: Vec<u8> = []
-            for row in 0..cut.height { tight.push_bytes(cut.bytes[row * cut.stride..row * cut.stride + cut.width * 3]) }
-            part = eyes.Shot { width: cut.width, height: cut.height, stride: cut.width * 3, order: .Rgb, bytes: tight }
+            let part = tight(p.part(x, y, w.to_i64(), y + (bag.rows.to_f64() * bag.cell + 26.0).to_i64()))
             // with the copy of the picture, which the caller hands over each time
             time("$h bag open?", 20, { () -> str => "${eyes.bag_open({ (_x: i64, _y: i64, _a: i64, _b: i64) -> Option<eyes.Shot> => .Some(part.clone()) }, w, h)}" })?
             time("$h item under the mouse", 10, { () -> str => if eyes.spot.find(p, (bag.left + 100.0 * s, bag.top + 100.0 * s), (2, 2), []).is_some() { "found" } else { "nothing" } })?

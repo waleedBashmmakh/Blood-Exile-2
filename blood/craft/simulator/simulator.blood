@@ -1,0 +1,34 @@
+/// Rolls real items, one modifier at a time from the whole pool, and does what the crafting adviser says: what one really
+/// costs on average, beside what was promised. In the folder `blood`:
+///
+///     blood build craft.simulator.main --release -o sim.exe
+///     ./sim.exe "Sapphire Ring" "life t3, 2 res t3" 82 20      (base, wishes, item level, seconds)
+///
+/// Two more may follow: the seed of the dice, and the folder with the data (../data).
+namespace craft.simulator
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() < 4 {
+            std.sys.Stdio.eprintln("base, wishes, item level, seconds; for example: \"Sapphire Ring\" \"life t3, 2 res t3\" 82 20")
+            return 2
+        }
+        try { roll(args)?; 0 } catch {
+            craft.Lost { why } => { std.sys.Stdio.eprintln(why); 1 }
+            NotFound { .. } => { std.sys.Stdio.eprintln("I do not know that base."); 1 }
+            _ => { std.sys.Stdio.eprintln("A number is wrong, or the data are not in that folder."); 1 }
+        }
+    }
+}
+
+/// The prices of one day, in Exalted Orbs.
+fn prices(path: str) -> Map<str, f64> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } { std.json.decode<Map<str, f64>>(std.sys.Fs.read_text(path)?)? }
+
+fn roll(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.compress.gzip.Error, NotFound, std.Overflow, craft.Stopped, craft.Lost } {
+    let data = if args.len > 5 { args[5].clone() } else { "../data" }
+    let level = std.text.parse_i64(args[2])?
+    let b = craft.Bench.new(items.load_facts(data)?, prices("$data/../blood/fixtures/craft_prices.json")?, args[0], args[1], level)?
+    let r = b.compare(std.num.parse_f64(args[3]) ?? 20.0, 2, 1000000, if args.len > 4 { std.text.parse_u64(args[4])? } else { 7 })?
+    std.sys.Stdio.write_out("${args[0]} [${args[1]}]: promised ${std.text.fmt_f64_fixed_ties_even(r.promised, 0)} Exalted Orbs, really ${std.text.fmt_f64_fixed_ties_even(r.real, 0)} ± ${std.text.fmt_f64_fixed_ties_even(r.sure, 0)} over ${r.many} items\n")?
+}

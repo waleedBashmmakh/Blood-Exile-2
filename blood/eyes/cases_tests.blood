@@ -14,15 +14,36 @@ priv fn text(v: std.json.Value, i: u64) -> str fails { NotFound } { at(v, i)?.as
 priv fn yes(v: std.json.Value, i: u64) -> bool fails { NotFound } { at(v, i)?.as_bool() ?? fail NotFound {} }
 priv fn rect_at(v: std.json.Value, i: u64) -> Rect fails { NotFound } { Rect { x: real(v, i)?, y: real(v, i + 1)?, w: real(v, i + 2)?, h: real(v, i + 3)? } }
 
-/// The pictures of a file. Every second one gets the four bytes a pixel that Windows gives, so that both ways are tested.
-priv struct Gallery { shots: Vec<Shot>, wrong: Vec<str> }
+/// Whether a scene needs a picture of a real screen that is not there. Those (fixtures/*.png) stay on the player's own PC; what
+/// needs one is left out without it, and says so (`--show-output`).
+priv fn lacks_picture(strokes: std.json.Value) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    for i in 0..strokes.len() {
+        let .Some(s) = strokes.at_view(i) else { continue }
+        let (kind, name) = (s.at_view(0), s.at_view(1))
+        if kind is .Some(k) && k.as_str() == Option.Some("png") && name is .Some(n) {
+            let file = "fixtures/${n.as_str() ?? ""}.png"
+            if !(std.sys.Fs.exists(file) ?? false) { std.sys.Stdio.eprintln("left out: there is no blood/$file"); return true }
+        }
+    }
+    false
+}
 
-priv fn gallery(e: Eyes, scenes: std.json.Value) -> Gallery needs { std.sys.Fs } fails { NotFound, BadScene, BadData, std.sys.IoError } {
-    let g = Gallery { shots: [], wrong: [] }
+/// The pictures of a file. Every second one gets the four bytes a pixel that Windows gives, so that both ways are tested.
+/// lacks: that one could not be drawn.
+priv struct Gallery { shots: Vec<Shot>, lacks: Vec<bool>, wrong: Vec<str> }
+
+priv fn gallery(e: Eyes, scenes: std.json.Value) -> Gallery needs { std.sys.Fs, std.sys.Stdio } fails { NotFound, BadScene, BadData, std.sys.IoError } {
+    let g = Gallery { shots: [], lacks: [], wrong: [] }
     for i in 0..scenes.len() {
         let v = at(scenes, i)?
+        if (whole(v, 2)? >= 0 && g.lacks[size(v, 2)?]) || lacks_picture(at(v, 3)?) {
+            g.lacks.push(true)
+            g.shots.push(Shot.new(1, 1, .Rgb))
+            continue
+        }
+        g.lacks.push(false)
         let base: Option<Shot> = if whole(v, 2)? >= 0 { .Some(g.shots[size(v, 2)?].clone()) } else { .None }
-        let shot = e.scene(size(v, 0)?, size(v, 1)?, at(v, 3)?, "../tests", base)?
+        let shot = e.scene(size(v, 0)?, size(v, 1)?, at(v, 3)?, "fixtures", base)?
         if scene_sum(shot.picture()).to_u64() != size(v, 4)? { g.wrong.push("picture $i is not the same as in Python") }
         g.shots.push(move shot)
     }
@@ -90,11 +111,12 @@ test "the stash: tabs, places, counts, names, tooltips, changes and the mouse" {
             let r = StashReader.new()
             e.nudge.clear()
             let want: Option<view std.json.Value> = .None
+            looked += at(run, 1)?.len()
             for k in 0..at(run, 1)?.len() {
                 let look = at(at(run, 1)?, k)?
+                if g.lacks[size(look, 0)?] { break }
                 let cursor: Option<(f64, f64)> = if look.len() > 1 { .Some((real(look, 1)?, real(look, 2)?)) } else { .None }
                 let got = r.look(mut e, g.shots[size(look, 0)?].picture(), s, cursor)
-                looked += 1
                 if at(at(run, 2)?, k)?.as_str() != Option.Some("same") { want = .Some(at(at(run, 2)?, k)?) }
                 let .Some(w) = want else { continue }
                 if got is .Some(st) {
@@ -139,6 +161,7 @@ test "window titles" {
         let rows = part(c, "scores")?
         for i in 0..rows.len() {
             let r = at(rows, i)?
+            if g.lacks[size(r, 0)?] { continue }
             let k: u64 = 0
             for name in ["Stash", "Guild Stash", "Temple Console"] {
                 let got = e.title_score(luma(g.shots[size(r, 0)?].picture()), name, real(r, 1)?)
@@ -181,7 +204,7 @@ test "the counter of the console" {
         let (wrong, read): (Vec<str>, u64) = ([], 0)
         for i in 0..rows.len() {
             let r = at(rows, i)?
-            let page = e.scene(size(r, 0)?, size(r, 1)?, at(r, 2)?, "../tests", .None)?
+            let page = e.scene(size(r, 0)?, size(r, 1)?, at(r, 2)?, "fixtures", .None)?
             if scene_sum(page.picture()).to_u64() != size(r, 3)? { wrong.push("picture $i is not the same as in Python") }
             let want = count_of(at(r, 4)?)
             let got = if i % 2 == 0 { e.read(luma(page.picture())) } else { e.read_counter(scene_screen(page.picture()).picture()) }
@@ -196,7 +219,7 @@ test "the counter of the console" {
 /// The large button of the console, as button() in cases.py draws it from the first two strokes on.
 priv fn button_scene(e: Eyes, r: std.json.Value) -> Shot needs { std.sys.Fs } fails { NotFound, BadScene, BadData, std.sys.IoError } {
     let (w, h) = (size(r, 0)?, size(r, 1)?)
-    let page = e.scene(w, h, at(r, 2)?, "../tests", .None)?
+    let page = e.scene(w, h, at(r, 2)?, "fixtures", .None)?
     let (s, mid, wide) = (h.to_f64() / 1600.0, w.to_i64() / 2, whole(r, 3)?)
     let x = -wide
     while x < wide {
@@ -273,15 +296,45 @@ test "a crystal is counted once" {
             let b = Beacons.new()
             let frames = at(r, 3)?
             let ground = g.shots[size(r, 1)?]
-            let base = e.scene(ground.width, ground.height, std.json.Value.parse("[]")?, "../tests", .None)?
+            let base = e.scene(ground.width, ground.height, std.json.Value.parse("[]")?, "fixtures", .None)?
             _lay(mut base, _tight(ground.picture()), 3, ground.width, ground.height, 0, 0)
             for k in 0..frames.len() {
-                let page = e.scene(base.width, base.height, at(frames, k)?, "../tests", .Some(base.clone()))?
-                let won = b.look(mut e, { (x: i64, y: i64, wide: i64, tall: i64) -> Option<Shot> => .Some(_cut(page.picture(), x, y, wide, tall)) }, page.width, page.height, 100.0 + k.to_f64() * real(r, 2)?)
-                if won != size(at(r, 4)?, k)? { g.wrong.push("play $i look $k: got $won, want ${at(r, 4)?.encode()}") }
+                let page = e.scene(base.width, base.height, at(frames, k)?, "fixtures", .Some(base.clone()))?
+                let now = 100.0 + k.to_f64() * real(r, 2)?
+                let won = b.look(mut e, { (x: i64, y: i64, wide: i64, tall: i64) -> Option<Shot> => .Some(_cut(page.picture(), x, y, wide, tall)) }, page.width, page.height, now)
+                let want = at(at(r, 4)?, k)?
+                if won != size(want, 0)? || b.busy(now) != yes(want, 1)? || b.busy(now + 3.1) != yes(want, 2)? { g.wrong.push("play $i look $k: got $won ${b.busy(now)} ${b.busy(now + 3.1)}, want ${want.encode()}") }
             }
         }
         none(g.wrong)
+    }
+}
+
+test "beacons are followed through a whole area" {
+    provide { std.sys.Host } {
+        let c = case_file("beacons")?
+        let (walks, wrong, won) = (part(c, "walks")?, Vec<str>.new(), 0u64)
+        for i in 0..walks.len() {
+            let b = Beacons.new()
+            let looks = at(walks, i)?
+            assert !b.busy(50.0)
+            for k in 0..looks.len() {
+                let r = at(looks, k)?
+                let now = real(r, 0)?
+                let near: Vec<Beacon> = []
+                for j in 0..at(r, 2)?.len() {
+                    let n = at(at(r, 2)?, j)?
+                    near.push(Beacon { score: real(n, 0)?, full: yes(n, 1)?, x: real(n, 2)?, y: real(n, 3)? })
+                }
+                let got = if near.len() > 0 { _follow(mut b, if yes(r, 1)? { .Whole } else { .Corner }, near, now) } else { 0 }
+                won += got
+                let known: Vec<str> = ["[${a.full},${a.x},${a.y},${a.gold},${a.grey},${a.missed}]" for a in b.seen]
+                let text_ = std.text.join(known, ",")
+                if got != size(r, 3)? || b.busy(now) != yes(r, 4)? || "[$text_]" != at(r, 5)?.encode() { wrong.push("walk $i look $k: got $got ${b.busy(now)} [$text_], want ${r.encode()}"); break }
+            }
+        }
+        none(wrong)
+        assert won > 30
     }
 }
 
@@ -352,6 +405,14 @@ test "the item under the mouse, and whether the bag is open" {
             let got = bag_open({ (x: i64, y: i64, w: i64, h: i64) -> Option<Shot> => .Some(_cut(page, x, y, w, h)) }, page.width, page.height)
             if got != yes(at(bags, i)?, 1)? { g.wrong.push("bag $i: got $got") }
         }
+        let (places, free) = (part(c, "empty")?, 0u64)
+        for i in 0..places.len() {
+            let r = at(places, i)?
+            let got = eyes.spot.empty(g.shots[size(r, 0)?].picture().part(whole(r, 1)?, whole(r, 2)?, whole(r, 1)? + whole(r, 3)?, whole(r, 2)? + whole(r, 4)?))
+            if got { free += 1 }
+            if got != yes(r, 5)? { g.wrong.push("place ${r.encode()}: got $got") }
+        }
+        assert free > 50
         assert !bag_open({ (_x: i64, _y: i64, _w: i64, _h: i64) -> Option<Shot> => .None }, 1920, 1080)
         none(g.wrong)
         assert found > 100
@@ -375,7 +436,7 @@ priv fn map_cases(first: u64) -> Vec<str> needs { std.sys.Fs } fails { NotFound,
             strokes.push(",[\"stamp\",\"map\",\"${text(at(r, 1)?, k)?}\",$n,$n,\"lanczos\",${_round((90 + k % 12 * 90).to_f64() * z)},${_round((90 + k / 12 * 90).to_f64() * z)}]")
         }
         strokes.push("]")
-        let page = e.scene(h * 16 / 9, h, std.json.Value.parse(strokes)?, "../tests", .None)?
+        let page = e.scene(h * 16 / 9, h, std.json.Value.parse(strokes)?, "fixtures", .None)?
         if scene_sum(page.picture()).to_u64() != size(r, 2)? { wrong.push("picture $i is not the same as in Python") }
         if i / 8 % 2 == 1 { page = scene_screen(page.picture()) }
         let (told, before): (u64, Option<Found>) = (0, .None)
@@ -556,8 +617,12 @@ test "a whole evening: what the watcher tells, and when" {
             let rect: Option<Area> = if scene.is_some() { .Some(Area { x: x0, y: y0, w: 1280, h: 720 }) } else { .None }
             let page = g.shots[scene ?? 0].picture()
             let told: Vec<str> = []
+            let asked: Vec<str> = []
             let pause = w.look(mut e, rect, cursor, real(r, 2)?,
-                { (x: i64, y: i64, wide: i64, tall: i64) -> Option<Shot> => .Some(_cut(page, x - x0, y - y0, wide, tall)) },
+                { (x: i64, y: i64, wide: i64, tall: i64) -> Option<Shot> =>
+                    asked.push("${wide}x$tall")
+                    .Some(_cut(page, x - x0, y - y0, wide, tall))
+                },
                 { (g: Luma, _h: u64) -> Option<str> => .Some("box${std.compress.deflate.adler32_from(1, g.bytes())}") },
                 { () -> bool => false },
                 { n => told.push(news_text(n)) })
@@ -565,6 +630,9 @@ test "a whole evening: what the watcher tells, and when" {
             for k in 0..at(r, 4)?.len() { want.push(text(at(r, 4)?, k)?) }
             news += told.len()
             if told != want { g.wrong.push("step $i:\n    got  $told\n    want $want") }
+            let looks: Vec<str> = []
+            for k in 0..at(r, 5)?.len() { looks.push(text(at(r, 5)?, k)?) }
+            if asked != looks { g.wrong.push("step $i: looked at $asked, Python at $looks") }
             if off(pause, real(r, 3)?, 0.001) { g.wrong.push("step $i: a pause of $pause, want ${real(r, 3)?}") }
         }
         none(g.wrong)

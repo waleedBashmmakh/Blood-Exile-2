@@ -1,0 +1,31 @@
+/// Which copies open a window of ours (Python: tests/test_market.py, tests/test_sheet.py).
+namespace app.copies
+
+const SIMPLE: str = "Item Class: Rings\nRarity: Rare\nDoom Loop\nSapphire Ring\n"
+const NAMED: str = "Item Class: Rings\nRarity: Rare\nDoom Loop\nSapphire Ring\n{ Prefix Modifier \"Hale\" (Tier: 1) — Life }\n+20 to maximum Life\n"
+
+test "Ctrl+C asks for the price, Alt+C and Ctrl+Alt+C for the adviser" {
+    assert Asked {}.what(SIMPLE) == .Price
+    assert Asked {}.what(NAMED) == .Advice                                  // the keys were up again before the copy came
+    assert Asked { both: true }.what(SIMPLE) == .Advice && Asked { ours: true }.what(SIMPLE) == .Advice
+}
+
+test "where something attacks the adviser rests, and with every key it is a price" {
+    for a in [Asked { may: false }, Asked { may: false, both: true }, Asked { may: false, ours: true }] { assert a.what(SIMPLE) == .Price && a.what(NAMED) == .Price }
+}
+
+test "what another price app copies is none of our business" {
+    for both in [false, true] { for may in [false, true] { for text in [SIMPLE, NAMED] { assert Asked { others: true, both, may }.what(text) == .Others } } }
+    assert Asked { others: true, ours: true }.what(SIMPLE) == .Advice      // but our own Alt+C is
+}
+
+test "switched off for another price app only Alt+C means us" {
+    for both in [false, true] { for ask in [false, true] { for text in [SIMPLE, NAMED] { assert Asked { prices: false, ask, both }.what(text) == .Others } } }
+    assert Asked { prices: false, ours: true }.what(SIMPLE) == .Advice
+    assert Asked { prices: false, ours: true, may: false }.what(SIMPLE) == .Others
+}
+
+test "without the question for prices a copy shows nothing, and the clipboard is not looked at" {
+    assert Asked { ask: false }.who() == .Others && Asked { ask: false, may: false, both: true }.who() == .Others
+    assert Asked { ask: false, both: true }.what(NAMED) == .Advice && Asked { ask: false, ours: true }.what(SIMPLE) == .Advice
+}

@@ -1,0 +1,134 @@
+namespace craft
+
+// Whether an item has failed, can still get there, or is at least good for half the value. (Python: the class Verdict)
+
+const BASE_COST: f64 = 400.0
+const FLAT: (str, u64, str) = ("Adds # to # Physical Damage", 1, "")
+const MELEE: (str, u64, str) = ("+# to Level of all Melee Skills", 1, "")
+const JUNK: [(str, u64, str); 2] = [("+# to Accuracy Rating", 8, ""), ("Gain # Mana per enemy killed", 7, "")]
+
+/// What a crafting simulator shows of a club: physical damage, flat damage, melee levels and speed.
+fn Desk.club(d: Desk) -> Vec<items.Goal> fails { NotFound } {
+    let lines = ["(110-154)% increased Physical Damage P1", "15% reduced Attack Speed", "Adds (26-39) to (44-66) Physical Damage P1", "+4 to Level of all Melee Skills S1", "(14-16)% increased Attack Speed S1"]
+    let goals = items.goals_from_lines(lines, items.Pool.new(d.facts, "Akoyan Club")?, []).0
+    assert goals.len() == 4
+    goals
+}
+
+/// The plan for a rare club with these modifiers, and what was said on the way: (whether the odds are known, other ways)
+fn Desk.judge(mut d: Desk, rows: [(str, u64, str)], goals: [items.Goal]) -> (Plan, Vec<(bool, u64)>) fails { NotFound, Stopped } {
+    let it = d.made("Akoyan Club", rows)?
+    let said: Vec<(bool, u64)> = []
+    let p = d.adviser.plan(d.facts, it, goals, d.price, 1.0, BASE_COST, { => false }, { p => said.push((p.odds.is_some(), p.ways.len() + p.cheaper.len())) })?
+    (move p, move said)
+}
+
+fn odds_of(p: Plan) -> Odds { p.odds.clone() ?? Odds { own: -1.0, state: "unknown" } }
+
+@timeout(ms: 120000)
+test "a good one" {
+    provide { std.sys.Host } {
+        let d = desk()?
+        let goals = d.club()?
+        let (p, said) = d.judge([FLAT, MELEE], goals)?
+        let o = odds_of(p)
+        assert o.state == "goal" && o.own > 0.3 && o.half > o.own + 0.1 && o.share >= HALF && o.without.len() == 1
+        assert o.now > 400.0 && o.now < o.full
+        // both of its modifiers are wished for: whatever goes, a wish goes
+        let names: Vec<str> = [r.name.clone() for r in o.risks]
+        assert names == ["Chaos Orb", "Orb of Annulment", "Vaal Orb"]
+        assert std.f64.abs(o.risks[1].lose - 1.0) < 0.000001 && o.risks[1].after < o.now * 0.7
+        assert o.risks[2].final && o.risks[2].after <= o.now + 1.0 && !o.risks[1].final
+        assert verdict(p).0.starts_with("Goal ") && verdict(p).0.contains("%  ·  half value ")
+        // it is the first thing said after the way itself
+        let .Some(first) = said.find_index({ x => x.0 }) else { assert false; return }
+        for x in said[0..first + 1] { assert x.1 == 0 }
+    }
+}
+
+@timeout(ms: 120000)
+test "an annulment with something to lose and something not" {
+    provide { std.sys.Host } {
+        let d = desk()?
+        let goals = d.club()?
+        let (p, _) = d.judge([FLAT, JUNK[0], JUNK[1]], goals)?
+        let o = odds_of(p)
+        let .Some(k) = o.risks.find_index({ r => r.name == "Orb of Annulment" }) else { assert false; return }
+        assert std.f64.abs(o.risks[k].lose - 1.0 / 3.0) < 0.005         // one of the three is a wish
+    }
+}
+
+/// When the whole is out of reach the player is offered what this item can still become, and a click goes for it.
+@timeout(ms: 120000)
+test "as close as it can get" {
+    provide { std.sys.Host } {
+        let d = desk()?
+        let goals = d.club()?
+        goals.truncate(3)
+        let (p, _) = d.judge([MELEE, JUNK[0], JUNK[1]], goals)?
+        let o = odds_of(p)
+        let .Some(near) = o.near else { assert false; return }
+        assert near.chance * near.share > o.own && near.goals.len() == 2
+        assert near.goals.find_index({ g => g.keys == goals[2].keys }).is_some()            // what is on it already is never given up
+    }
+}
+
+@timeout(ms: 120000)
+test "a bad one" {
+    provide { std.sys.Host } {
+        let d = desk()?
+        let goals = d.club()?
+        let (p, _) = d.judge(JUNK, goals)?
+        assert odds_of(p).state == "failed" && verdict(p) == ("Failed: no better than a new base", -1)
+    }
+}
+
+test "the goal is gone but half is not, and what cannot be said" {
+    provide { std.sys.Host } {
+        let d = desk()?
+        let it = d.made("Akoyan Club", [FLAT])?
+        let goals = d.club()?
+        let p = Plan { item: it.clone(), goals: goals.clone(), steps: [Step { kind: "exalt", title: "Exalted Orb" }] }
+        assert verdict(p) == ("Goal 100%", 0)                               // not worked out yet
+        p.own = 0.01
+        assert verdict(p) == ("Looking what is left in it …", 0)
+        p.odds = .Some(Odds { own: 0.01, state: "half", now: 100.0, full: 900.0, half: 0.4, share: 0.6, without: ["Life"] })
+        assert verdict(p) == ("Goal failed  ·  half value 40%", -1)
+        p.odds = .Some(Odds { own: 0.01, state: "near", near: .Some(Near { chance: 0.3, share: 0.255 }) })
+        assert verdict(p) == ("Goal failed  ·  26% of the value 30%", -1)
+        assert verdict(Plan { item: it.clone() }) == ("", 0)
+        it.locked = "Corrupted"
+        assert verdict(d.adviser.plan_first(d.facts, it, goals, d.price, 1.0, BASE_COST)) == ("", 0)
+    }
+}
+
+@timeout(ms: 120000)
+test "a new base has not failed" {
+    provide { std.sys.Host } {
+        let d = desk()?
+        let goals = d.club()?
+        let p = d.adviser.plan(d.facts, d.white("Akoyan Club", 82)?, goals, d.price, 1.0, BASE_COST, { => false }, { _ => () })?
+        assert odds_of(p).state == "new" && verdict(p).0.starts_with("1 in ") && verdict(p).0.ends_with(" gets there")
+    }
+}
+
+/// The nearest versions of the wish that fit, each no dearer than the sum.
+@timeout(ms: 120000)
+test "what a budget is enough for" {
+    provide { std.sys.Host } {
+        let d = desk()?
+        let goals = d.club()?
+        let _ = goals.try_remove(0)
+        let it = d.white("Akoyan Club", 82)?
+        let whole = d.adviser.plan_first(d.facts, it, goals, d.price, 1.0, 100.0).total
+        let p = d.adviser.plan(d.facts, it, goals, d.price, 1.0, 100.0, { => false }, { _ => () }, whole * 0.3)?
+        assert p.looked && p.within.len() > 0 && p.within[0].1.len() > 1
+        for w in p.within {
+            assert w.0 <= whole * 0.3 + 0.1 && w.2 != ""
+            let again = d.adviser.plan_first(d.facts, it, w.1, d.price, 1.0, 100.0)
+            assert std.f64.abs(again.total - w.0) < w.0 * 0.02 + 0.1        // and it is what the way itself costs then
+        }
+        let q = d.adviser.plan(d.facts, it, goals, d.price, 1.0, 100.0, { => false }, { p => assert p.within.is_empty() && !p.looked }, whole * 2.0)?
+        assert !q.looked && q.within.is_empty()                             // enough money: nothing to look for
+    }
+}

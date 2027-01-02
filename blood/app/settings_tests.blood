@@ -1,0 +1,104 @@
+namespace app
+
+priv fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.write_atomic(path, std.bytes.of_str(text))? }
+priv fn read(path: str) -> str needs { std.sys.Fs } { try { std.sys.Fs.read_text(path)? } catch { _ => "" } }
+
+const OLD: str = "{\"unit\": \"exalted\", \"labels\": false, \"league\": \"Test\", \"temple\": false, \"map\": false, \"crystals\": [14, 60], \"crystals_at\": 1767000000, \"crystals_won\": 3, \"run_paid\": true, \"temple_seed\": 77, \"show_crystals\": false, \"share\": true, \"large\": true, \"sizes\": {\"sheet\": 1.25, \"craft\": 0.734}, \"updates\": false, \"track\": false, \"overall\": true, \"missing\": false, \"sheet\": false, \"sheet_key\": \"F4\", \"sheet_at\": [0.1, 0.2], \"marks\": {\"x\": \"good\"}, \"craft_at\": [0.39, 0.12], \"wishes\": {\"Rings\": [[[\"p|# to maximum life\"], 2, 0, \"life t2\"]]}, \"base_ex\": 20, \"craft_frame\": false, \"craft_follow\": false, \"budget\": 2.5, \"craft_several\": true, \"craft_more\": true, \"greeted\": true, \"prices\": false, \"ask_prices\": false, \"price_at\": [0.5, 0.25], \"seen\": {\"Hero\": {\"a\": \"open\"}}, \"addition_at\": [0.3, 0.4], \"addition_on\": true, \"alt_e\": false}"
+
+test "every key of the Python version means the same here and survives a save" {
+    let first = app.settings.Settings.from_json(OLD)
+    for s in [first.clone(), app.settings.Settings.from_json(first.to_json())] {
+        assert s.unit == "exalted" && s.league == "Test" && s.crystals == .Some((14, 60)) && s.crystals_at == 1767000000 && s.crystals_won == 3 && s.run_paid && s.temple_seed == 77
+        assert !s.labels && !s.temple && !s.map && !s.show_crystals && s.share && s.large && !s.updates && !s.track && s.overall && !s.missing
+        assert s.sizes.get_cloned("sheet") == .Some(1.25) && s.sizes.get_cloned("craft") == .Some(0.734) && s.sizes.get_cloned("price").is_none()
+        assert !s.sheet && s.sheet_key == .Some("F4") && s.sheet_at == .Some((0.1, 0.2)) && s.marks.get_cloned("x") == .Some("good")
+        assert s.craft_at == .Some((0.39, 0.12)) && s.price_at == .Some((0.5, 0.25)) && s.base_ex == 20.0 && s.budget == 2.5 && (s.wishes.get_cloned("Rings") ?? []).len() == 1
+        assert !s.craft_frame && !s.craft_follow && s.craft_several && s.craft_more && s.greeted && !s.prices && !s.ask_prices
+        assert (s.seen.get_cloned("Hero") ?? Map.new()).get_cloned("a") == .Some("open")
+        // what other parts and other versions keep there is not lost, but for the key that is gone
+        assert s.others.len() == 2 && s.others.get_cloned("addition_at") == .Some("[0.3,0.4]") && s.others.get_cloned("addition_on") == .Some("true")
+    }
+}
+
+test "settings that make no sense" {
+    for text in ["", "{broken", "[]", "{\"unit\": \"gold\", \"sizes\": {\"sheet\": \"big\"}, \"sheet_at\": [1, 2, 3, 4], \"crystals\": null, \"league\": null}"] {
+        let s = app.settings.Settings.from_json(text)
+        assert s.unit == "divine" && s.sizes.is_empty() && s.sheet_at == .None && s.crystals == .None && s.league == "" && s.updates && !s.greeted && s.craft_follow
+    }
+}
+
+test "all of the Python version comes along once, and nothing of ours is lost" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base = dir.path().replace("\\", "/")
+        let (ours, old) = ("$base/ours", "$base/old")
+        for d in ["$ours", "$old/temple/Local Storage/leveldb", "$old/pictures", "$old/temple-cache", "$old/addition"] { std.sys.Fs.make_dir_all(d)? }
+        put("$ours/settings.json", "{\"unit\":\"chaos\",\"share\":true}")?
+        put("$ours/tracker.json", "older tracker")?
+        put("$ours/program.exe", "x")?
+        put("$old/settings.json", OLD)?
+        for f in ["items.json", "prices.json", "tracker.json", "addition.json", "pictures/a.webp", "temple/Local Storage/leveldb/000003.log", "temple-cache/big", "running.lock", "log.txt"] { put("$old/$f", "old $f")? }
+        let s = app.takeover.once(ours, old)
+        assert s.taken && s.unit == "exalted" && s.sizes.len() == 2
+        for f in ["items.json", "prices.json", "tracker.json", "addition.json", "pictures/a.webp", "temple/Local Storage/leveldb/000003.log"] { assert read("$ours/$f") == "old $f" }
+        for f in ["temple-cache", "running.lock", "log.txt", "program.exe"] { assert !(std.sys.Fs.exists("$ours/$f")?) }
+        assert std.sys.Fs.exists("$ours/addition")?
+        assert read("$ours-before/tracker.json") == "older tracker" && read("$ours-before/settings.json").contains("chaos") && read("$ours-before/program.exe") == "x"
+        assert read("$old/settings.json") == OLD && read("$old/tracker.json") == "old tracker.json"
+        // the next start takes nothing any more, whatever the old version does
+        put("$ours/tracker.json", "new tracker")?
+        put("$old/tracker.json", "newer old one")?
+        let again = app.takeover.once(ours, old)
+        assert again.unit == "exalted" && read("$ours/tracker.json") == "new tracker" && !(std.sys.Fs.exists("$ours-before-2")?)
+    }
+}
+
+test "a takeover that was cut off goes on, and lost settings do not bring the old data back" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base = dir.path().replace("\\", "/")
+        let (ours, old) = ("$base/ours", "$base/old")
+        for d in ["$ours", "$old", "$ours-before"] { std.sys.Fs.make_dir_all(d)? }
+        put("$old/settings.json", OLD)?
+        put("$old/items.json", "old items")?
+        // it came as far as copying: what is here is the old version's already, and no copy of ours
+        put("$ours/taken-over", "copy")?
+        put("$ours/items.json", "old it")?
+        put("$ours-before/items.json", "ours")?
+        assert app.takeover.once(ours, old).taken && read("$ours/items.json") == "old items" && read("$ours-before/items.json") == "ours"
+        // somebody threw our settings away
+        std.sys.Fs.remove("$ours/settings.json")?
+        put("$ours/items.json", "much later")?
+        let _ = app.takeover.once(ours, old)
+        assert read("$ours/items.json") == "much later" && read("$ours-before/items.json") == "ours"
+    }
+}
+
+test "an older copy of ours is never written over" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base = dir.path().replace("\\", "/")
+        let (ours, old) = ("$base/ours", "$base/old")
+        for d in ["$ours", "$old", "$ours-before"] { std.sys.Fs.make_dir_all(d)? }
+        put("$old/settings.json", OLD)?
+        put("$ours/items.json", "ours")?
+        put("$ours-before/items.json", "from before")?
+        let _ = app.takeover.once(ours, old)
+        assert read("$ours-before/items.json") == "from before" && read("$ours-before-2/items.json") == "ours"
+    }
+}
+
+test "without a Python version there is nothing to take" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base = dir.path().replace("\\", "/")
+        std.sys.Fs.make_dir_all("$base/ours")?
+        put("$base/ours/settings.json", "{\"unit\":\"chaos\"}")?
+        let s = app.takeover.once("$base/ours", "$base/old")
+        assert s.unit == "chaos" && !s.taken && !(std.sys.Fs.exists("$base/ours-before")?) && read("$base/ours/settings.json") == "{\"unit\":\"chaos\"}"
+    }
+}

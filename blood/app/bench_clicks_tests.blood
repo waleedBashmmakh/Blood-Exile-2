@@ -1,0 +1,377 @@
+/// The adviser's window with the mouse and the keyboard, through `ui`; nothing is shown.
+namespace app.bench_clicks_tests
+
+/// The window, and what it asked of the main program.
+struct Bed { bench: app.bench.Bench, shop: app.shop.Shop, wishes: Vec<app.bench.Wish> = [], msgs: Vec<app.bench.Msg> = [], moved: u64 = 0 }
+
+fn draw(b: Bed, mut v: ui.View<app.Msg>) { app.bench.draw(b.bench, b.shop, app.icons.Shown {}, mut v) }
+fn on(mut b: Bed, move m: app.Msg, move c: ui.Cmds<app.Msg>) -> ui.Cmds<app.Msg> {
+    match move m {
+        .Bench { m } => {
+            b.msgs.push(m.clone())
+            b.wishes.push(b.bench.on(move m))
+        }
+        .Drag { .. } => b.moved += 1
+        _ => ()
+    }
+    move c
+}
+
+struct Live { s: ui.Session<app.Msg>, sh: ui.FakeShell = ui.FakeShell {}, ns: u64 = 1_000_000_000 }
+
+fn turns(mut l: Live, mut b: Bed, n: u64) {
+    for _ in 0..n {
+        l.ns += 16_000_000
+        l.s.scene.input_with(mut b, .Tick { now_ns: l.ns }, draw, on)
+        l.s.scene.invalidate()
+        let _ = l.s.scene.step_with(b, mut l.sh, ui.OutlineText {}, draw)
+    }
+}
+
+/// The window as the main program would size it, on a screen so high.
+fn live(mut b: Bed, high: f64 = 1600.0) -> Live {
+    let l = Live { s: ui.Session.open<app.Msg>(60_000, app.bench.WIDE, b.bench.fit.tall) }
+    turns(mut l, mut b, 4)
+    for _ in 0..5u64 { if !fitted(mut l, mut b, high) { break } }
+    l
+}
+/// What the main loop does in every turn. Returns whether the window has another size now.
+fn fitted(mut l: Live, mut b: Bed, high: f64) -> bool {
+    let news = b.bench.measure(l.s.scene, high)
+    if b.bench.fit.to(app.board.whole(app.sizes.scale(high.to_i64(), 1.0), b.bench.fit.tall.to_f64(), high), 1.0) { news = true }
+    if news {
+        let f = b.bench.fit
+        send(mut l, mut b, .Resize { width: f.wide * f.rest, height: f.tall * f.rest })
+        turns(mut l, mut b, 4)
+    }
+    news
+}
+fn send(mut l: Live, mut b: Bed, ev: ui.Input) { l.s.scene.input_with(mut b, ev, draw, on) }
+fn click(mut l: Live, mut b: Bed, x: f32, y: f32) {
+    send(mut l, mut b, .Move { x, y })
+    send(mut l, mut b, .Down { x, y })
+    turns(mut l, mut b, 1)
+    send(mut l, mut b, .Up { x, y })
+    turns(mut l, mut b, 1)
+}
+/// A click on a place inside a node: 0 is its left edge, 1 its right one.
+fn click_on(mut l: Live, mut b: Bed, id: ui.Id, across: f32 = 0.5) -> bool {
+    let .Some(r) = l.s.scene.rect_of(id) else { return false }
+    click(mut l, mut b, r.x + r.w * across, r.y + r.h / 2.0)
+    true
+}
+
+fn shop() -> app.shop.Shop needs { std.sys.Fs } {
+    let all = app.sample.prices("../data")
+    let b = trade.Book { league: "Test", when: 0.0 }
+    for n in all.keys_view() { b.divine.insert(n.clone(), (all.get_cloned(n) ?? 0.0) / 380.0) }
+    for x in [("divine", 1.0f64), ("exalted", 380.0), ("chaos", 15.0)] { b.rates.insert(x.0.clone(), x.1) }
+    app.shop.Shop { shelf: trade.Shelf { path: "", rows: [] }, now: 0.0, book: .Some(move b) }
+}
+fn bed(what: str) -> Bed needs { std.sys.Fs } { Bed { bench: app.sample.bench("../data", what), shop: shop() } }
+
+fn main_part() -> ui.Id { ui.key("root").child("main") }
+fn body() -> ui.Id { main_part().child("body") }
+fn plan() -> ui.Id { body().child("plan") }
+fn names(j: app.bench.Job, goals: [items.Goal]) -> Vec<str> { match j.pool { .Some(p) => [craft.tiny(g, p) for g in goals], .None => [] } }
+
+/// Clicks all over the window. Whatever is hit: only ✕ closes it, the items stay, and something is in it.
+fn all_over(what: str, across: f32, down: f32) needs { std.sys.Fs, std.test.Asserts } {
+    let b = bed(what)
+    let base = b.bench.clone()
+    let l = live(mut b)
+    base.fit = b.bench.fit
+    let items_before: u64 = 0
+    for j in base.jobs { if j.item.is_some() { items_before += 1 } }
+    let (closed, hits): (u64, u64) = (0, 0)
+    let y: f32 = 3.0
+    while y < base.fit.tall {
+        let x: f32 = 4.0
+        while x < app.bench.WIDE {
+            b.bench = base.clone()
+            b.msgs = []
+            turns(mut l, mut b, 1)
+            click(mut l, mut b, x, y)
+            if !b.msgs.is_empty() { hits += 1 }
+            if (b.msgs.any { m => m == app.bench.Msg.Close }) {
+                closed += 1
+                assert !b.bench.open && x > app.bench.WIDE - 50.0
+            } else if !b.bench.open { std.test.assert_eq("closed by a click at $x $y of $what", true, false) }
+            let now: u64 = 0
+            for j in b.bench.jobs { if j.item.is_some() { now += 1 } }
+            let may_go = b.msgs.any { m => match m { .Shut { .. } | .Several => true, _ => false } }
+            if now != items_before && !may_go { std.test.assert_eq("an item went with a click at $x $y of $what", now, items_before) }
+            assert l.s.scene.rect_of(main_part().child("head")).is_some() && l.s.scene.rect_of(body()).is_some()
+            x += across
+        }
+        y += down
+    }
+    assert closed > 0 && hits > 10
+}
+
+@timeout(ms: 120000)
+test "only the cross closes it, wherever one clicks: while there is no plan" { provide { std.sys.Host } { for what in ["empty", "typed", "plain", "offers", "all"] { all_over(what, 23.0, 13.0) } } }
+@timeout(ms: 120000)
+test "only the cross closes it, wherever one clicks: with a plan" { provide { std.sys.Host } { for what in ["more", "near"] { all_over(what, 23.0, 13.0) } } }
+@timeout(ms: 120000)
+test "only the cross closes it, wherever one clicks: several items, finished, failed" { provide { std.sys.Host } { for what in ["several", "done", "failed"] { all_over(what, 23.0, 13.0) } } }
+
+@timeout(ms: 120000)
+test "nothing is cut off, on no screen" {
+    provide { std.sys.Host } {
+        for what in ["empty", "plain", "offers", "goal", "near", "failed", "done", "several", "all", "staffmore", "tight"] {
+            for high in [600.0f64, 720.0, 900.0, 1080.0, 1440.0, 1600.0, 2160.0] {
+                let b = bed(what)
+                let l = live(mut b, high)
+                let f = b.bench.fit
+                assert f.pixels().1 <= high - 15.0 && f.tall >= app.bench.LOW && f.scale >= app.sizes.LEAST
+                let .Some(r) = l.s.scene.scroll_range_of(body()) else { assert false; return }
+                let (.Some(part), .Some(foot)) = (l.s.scene.rect_of(body()), l.s.scene.rect_of(main_part().child("foot"))) else { assert false; return }
+                // all of it can be seen at once, with smaller letters if need be; the words at the bottom keep their place
+                std.test.assert_eq("$what at $high: ${r.most} more", r.most < 1.0, true)
+                assert (foot.y + foot.h - f.tall * f.rest).abs() < 1.5 && part.y + part.h <= foot.y + 0.5
+                assert l.s.scene.rect_of(ui.key("root").child("corner").child("grip")).is_some()
+            }
+        }
+    }
+}
+
+test "as close as it can get" {
+    provide { std.sys.Host } {
+        let b = bed("near")
+        let l = live(mut b)
+        let had = names(b.bench.jobs[0], b.bench.jobs[0].goals)
+        assert click_on(mut l, mut b, plan().child("verdict").child("near"))
+        assert b.wishes == [app.bench.Wish.Ask] && b.bench.open
+        assert names(b.bench.jobs[0], b.bench.jobs[0].goals) == had.slice(0, 2) && names(b.bench.jobs[0], b.bench.jobs[0].spare) == had.slice(2, 3)
+        // what is left out stays at hand
+        let back = body().child("wishes").index(0).child("b0")
+        assert click_on(mut l, mut b, back)
+        assert names(b.bench.jobs[0], b.bench.jobs[0].goals) == had && b.bench.jobs[0].spare.is_empty()
+    }
+}
+
+test "the verdict says what the numbers mean, and takes no click for anything else" {
+    provide { std.sys.Host } {
+        let b = bed("goal")
+        let l = live(mut b)
+        let box_ = plan().child("verdict")
+        for id in [box_.child("lead"), box_.child("bars").child("goal"), box_.child("bars").child("half"), box_.child("risks").child("r0"), box_.child("risks").child("r1")] {
+            b.msgs = []
+            assert click_on(mut l, mut b, id)
+            assert (b.msgs.all { m => m == app.bench.Msg.Hush }) && b.bench.jobs[0].plan.is_some() && b.bench.open
+            // the words at the bottom, which never move the window
+            assert !foot(l).is_empty() && foot(l) != foot_of_nothing(b.bench) && !fitted(mut l, mut b, 1600.0)
+        }
+    }
+}
+
+@timeout(ms: 60000)
+test "a budget is clicked and written, and what it is enough for is taken" {
+    provide { std.sys.Host } {
+        let b = bed("tight")
+        let l = live(mut b)
+        assert click_on(mut l, mut b, plan().child("sums").child("b3"))
+        assert b.wishes == [app.bench.Wish.Spend] && b.bench.budget == 50.0
+        b.wishes = []
+        assert click_on(mut l, mut b, plan().child("sums").child("b6")) && b.bench.budget == 0.0
+        b.bench.budget = 25.0
+        turns(mut l, mut b, 2)
+        let had = b.bench.jobs[0].goals.len()
+        b.wishes = []
+        for part in [0.1f32, 0.9] {
+            let was = b.bench.clone()
+            assert click_on(mut l, mut b, plan().child("within1"), part)
+            assert b.wishes == [app.bench.Wish.Ask] && b.bench.open && b.bench.jobs[0].goals.len() == had - 1 && b.bench.jobs[0].spare.len() == 1
+            b.bench = was
+            b.wishes = []
+            turns(mut l, mut b, 2)
+        }
+        assert click_on(mut l, mut b, app.bench.field_id()) && b.wishes == [app.bench.Wish.Type]
+        for c in ["6", "0", " ", "d", "i", "v"] { send(mut l, mut b, .Commit { text: c.clone() }); turns(mut l, mut b, 1) }
+        b.wishes = []
+        send(mut l, mut b, .Key { key: .Enter })
+        turns(mut l, mut b, 2)
+        assert b.wishes == [app.bench.Wish.Spend] && b.bench.budget == 60.0 && b.bench.find == "" && b.bench.jobs[0].goals.len() == had
+    }
+}
+
+test "the details unfold, and every way in them can be chosen" {
+    provide { std.sys.Host } {
+        let b = bed("goal")
+        let l = live(mut b)
+        assert l.s.scene.rect_of(plan().child("ways")).is_none()
+        assert click_on(mut l, mut b, plan().child("more")) && b.bench.more && b.wishes == [app.bench.Wish.Keep]
+        turns(mut l, mut b, 4)
+        assert fitted(mut l, mut b, 1600.0)
+        for part in [0.1f32, 0.9] {
+            assert click_on(mut l, mut b, plan().child("ways").child("Fewer clicks"), part) && b.bench.jobs[0].way == "Fewer clicks"
+            assert click_on(mut l, mut b, plan().child("ways").child("Cheapest"), part) && b.bench.jobs[0].way == "Cheapest"
+        }
+        assert click_on(mut l, mut b, plan().child("others").child("o1")) && b.bench.jobs[0].alt == .Some(1)
+        turns(mut l, mut b, 2)
+        assert click_on(mut l, mut b, plan().child("others").child("best")) && b.bench.jobs[0].alt.is_none()
+        assert b.bench.open && b.bench.jobs[0].plan.is_some()
+    }
+}
+
+test "the tabs of several items" {
+    provide { std.sys.Host } {
+        let b = bed("several")
+        let l = live(mut b)
+        let strip = main_part().child("strip")
+        assert b.bench.jobs.len() == 4 && b.bench.at == 1
+        assert click_on(mut l, mut b, strip.child("j2"), 0.4) && b.bench.at == 2 && b.wishes == [app.bench.Wish.Chosen]
+        assert click_on(mut l, mut b, strip.child("all")) && b.bench.all && b.bench.at == 2
+        turns(mut l, mut b, 2)
+        assert click_on(mut l, mut b, body().child("line").index(0), 0.5) && !b.bench.all && b.bench.at == 0
+        turns(mut l, mut b, 2)
+        assert click_on(mut l, mut b, strip.child("j3").child("shut"))                     // another one goes, the open one stays
+        assert b.bench.jobs.len() == 3 && b.bench.at == 0 && b.bench.open
+        turns(mut l, mut b, 2)
+        assert click_on(mut l, mut b, main_part().child("head").child("several")) && !b.bench.several && b.bench.jobs.len() == 1
+        assert b.bench.jobs[0].plan.is_some()
+    }
+}
+
+test "a base is typed, and a click takes it" {
+    provide { std.sys.Host } {
+        let b = bed("typed")
+        let l = live(mut b)
+        let names = b.bench.named()
+        let at = names.find_index { n => n == "Sapphire Ring" } ?? 99
+        assert click_on(mut l, mut b, body().child("offers").index(at), 0.9)
+        assert b.wishes == [app.bench.Wish.Named { base: "Sapphire Ring" }] && b.bench.find == ""
+        // the same with Enter takes the first
+        b.wishes = []
+        b.bench.find = "sapphire ring"
+        turns(mut l, mut b, 2)
+        assert click_on(mut l, mut b, app.bench.field_id())
+        b.wishes = []
+        send(mut l, mut b, .Key { key: .Enter })
+        turns(mut l, mut b, 1)
+        assert b.wishes == [app.bench.Wish.Named { base: "Sapphire Ring" }]
+    }
+}
+
+test "wishes are made weaker and stronger, left out, and all taken away" {
+    provide { std.sys.Host } {
+        let b = bed("goal")
+        let l = live(mut b)
+        let row = body().child("wishes").index(0)
+        let had = b.bench.jobs[0].goals[1].tier
+        assert click_on(mut l, mut b, row.child("w1").child("tier")) && b.bench.jobs[0].goals[1].tier == had + 1
+        turns(mut l, mut b, 2)
+        let _ = b.bench.on(.Stronger { at: 1 })                     // the right button; the scene knows only the left one
+        turns(mut l, mut b, 2)
+        assert b.bench.jobs[0].goals[1].tier == had
+        assert click_on(mut l, mut b, row.child("w0").child("drop")) && b.bench.jobs[0].goals.len() == 2 && b.bench.jobs[0].spare.len() == 1
+        turns(mut l, mut b, 2)
+        assert click_on(mut l, mut b, row.child("w0").child("name")) && b.bench.jobs[0].goals.len() == 2         // its name only explains
+        assert click_on(mut l, mut b, row.child("clear")) && b.bench.jobs[0].goals.is_empty() && b.bench.open
+    }
+}
+
+test "Escape empties the line first, and closes only then" {
+    provide { std.sys.Host } {
+        let b = bed("plain")
+        b.bench.find = "life"
+        let l = live(mut b)
+        assert click_on(mut l, mut b, app.bench.field_id())
+        b.wishes = []
+        send(mut l, mut b, .Key { key: .Escape })
+        turns(mut l, mut b, 2)
+        assert b.bench.find == "" && b.bench.open && b.wishes == [app.bench.Wish.Nothing]
+        send(mut l, mut b, .Key { key: .Escape })
+        assert !b.bench.open && b.wishes == [app.bench.Wish.Nothing, .Closed]
+    }
+}
+
+test "its keys work wherever one clicked before, also where no line for wishes is" {
+    provide { std.sys.Host } {
+        for what in ["plain", "goal", "all"] {
+            let b = bed(what)
+            b.bench.clip = true
+            let l = live(mut b)
+            b.wishes = []
+            send(mut l, mut b, .Key { key: .Char { ch: 'v' }, mods: ui.Mods { cmd: true } })
+            assert b.wishes == [app.bench.Wish.Paste] && b.bench.open
+            send(mut l, mut b, .Key { key: .Escape })
+            assert !b.bench.open
+            b.bench.open = true
+            send(mut l, mut b, .Key { key: .Char { ch: 'a' }, mods: ui.Mods { cmd: true, opt: true } })
+            assert !b.bench.open
+        }
+    }
+}
+
+test "the picture of a step copies its name, the bases their price, and the window moves with what is no button" {
+    provide { std.sys.Host } {
+        let b = bed("goal")
+        let l = live(mut b)
+        assert click_on(mut l, mut b, plan().child("now").child("big")) && b.wishes == [app.bench.Wish.Copy { text: "Greater Exalted Orb" }]
+        b.wishes = []
+        assert click_on(mut l, mut b, plan().child("needs").index(0).child("n0").child("tile")) && b.wishes == [app.bench.Wish.BasePrice]
+        b.wishes = []
+        assert click_on(mut l, mut b, body().child("line").child("picture")) && b.wishes == [app.bench.Wish.Picture] && b.bench.open
+        let places = [main_part().child("head").child("base"), plan().child("now").child("words"), plan().child("verdict").child("lead"), main_part().child("guide")]
+        for n in 0..places.len() {
+            let id = places[n]
+            b.moved = 0
+            let .Some(r) = l.s.scene.rect_of(id) else { assert false; return }
+            let (x, y) = (r.x + r.w * 0.4, r.y + r.h / 2.0)
+            send(mut l, mut b, .Move { x, y })
+            send(mut l, mut b, .Down { x, y })
+            turns(mut l, mut b, 1)
+            for k in 1..6u64 { send(mut l, mut b, .Move { x: x + 6.0 * k.to_f32(), y: y + 4.0 * k.to_f32() }); turns(mut l, mut b, 1) }
+            send(mut l, mut b, .Up { x: x + 30.0, y: y + 20.0 })
+            turns(mut l, mut b, 1)
+            std.test.assert_eq("dragged at place $n", b.moved > 2 && b.bench.open, true)
+        }
+    }
+}
+
+// ---------- the words at the bottom ----------
+/// What stands at the bottom.
+fn foot(l: Live) -> str {
+    let d: view ui.engine.Decl = l.s.scene.slab.v.decl
+    let root = ui.key("root")
+    for id in [root.child("tip").child("t"), root.child("tip").child("box").child("t"), root.child("hint").child("t")] {
+        let .Some(i) = d.find(id) else { continue }
+        let (at, long) = (d.text_at[i].to_u64(), d.text_len[i].to_u64())
+        return std.text.from_utf8_lossy(d.bytes.view_of()[at..at + long])
+    }
+    ""
+}
+
+fn foot_of_nothing(b: app.bench.Bench) -> str { if b.jobs[b.at].step().is_some() { "Point at a picture to read more." } else { "✕ closes this. Ctrl+Alt+A opens it again." } }
+
+/// The same words for the mouse as in Python, in every place. (cases_tips.py)
+fn compare_tips(what: str) needs { std.sys.Fs, std.test.Asserts } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let want = std.json.decode<Map<str, Vec<str>>>(std.sys.Fs.read_text("app/cases/tips.json")?)?.get_cloned(what) ?? []
+    let b = bed(what)
+    let l = live(mut b)
+    let seen: Set<str> = Set.new()
+    let y: f32 = 4.0
+    while y < b.bench.fit.tall {
+        let x: f32 = 4.0
+        while x < app.bench.WIDE {
+            send(mut l, mut b, .Move { x, y })
+            turns(mut l, mut b, 1)
+            let _ = seen.insert(foot(l))
+            x += 8.0
+        }
+        y += 8.0
+    }
+    let missing: Vec<str> = [t.clone() for t in want if !seen.contains(t)]
+    let more: Vec<str> = [t.clone() for t in seen.items_view() if !want.contains(t)]
+    std.test.assert_eq("$what, only in Python: ${std.text.join(missing, "\n  ")}", missing.len(), 0)
+    std.test.assert_eq("$what, only in Blood: ${std.text.join(more, "\n  ")}", more == [foot_of_nothing(b.bench)], true)               // the line that stands there while the mouse is on nothing
+}
+
+@timeout(ms: 120000)
+test "the same words at the bottom as in Python: one item" { provide { std.sys.Host } { for what in ["more", "missed"] { compare_tips(what)? } } }
+@timeout(ms: 120000)
+test "the same words at the bottom as in Python: failed, too dear" { provide { std.sys.Host } { for what in ["near", "tight"] { compare_tips(what)? } } }
+@timeout(ms: 120000)
+test "the same words at the bottom as in Python: several items, finished" { provide { std.sys.Host } { for what in ["several", "all", "done"] { compare_tips(what)? } } }

@@ -326,3 +326,22 @@ priv fn _fits(rgb: Picture, x: f64, y: f64, many: u64, high: u64, c: f64) -> f64
     }
     (inner - outer * 1.4) / c - off / c * 1.1 - empty.to_f64() * 0.15
 }
+
+/// Whether nothing lies in this place: only the dark of the squares, and no words of a box that covers it. The edge and
+/// the corner that the overlay's frame draws on do not count.
+pub fn eyes.spot.empty(rgb: Picture) -> bool {
+    let (w, h) = (rgb.width.to_f64(), rgb.height.to_f64())
+    let a = _brightest(rgb.part(_round(w * 0.12), _round(h * 0.12), _round(w * 0.88), _round(h * 0.88)))
+    if a.width * a.height == 0 { return false }
+    let (right, low) = (_round(a.width.to_f64() * 0.5).to_u64(), _round(a.height.to_f64() * 0.55).to_u64())
+    let (sum, bright): (u64, u64) = (0, 0)
+    for y in 0..a.height {
+        for x in 0..(if y >= low { right } else { a.width }) {
+            let v = a.data[y * a.width + x]
+            sum += v.to_u64()
+            if v > 70 { bright += 1 }
+        }
+    }
+    let n = (a.width * a.height).to_f64()
+    sum.to_f64() / n < 14.0 && bright.to_f64() / n < 0.02
+}

@@ -85,6 +85,7 @@ priv fn panel<M>(mut v: ui.View<M>, r: f64) -> ui.StyleId {
 pub fn Stash.draw<M>(p: Stash, under: [u64], k: f64, mut v: ui.View<M>) {
     let s = p.s * k
     v.stack("stash", ui.Box.fill()) { mut v =>
+        let z = p.zoom * s                                  // the letters on the slots, and the boxes around them
         // every size of letters needs a style of its own, and there are only a few
         let styles: Vec<(f64, bool, ui.StyleId)> = []
         let dark = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x080709u32, 0.804)), radius: (3.0 * s).to_f32() })
@@ -96,11 +97,11 @@ pub fn Stash.draw<M>(p: Stash, under: [u64], k: f64, mut v: ui.View<M>) {
                 let g = at(mut v, "miss", l.slot, x + 2.0 * s, y + 2.0 * s, w - 4.0 * s, h - 4.0 * s)
                 v.rect("f", ui.Box { h: .Fill, style: blue })
                 v.end(move g)
-                eyes.Rect { x: x + 5.0 * s, y: y + h - 25.0 * s, w: w - 10.0 * s, h: 21.0 * s }
-            } else { eyes.Rect { x: x + 3.0 * s, y: y + h - 24.0 * s, w: w - 6.0 * s, h: 21.0 * s } }
+                eyes.Rect { x: x + 5.0 * s, y: y + h - 4.0 * s - 21.0 * z, w: w - 10.0 * s, h: 21.0 * z }
+            } else { eyes.Rect { x: x + 3.0 * s, y: y + h - 3.0 * s - 21.0 * z, w: w - 6.0 * s, h: 21.0 * z } }
             if l.text.is_empty() { continue }
             // smaller letters where the number is long
-            let px = letter(19.0 * p.s)
+            let px = letter(19.0 * p.s * p.zoom)
             while px > 8.0 && v.measure_text(l.text, app.look.face((px * k).to_f32(), true, .Center)) > (box.w - 2.0 * k).to_f32() { px -= 1.0 }
             let st = match styles.find_index({ t => t.0 == px && t.1 == l.missing }) {
                 .Some(i) => styles[i].2
@@ -262,16 +263,26 @@ pub fn Core.draw<M>(c: Core, k: f64, picture: Option<ui.ImageId>, mut v: ui.View
             v.end(move g)
         }
         // the number, with a dark edge so that it can be read on the core: `ui` has no outlines, so it lies on copies of itself
-        let font = ui.Font.aligned((d * 0.46).to_f32(), ui.FACE_BOLD, .Center)
-        let edge = v.style(ui.Style { font, color: .Some(ui.Color.from_rgb(0x060608u32, 0.922)), text_trim: .Cap })
-        let ink = v.style(ui.Style { font, color: .Some(if c.full { color } else if c.tries > 0 { app.look.bright() } else { app.look.soft() }), text_trim: .Cap })
         let words = "${c.tries}"
-        let at = eyes.Rect { x: 0.1 * d, y: d * 0.669 - 0.25 * d, w: 0.8 * d, h: 0.5 * d }
-        for i in 0..12u64 {
-            let a = TURN * i.to_f64() / 12.0
-            words_at(mut v, "edge", i, eyes.Rect { x: at.x + std.f64.cos(a) * d * 0.042, y: at.y + std.f64.sin(a) * d * 0.042, w: at.w, h: at.h }, words, edge)
-        }
-        words_at(mut v, "runs", 0, at, words, ink)
+        let font = ui.Font.aligned((d * 0.46).to_f32(), ui.FACE_BOLD, .Center)
+        let small = ui.Font.aligned((d * 0.3).to_f32(), ui.FACE_BOLD, .Center)
+        let doubt = if c.sure { 0.0 } else { v.measure_text("?", small).to_f64() }
+        let ink = if c.full { color } else if c.tries > 0 { app.look.bright() } else { app.look.soft() }
+        let at = eyes.Rect { x: 0.1 * d - doubt / 2.0, y: d * 0.669 - 0.25 * d, w: 0.8 * d, h: 0.5 * d }
+        let mark = eyes.Rect { x: (v.measure_text(words, font).to_f64() - 0.3 * d) / 2.0 + 0.5 * d, y: d * 0.725 - 0.2 * d, w: 0.3 * d, h: 0.4 * d }
+        edge(mut v, "edge", at, words, font, d)                         // both edges first, so that neither lies on the other's letters
+        if !c.sure { edge(mut v, "edge?", mark, "?", small, d) }
+        words_at(mut v, "runs", 0, at, words, v.style(ui.Style { font, color: .Some(ink), text_trim: .Cap }))
+        if !c.sure { words_at(mut v, "doubt", 0, mark, "?", v.style(ui.Style { font: small, color: .Some(ink), text_trim: .Cap })) }
+    }
+}
+
+/// A text twelve times in a small circle: its dark edge.
+priv fn edge<M>(mut v: ui.View<M>, name: str, at: eyes.Rect, words: str, font: ui.Font, d: f64) {
+    let dark = v.style(ui.Style { font, color: .Some(ui.Color.from_rgb(0x060608u32, 0.922)), text_trim: .Cap })
+    for i in 0..12u64 {
+        let a = TURN * i.to_f64() / 12.0
+        words_at(mut v, name, i, eyes.Rect { x: at.x + std.f64.cos(a) * d * 0.042, y: at.y + std.f64.sin(a) * d * 0.042, w: at.w, h: at.h }, words, dark)
     }
 }
 

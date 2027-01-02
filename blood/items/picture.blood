@@ -31,6 +31,57 @@ priv fn Cleaner.clean(c: Cleaner, raw: str) -> str {
     items.re.strip(line).to_owned()
 }
 
+/// A range that stands for a number: no number before it, and a "%" or a word after it.
+priv fn span() -> items.re.Re { items.re.Re.new(r"(?<![\d%.])(?<!\d )([+-]?)[(\[]\s*(\d+(?:\.\d+)?)\s*-\s*(\d+(?:\.\d+)?)\s*[)\]](?=%|\s*[A-Za-z])", "") }
+
+/// Item databases and crafting simulators show what a modifier can be, "(110-154)% increased", instead of a number.
+/// Returns (the line with the middle of each, (low, high) of every number in it, or `.None` when it has no such range).
+pub fn unspan(line: str) -> (str, Option<Vec<Range>>) { unspan_with(span(), line) }
+
+priv fn unspan_with(r: items.re.Re, raw: str) -> (str, Option<Vec<Range>>) {
+    let line = raw.replace("—", "-").replace("–", "-").replace("−", "-")
+    let spans: Vec<Range> = []
+    let plain: str = ""
+    let from: u64 = 0
+    for m in r.all(line) {
+        let low = std.num.parse_f64(m.text(line, 2)) catch { _ => 0.0 }
+        let high = std.num.parse_f64(m.text(line, 3)) catch { _ => 0.0 }
+        spans.push(Range { low, high })
+        plain.push(line[from..m.from()])
+        plain.push(m.text(line, 1))
+        plain.push(fmt_g((low + high) / 2.0))
+        from = m.to()
+    }
+    if spans.is_empty() { return (move line, .None) }
+    plain.push(line[from..])
+    let every: Vec<Range> = []
+    let next: u64 = 0
+    for x in numbers(plain) {
+        let v = std.f64.abs(x)
+        if next < spans.len() && std.f64.abs(v - (spans[next].low + spans[next].high) / 2.0) < 0.000001 {
+            every.push(spans[next].clone())
+            next += 1
+        } else { every.push(Range { low: v, high: v }) }
+    }
+    (move plain, .Some(move every))
+}
+
+/// Whether these are the numbers a modifier can have.
+priv fn same(ranges: [Range], span: [Range]) -> bool {
+    if ranges.len != span.len { return false }
+    for i in 0..span.len {
+        let (a, b) = (std.f64.abs(ranges[i].low), std.f64.abs(ranges[i].high))
+        if std.f64.abs(std.f64.min(a, b) - span[i].low) >= 0.06 || std.f64.abs(std.f64.max(a, b) - span[i].high) >= 0.06 { return false }
+    }
+    true
+}
+
+/// The ranges of a line, or its numbers as ranges of their own.
+priv fn span_of(line: str, span: Option<Vec<Range>>) -> Vec<Range> {
+    if span is .Some(s) { return s.clone() }
+    [Range { low: std.f64.abs(v), high: std.f64.abs(v) } for v in numbers(line)]
+}
+
 /// Looks up what a picture says among the sentences a base can have.
 priv struct Reader { known: Vec<Vec<u32>>, names: Vec<str> }
 
@@ -55,8 +106,14 @@ priv fn Reader.look(r: Reader, pool: Pool, text: str) -> Option<str> {
 /// Returns (goals, how many lines looked like a modifier but were not understood).
 pub fn goals_from_lines(lines: [str], pool: Pool, implicit: [str]) -> (Vec<Goal>, u64) {
     let cleaner = Cleaner.new()
+    let ranged = span()
     let rows: Vec<str> = []
-    for l in lines { rows.push(cleaner.clean(l)) }
+    let spans: Vec<Option<Vec<Range>>> = []
+    for l in lines {
+        let (plain, span) = unspan_with(ranged, l)
+        rows.push(cleaner.clean(plain))
+        spans.push(move span)
+    }
     let own: Vec<str> = []
     for k in implicit { insert_new(mut own, k.clone()) }
     let reader = Reader.new(pool.lines.keys_view())
@@ -94,7 +151,12 @@ pub fn goals_from_lines(lines: [str], pool: Pool, implicit: [str]) -> (Vec<Goal>
             continue
         }
         let more: Vec<str> = if i + step < rows.len() { [rows[i + step].clone()] } else { [] }
-        let pick = one_of(pool, reader, sentence, numbers(line), more)
+        let whole: Vec<Range> = []                 // its ranges, if it has any
+        if step == 1 { if spans[i] is .Some(x) { whole = x.clone() } } else if spans[i].is_some() || spans[i + 1].is_some() {
+            whole = span_of(rows[i], spans[i])
+            whole.append_move(span_of(rows[i + 1], spans[i + 1]))
+        }
+        let pick = one_of(pool, reader, sentence, numbers(line), whole, more)
         if pick.place is .Some(p) {
             if pick.two { step += 1 }
             let lad = pool.ladder_at(p)
@@ -124,30 +186,40 @@ pub fn goals_from_lines(lines: [str], pool: Pool, implicit: [str]) -> (Vec<Goal>
 @derive(Copy)
 priv struct Pick { place: Option<Place>, two: bool }
 
-/// more: the line below, if there is one.
-priv fn one_of(pool: Pool, reader: Reader, sentence: str, values: Vec<f64>, more: Vec<str>) -> Pick {
+/// span: the ranges in it, none for a line with numbers; more: the line below, if there is one.
+priv fn one_of(pool: Pool, reader: Reader, sentence: str, values: Vec<f64>, span: [Range], more: Vec<str>) -> Pick {
     let single: Vec<Place> = []
     let long: Vec<Place> = []
+    let exact: Vec<Place> = []                          // with the whole range there is no doubt which one it is
     for p in places(pool, sentence) {
-        if pool.at(p).parts.len() == 1 { single.push(p) } else { long.push(p) }
+        let m = pool.at(p)
+        if m.parts.len() == 1 { single.push(p) } else { long.push(p) }
+        if span.len > 0 && m.parts.find_index({ x => key(x.text) == sentence && same(x.ranges, span) }).is_some() { exact.push(p) }
     }
     let held = single.filter { p => pool.at(p).holds(values) }
-    if held.is_empty() && !long.is_empty() && !more.is_empty() {
-        // two sentences of one modifier under each other
-        if reader.look(pool, more[0]) is .Some(below) && below != sentence {
-            let pair = long.filter { p => keys_of(pool.at(p).parts).contains(below) }
-            if !pair.is_empty() {
-                let both = values.clone()
-                both.append_copy(numbers(more[0]))
-                let fits = pair.filter { p => pool.at(p).holds(both) }
-                if fits.is_empty() { fits = move pair }
-                let best = fits[0]
-                for p in fits {
-                    if pool.at(p).level < pool.at(best).level { best = p }
-                }
-                return Pick { place: .Some(best), two: true }
-            }
+    // two sentences of one modifier under each other
+    let pair: Vec<Place> = []
+    let below: str = ""
+    if !long.is_empty() && !more.is_empty() {
+        if reader.look(pool, more[0]) is .Some(x) && x != sentence {
+            pair = long.filter { p => keys_of(pool.at(p).parts).contains(x) }
+            below = x.clone()
         }
+    }
+    let sure = pair.filter { p => exact.find_index({ x => x == p }).is_some() }
+    if !sure.is_empty() { return Pick { place: .Some(sure[0]), two: true } }
+    for p in exact { if pool.at(p).parts.len() == 1 { return Pick { place: .Some(p), two: false } } }
+    // or the second line never stands alone
+    if !pair.is_empty() && (held.is_empty() || places(pool, below).find_index({ p => pool.at(p).parts.len() == 1 }).is_none()) {
+        let both = values.clone()
+        both.append_copy(numbers(more[0]))
+        let fits = pair.filter { p => pool.at(p).holds(both) }
+        if fits.is_empty() { fits = move pair }
+        let best = fits[0]
+        for p in fits {
+            if pool.at(p).level < pool.at(best).level { best = p }
+        }
+        return Pick { place: .Some(best), two: true }
     }
     if !held.is_empty() {
         let best = held[0]

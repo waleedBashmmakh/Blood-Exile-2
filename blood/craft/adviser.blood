@@ -228,18 +228,19 @@ fn Adviser.look(mut a: Adviser, q: Question, goals: [items.Goal], click: f64, ke
 /// there, `stop` is asked now and then and true gives up (`Stopped`), and `early` gets the plan before the cheaper ways
 /// are looked for, which takes longest; clone what you keep of it.
 /// price: name -> Exalted Orbs; stamp: when these prices were loaded, 0: they are only usual ones.
+/// budget: what the player can spend, in Exalted Orbs; when it is not enough, `within` says what it is enough for.
 /// A question it cannot work out is no failure: `trouble` says so.
-pub fn Adviser.plan(mut a: Adviser, facts: items.Facts, item: items.Item, goals: [items.Goal], price: Map<str, f64>, stamp: f64, base_cost: f64, stop: () -> bool, early: Plan -> ()) -> Plan fails { Stopped } {
-    a.ask(facts, item, goals, price, stamp, base_cost, false, stop, early)?
+pub fn Adviser.plan(mut a: Adviser, facts: items.Facts, item: items.Item, goals: [items.Goal], price: Map<str, f64>, stamp: f64, base_cost: f64, stop: () -> bool, early: Plan -> (), budget: f64 = 0.0) -> Plan fails { Stopped } {
+    a.ask(facts, item, goals, price, stamp, base_cost, budget, false, stop, early)?
 }
 
 /// Only the cheapest way, without other ways and cheaper wishes (Python: `plan` with a `stop` that is always true).
 pub fn Adviser.plan_first(mut a: Adviser, facts: items.Facts, item: items.Item, goals: [items.Goal], price: Map<str, f64>, stamp: f64, base_cost: f64) -> Plan {
-    a.ask(facts, item, goals, price, stamp, base_cost, true, { => false }, { _ => () }) catch { Stopped { .. } => Plan { item: item.clone() } }
+    a.ask(facts, item, goals, price, stamp, base_cost, 0.0, true, { => false }, { _ => () }) catch { Stopped { .. } => Plan { item: item.clone() } }
 }
 
-fn Adviser.ask(mut a: Adviser, facts: items.Facts, item: items.Item, goals: [items.Goal], price: Map<str, f64>, stamp: f64, base_cost: f64, quick: bool, stop: () -> bool, early: Plan -> ()) -> Plan fails { Stopped } {
-    let p = Plan { item: item.clone(), goals: goals.to_vec(), base_cost }
+fn Adviser.ask(mut a: Adviser, facts: items.Facts, item: items.Item, goals: [items.Goal], price: Map<str, f64>, stamp: f64, base_cost: f64, budget: f64, quick: bool, stop: () -> bool, early: Plan -> ()) -> Plan fails { Stopped } {
+    let p = Plan { item: item.clone(), goals: goals.to_vec(), base_cost, budget }
     let pools: Map<str, items.Pool> = std.mem.take(mut a.pools)         // lent to the question, and put back at the end
     if !pools.contains(item.base) {
         if (try items.Pool.new(facts, item.base)) is .Ok(x) { pools.insert(item.base.clone(), move x) }
@@ -304,6 +305,18 @@ fn Adviser.fill(mut a: Adviser, q: Question, goals: [items.Goal], quick: bool, s
         a.route(q, at, goals, stop, mut p)?
         if !quick {
             early(p)            // what is on the screen does not change any more
+            if !stop() {        // what the player waits for first: whether it has failed
+                let first = a.next
+                a.aside = true                  // these questions are not asked again: nothing of them is kept
+                a.odds(q, goals, stop, early, mut p)?
+                if p.budget > 0.0 && p.total > p.budget && !stop() {
+                    early(p)
+                    a.within(q, goals, stop, early, mut p)?
+                    if !stop() { early(p) }
+                }
+                a.forget(first)
+                a.aside = false
+            }
             let clicks = std.f64.max(p.clicks, 1.0)
             for keep in [false, true] {
                 if stop() || keep && (item.rarity == "Normal" || p.own > 0.97) || !keep && clicks < 12.0 { continue }
@@ -320,6 +333,7 @@ fn Adviser.fill(mut a: Adviser, q: Question, goals: [items.Goal], quick: bool, s
                 }
             }
             if !stop() { a.cheaper(q, goals, stop, mut p)? }
+            if stop() { fail Stopped {} }           // only half of it is there: nobody may take it for the whole answer
         }
     }
     last(q, goals, mut p)
@@ -351,16 +365,13 @@ fn clicks_of(m: Maker, times: [(u64, f64)]) -> f64 {
     out
 }
 
-/// Fills in the way from a state: the steps, the branches and all it takes.
-fn Adviser.route(mut a: Adviser, q: Question, at: Look, goals: [items.Goal], stop: () -> bool, mut p: Plan) fails { Stopped, Lost } {
-    let node = at.node.to_u64()
-    let told = Told { pool: q.pool, item: q.item, there: at.there.values_view().to_vec(), flux: at.flux.values_view().to_vec() }
+/// Fills in all it takes from a state, on average.
+fn Adviser.sum_up(mut a: Adviser, q: Question, at: Look, goals: [items.Goal], stop: () -> bool, mut p: Plan) fails { Stopped, Lost } {
     let needs: Vec<(str, f64)> = []
     let alone: Option<f64> = .None          // the click of a maker whose new bases are worked out on their own
     if true {
         let m = maker_of(a.kept, at.maker)
-        p.steps = steps(a.kept, m, node, told, q, [])
-        let v = m.visits(node)
+        let v = m.visits(at.node.to_u64())
         p.bases = v.again
         p.own = v.own
         count(m, v.times, 1.0, mut needs)
@@ -380,6 +391,14 @@ fn Adviser.route(mut a: Adviser, q: Question, at: Look, goals: [items.Goal], sto
     for x in needs { total += (q.price.get_cloned(x.0) ?? 0.0) * x.1 }
     p.needs = move needs
     p.total = total + p.bases * p.base_cost
+}
+
+/// Fills in the way from a state: the steps, the branches and all it takes.
+fn Adviser.route(mut a: Adviser, q: Question, at: Look, goals: [items.Goal], stop: () -> bool, mut p: Plan) fails { Stopped, Lost } {
+    let node = at.node.to_u64()
+    let told = Told { pool: q.pool, item: q.item, there: at.there.values_view().to_vec(), flux: at.flux.values_view().to_vec() }
+    p.steps = steps(a.kept, maker_of(a.kept, at.maker), node, told, q, [])
+    a.sum_up(q, at, goals, stop, mut p)?
     // what else is good to do now
     let m = maker_of(a.kept, at.maker)
     let .Some(best) = m.best_of(node) else { return }
@@ -487,7 +506,7 @@ fn Adviser.price_of(mut a: Adviser, q: Question, goals: [items.Goal], stop: () -
         let m = maker_of(a.kept, at.maker)
         if m.trouble == "" { out = .Some(if at.node.to_u64() == m.done { 0.0 } else { m.V[at.node.to_u64()] }) }
     }
-    a.kept.retain { k => k.id <= first }
+    a.forget(first)
     out
 }
 

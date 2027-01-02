@@ -1,0 +1,248 @@
+namespace craft
+
+// Rolls real items, one modifier at a time from the whole pool, and does what the adviser says. Shares no arithmetic
+// with it: this is how its promises are checked. (Python: tests/craft_simulator.py) The program is `craft/simulator`.
+
+/// What is rolled, and what it takes.
+pub struct Bench {
+    facts: items.Facts
+    price: Map<str, f64>
+    pool: items.Pool
+    goals: Vec<items.Goal>
+    level: i64
+    /// lowest level -> all that can come then
+    rolls: Vec<(i64, Vec<items.Mod>)>
+}
+
+/// The first tiers a base can have at a level, or the best one of each kind when all are below the floor.
+fn can_come(pool: items.Pool, level: i64, floor: i64) -> Vec<items.Mod> {
+    let out: Vec<items.Mod> = []
+    for l in pool.ladders.values_view() {
+        let any = false
+        for m in l.mods { if m.level <= level && m.level >= floor { out.push(m.clone()); any = true } }
+        if !any { for m in l.mods { if m.level <= level { out.push(m.clone()); break } } }
+    }
+    out
+}
+
+/// words: the wishes as a player writes them. `NotFound`: we do not know the base.
+pub fn Bench.new(move facts: items.Facts, move price: Map<str, f64>, base: str, words: str, level: i64) -> Bench fails { NotFound } {
+    let pool = items.Pool.new(facts, base)?
+    let goals = items.wish(words, pool, level).0
+    let floors: Vec<i64> = []
+    for f in RARE_FLOORS { floors.push(f) }
+    for f in MAGIC_FLOORS { floors.push(f) }
+    for b in facts.craft.bones { floors.push(b.floor) }
+    for m in facts.craft.marks { floors.push(m.floor) }
+    let rolls: Vec<(i64, Vec<items.Mod>)> = []
+    for f in floors { if rolls.find_index({ r => r.0 == f }).is_none() { rolls.push((f, can_come(pool, level, f))) } }
+    Bench { facts: move facts, price: move price, pool: move pool, goals: move goals, level, rolls: move rolls }
+}
+
+fn white(pool: items.Pool, level: i64) -> items.Item {
+    items.Item { cls: pool.cls.clone(), rarity: "Normal", name: pool.base.clone(), base: pool.base.clone(), level }
+}
+
+/// Free places on a side.
+fn Bench.room(b: Bench, it: items.Item, side: str) -> i64 {
+    let n: i64 = if it.rarity == "Magic" { 1 } else { b.pool.most }
+    for a in it.affixes { if a.side == side { n -= 1 } }
+    n
+}
+
+/// One modifier by its weight. side "": where there is a place. more: what is offered beside it.
+fn Bench.pick(b: Bench, it: items.Item, floor: i64, side: str, more: [items.Mod], mut dice: std.rand.Rng) -> items.Mod {
+    let open: [bool; 2] = [b.room(it, "prefix") > 0, b.room(it, "suffix") > 0]
+    let fit: Vec<u64> = []
+    let all: f64 = 0.0
+    let .Some(r) = b.rolls.find_index({ r => r.0 == floor }) else { assert false; return b.rolls[0].1[0].clone() }
+    let from: [items.Mod] = b.rolls[r].1
+    for k in 0..from.len {
+        let m = from[k]
+        if if side != "" { m.side != side } else { !open[if m.side == "prefix" { 0u64 } else { 1u64 }] } { continue }
+        if !free_of(it, more, m) { continue }
+        fit.push(k)
+        all += m.weight
+    }
+    let x = dice.unit() * all
+    for k in fit {
+        x -= from[k].weight
+        if x < 0.0 { return from[k].clone() }
+    }
+    from[fit[fit.len() - 1]].clone()
+}
+
+/// No other modifier of its family is there.
+fn free_of(it: items.Item, more: [items.Mod], m: items.Mod) -> bool {
+    for a in it.affixes { if a.mod is .Some(x) { if overlap(x.family, m.family) { return false } } }
+    for x in more { if overlap(x.family, m.family) { return false } }
+    true
+}
+
+fn placed_mod(move m: items.Mod, kind: str) -> items.Affix {
+    items.Affix { text: "", side: m.side.clone(), mod: .Some(move m), kind: kind.clone(), crafted: kind == "crafted" }
+}
+
+fn Bench.add(b: Bench, mut it: items.Item, floor: i64, side: str, kind: str, mut dice: std.rand.Rng) {
+    it.affixes.push(placed_mod(b.pick(it, floor, side, [], mut dice), kind))
+}
+
+/// Takes a modifier off, one by chance or the one of the lowest level. Returns its side.
+fn drop_one(mut it: items.Item, side: str, lowest: bool, mut dice: std.rand.Rng) -> str {
+    let fit: Vec<u64> = [k for k in 0..it.affixes.len() if it.affixes[k].kind != "fractured" && (side == "" || it.affixes[k].side == side)]
+    let at = fit[dice.below(fit.len())]
+    if lowest {
+        let least: i64 = 1000
+        for k in fit { if it.affixes[k].mod is .Some(m) { if m.level < least { least = m.level; at = k } } }
+    }
+    let gone = it.affixes[at].side.clone()
+    let _ = it.affixes.try_remove(at)
+    gone
+}
+
+fn Bench.desecrate(b: Bench, mut it: items.Item, use: Use, mut dice: std.rand.Rng) {
+    let .Some(n) = b.facts.craft.bones.find_index({ x => x.name == use.items[0] }) else { assert false; return }
+    let bone = b.facts.craft.bones[n]
+    let side = use.side.clone()
+    if side == "" {
+        let free: Vec<str> = [s.clone() for s in SIDES if b.room(it, s) > 0]
+        side = if free.len() > 0 { free[dice.below(free.len())].clone() } else { drop_one(mut it, "", false, mut dice) }
+    }
+    if b.room(it, side) <= 0 { let _ = drop_one(mut it, side, false, mut dice) }
+    let lord: i64 = -1
+    for i in 0..LORDS.len { if use.items.contains(LORDS[i]) { lord = i.to_i64() } }
+    let there = matched(b.pool, it, b.goals, []).0
+    let best: Option<items.Mod> = .None
+    let got: Vec<items.Mod> = []
+    for _ in 0..(if use.items.contains("Omen of Abyssal Echoes") { 2u64 } else { 1u64 }) {
+        got = []
+        for k in 0..3u64 {
+            let deep: Vec<u64> = [i for i in 0..b.pool.abyss.len() if b.pool.abyss[i].side == side && free_of(it, got, b.pool.abyss[i])]
+            if k == 0 && lord >= 0 {
+                let his: Vec<u64> = [i for i in deep if b.pool.abyss[i].lord == lord]
+                if his.len() > 0 { deep = move his }
+            }
+            let m = if deep.len() > 0 && (k == 0 && bone.sure != 0 || dice.unit() < bone.luck) { b.pool.abyss[deep[dice.below(deep.len())]].clone() } else { b.pick(it, bone.floor, side, got, mut dice) }
+            got.push(move m)
+        }
+        for i in 0..b.goals.len() {
+            if there.contains(i) || best.is_some() { continue }
+            for m in got { if best.is_none() && b.goals[i].met_by(m, b.pool) { best = .Some(m.clone()) } }
+        }
+        if best.is_some() { break }
+    }
+    it.affixes.push(placed_mod(best ?? got[dice.below(got.len())].clone(), "desecrated"))
+}
+
+/// Forgemarks: what is in the way on the sides where something is missing becomes a new, locked modifier.
+fn Bench.reforge(b: Bench, mut it: items.Item, use: Use, at: Look, mut dice: std.rand.Rng) {
+    let .Some(n) = b.facts.craft.marks.find_index({ x => x.name == use.items[0] }) else { assert false; return }
+    let floor = b.facts.craft.marks[n].floor
+    let need: Vec<str> = [b.goals[i].side(b.pool) for i in 0..b.goals.len() if !at.there.contains(i) && !at.flux.contains(i)]
+    let bad: Vec<u64> = [k for k in 0..it.affixes.len() if need.contains(it.affixes[k].side) && at.there.values_view().find_index({ x => x == k }).is_none() && at.flux.values_view().find_index({ x => x == k }).is_none()]
+    if bad.len().to_i64() > use.count {
+        let some: Vec<u64> = []
+        for s in SIDES {
+            let left = need.count({ x => x == s })
+            for k in bad { if left > 0 && it.affixes[k].side == s { some.push(k); left -= 1 } }
+        }
+        bad = move some
+    }
+    let sides: Vec<str> = [it.affixes[k].side.clone() for k in bad]
+    let kept: Vec<items.Affix> = [it.affixes[k].clone() for k in 0..it.affixes.len() if !bad.contains(k)]
+    it.affixes = move kept
+    for s in sides { b.add(mut it, floor, s, "fractured", mut dice) }
+}
+
+/// What one finished item really cost.
+fn Bench.once(b: Bench, mut a: Adviser, mut dice: std.rand.Rng) -> f64 fails { Stopped, Lost } {
+    let it = white(b.pool, b.level)
+    let cost: f64 = 0.0
+    loop {
+        let at = a.look(Question { facts: b.facts, pool: b.pool, item: it, price: b.price, stamp: 0.0, base_cost: BASE }, b.goals, CLICK, false, { => false })?
+        let m = maker_of(a.kept, at.maker)
+        assert at.node >= 0
+        let node = at.node.to_u64()
+        if node == m.done { return cost }
+        let .Some(n) = m.use_at(node) else { assert false; return cost }
+        let use = m.uses[n]
+        cost += use.cost
+        let name = if use.items.len() > 0 { use.items[0].clone() } else { "" }
+        let rank: u64 = if name.starts_with("Greater ") { 1 } else if name.starts_with("Perfect ") { 2 } else { 0 }
+        let kind = use.kind
+        let rare = RARE_FLOORS[rank]
+        if kind == "flux" {
+            return cost
+        } else if kind == "restart" {
+            it = white(b.pool, b.level)
+            cost += BASE
+        } else if kind == "transmute" || kind == "augment" {
+            it.rarity = "Magic"
+            b.add(mut it, MAGIC_FLOORS[rank], "", "", mut dice)
+        } else if kind == "regal" {
+            it.rarity = "Rare"
+            b.add(mut it, rare, "", "", mut dice)
+        } else if kind == "alchemy" {
+            it.rarity = "Rare"
+            it.affixes = []
+            for _ in 0..4 { b.add(mut it, 0, "", "", mut dice) }
+        } else if kind == "exalt" {
+            b.add(mut it, rare, use.side, "", mut dice)
+        } else if kind == "chaos" {
+            let _ = drop_one(mut it, use.side, use.items.contains("Omen of Whittling"), mut dice)
+            b.add(mut it, rare, "", "", mut dice)
+        } else if kind == "annul" && use.items.contains("Omen of Light") {
+            it.affixes.retain { x => x.kind != "desecrated" }
+        } else if kind == "annul" {
+            let _ = drop_one(mut it, use.side, false, mut dice)
+        } else if kind == "essence" || kind == "swap" {
+            let .Some(e) = b.pool.essences.find_index({ x => x.name == name }) else { assert false; return cost }
+            let out: [items.Gift] = b.pool.essences[e].out
+            let all: f64 = 0.0
+            for g in out { all += g.p }
+            let x = dice.unit() * all
+            let got = out.len - 1
+            for k in 0..out.len { x -= out[k].p; if x < 0.0 { got = k; break } }
+            let mod = out[got].mod.clone()
+            if kind == "swap" { let _ = drop_one(mut it, if use.side != "" { use.side.clone() } else if b.room(it, mod.side) <= 0 { mod.side.clone() } else { "" }, false, mut dice) }
+            it.rarity = "Rare"
+            it.affixes.push(placed_mod(move mod, "crafted"))
+        } else if kind == "bone" {
+            b.desecrate(mut it, use, mut dice)
+        } else if kind == "fracture" {
+            let fit: Vec<u64> = [k for k in 0..it.affixes.len() if it.affixes[k].kind != "desecrated"]
+            it.affixes[fit[dice.below(fit.len())]].kind = "fractured"
+        } else if kind == "mark" {
+            b.reforge(mut it, use, at, mut dice)
+        } else { assert false }
+    }
+}
+
+/// What was promised, what it really cost on average, how sure that is, and how many items were made.
+@derive(Copy)
+pub struct Truth { pub promised: f64, pub real: f64, pub sure: f64, pub many: u64 }
+
+/// Makes items for so many seconds, at least `least` and at most `most` of them. `Lost`: there is no way.
+pub fn Bench.compare(b: Bench, seconds: f64, least: u64, most: u64, seed: u64) -> Truth fails { Stopped, Lost } {
+    let a = Adviser.new()
+    a.most = 60
+    let dice = std.rand.seeded(seed)
+    let start = white(b.pool, b.level)
+    let at = a.look(Question { facts: b.facts, pool: b.pool, item: start, price: b.price, stamp: 0.0, base_cost: BASE }, b.goals, CLICK, false, { => false })?
+    let m = maker_of(a.kept, at.maker)
+    if m.trouble != "" { fail Lost { why: m.trouble.clone() } }
+    let promised = m.V[m.zero]
+    let got: Vec<f64> = []
+    let all: f64 = 0.0
+    let begin = std.perf.now_ns()
+    while got.len() < most && (got.len() < least || (std.perf.now_ns() - begin).to_f64() < seconds * 1.0e9) {
+        let x = b.once(mut a, mut dice)?
+        got.push(x)
+        all += x
+    }
+    let n = got.len().to_f64()
+    let mean = all / n
+    let off: f64 = 0.0
+    for x in got { off += (x - mean) * (x - mean) }
+    Truth { promised, real: mean, sure: std.f64.sqrt(off / std.f64.max(n - 1.0, 1.0) / n), many: got.len() }
+}

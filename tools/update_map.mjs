@@ -1,10 +1,10 @@
 // Copies the symbols of the campaign map out of the installed game into tools/map_icons,
-// for update_map_icons.py. Reads files on disk only; the game does not have to run.
+// for `blood run pictures.main -- map`, which packs them into data/mapicons.npz. Reads files on disk only; the game does not have to run.
 //
 //   cd tools
 //   npm install --ignore-scripts pathofexile-dat
 //   node update_map.mjs "C:/Program Files (x86)/Steam/steamapps/common/Path of Exile 2"
-//   python update_map_icons.py
+//   cd ../blood && source env.sh && blood run pictures.main -- map ../tools/map_icons
 import * as fs from 'node:fs/promises'
 import { FileLoader } from 'pathofexile-dat/bundles.js'
 

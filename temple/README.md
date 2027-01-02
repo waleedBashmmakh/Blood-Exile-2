@@ -292,10 +292,10 @@ Your temple and settings stay in this browser on this device. Clearing site data
 
 ## Run locally
 
-Serve the repository directory with Python 3. There is no build step.
+Serve this folder with any web server for plain files, for example this one. There is no build step.
 
 ```sh
-python3 -m http.server 8000 --bind 127.0.0.1
+npx http-server -p 8000 -a 127.0.0.1
 ```
 
 Open [localhost:8000](http://localhost:8000/). Run the tests with a recent version of Node.js.

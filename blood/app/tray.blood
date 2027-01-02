@@ -1,0 +1,167 @@
+/// The menu of the icon by the clock: what is in it, as a list that tests can read, and what each entry means.
+namespace app.tray
+
+/// What an entry does.
+@derive(Eq, Show)
+pub enum Act {
+    Unit { at: u64 }
+    Adviser
+    Frame
+    Follow
+    UsePrices
+    Prices
+    AskPrices
+    UseSheet
+    Sheet
+    Find
+    /// the one key for the cheat sheet: 1 to 11 for F1 to F11, 0 for none
+    SheetKey { f: u64 }
+    Labels
+    Missing
+    Temple
+    Size { at: u64 }
+    Share
+    Large
+    Crystals
+    Map
+    Bonuses
+    Again
+    Planner
+    Tracker
+    Stashes
+    Track
+    League { name: str }
+    Refresh
+    Update
+    LookNow
+    Updates
+    Help
+    Quit
+}
+
+@derive(Eq, Show)
+pub enum Line {
+    Do { act: Act, words: str }
+    /// on or off
+    Tick { act: Act, words: str, on: bool }
+    /// one of several
+    One { act: Act, words: str, on: bool }
+    Rule
+    /// what follows until `End` is a menu of its own
+    Sub { words: str }
+    End
+    /// here comes what another package adds (`app.side`), with numbers of its own
+    Side
+}
+
+/// What the menu depends on besides the settings.
+pub struct State {
+    pub leagues: Vec<str> = []
+    pub version: str = ""
+    /// whether there is a place to ask for new versions
+    pub repository: bool = false
+    /// the number of a newer version that was found; whether it is on its way
+    pub newer: Option<str> = .None
+    pub updating: bool = false
+}
+
+pub fn lines(s: app.settings.Settings, more: State) -> Vec<Line> {
+    let out: Vec<Line> = []
+    let units = ["Divine", "Exalted", "Chaos"]
+    for i in 0..3u64 { out.push(.One { act: .Unit { at: i }, words: "Show in ${units[i]} Orbs", on: s.unit == trade.UNITS[i] }) }
+    out.push(.Rule)
+    out.push(.Do { act: .Adviser, words: "Crafting adviser\tCtrl+Alt+A" })
+    out.push(.Tick { act: .Frame, words: "Frame on the item I craft", on: s.craft_frame })
+    out.push(.Tick { act: .Follow, words: "Look at it again by itself after I click on it", on: s.craft_follow })
+    out.push(.Sub { words: "Item prices" })
+    out.push(.Tick { act: .UsePrices, words: "Show item prices (turn it off if you use another price app)", on: s.prices })
+    if s.prices {
+        out.push(.Do { act: .Prices, words: "Prices and my items\tCtrl+Alt+P" })
+        out.push(.Tick { act: .AskPrices, words: "Prices of what I copy with Ctrl+C", on: s.ask_prices })
+    }
+    out.push(.End)
+    out.push(.Sub { words: "Cheat sheet" })
+    out.push(.Tick { act: .UseSheet, words: "Use the cheat sheet", on: s.sheet })
+    if s.sheet {
+        out.push(.Do { act: .Sheet, words: "Open it\tCtrl+Alt+G" })
+        out.push(.Do { act: .Find, words: "Search it\tCtrl+Alt+F" })
+        out.push(.Sub { words: "One key for it" })
+        out.push(.One { act: .SheetKey { f: 0 }, words: "None", on: s.sheet_key.is_none() })
+        for f in 1..12u64 { out.push(.One { act: .SheetKey { f }, words: "F$f", on: s.sheet_key == .Some("F$f") }) }
+        out.push(.End)
+    }
+    out.push(.End)
+    out.push(.Rule)
+    out.push(.Tick { act: .Labels, words: "Worth on the slots\tCtrl+Alt+H", on: s.labels })
+    out.push(.Tick { act: .Missing, words: "Mark items I don't own", on: s.missing })
+    out.push(.Tick { act: .Temple, words: "Temple proposals", on: s.temple })
+    out.push(.Sub { words: "Size of the windows" })
+    let now = app.sizes.common(s)
+    for i in 0..4u64 { out.push(.One { act: .Size { at: i }, words: app.sizes.NAMED[i].0.clone(), on: now == .Some(app.sizes.NAMED[i].1) }) }
+    out.push(.End)
+    out.push(.Sub { words: "Streaming" })
+    out.push(.Tick { act: .Share, words: "Show the overlay to my viewers", on: s.share })
+    out.push(.Tick { act: .Large, words: "Larger letters", on: s.large })
+    out.push(.End)
+    out.push(.Tick { act: .Crystals, words: "Temple tries in the ring by the minimap", on: s.show_crystals })
+    out.push(.Tick { act: .Map, words: "Missing bonuses on the campaign map", on: s.map })
+    out.push(.Do { act: .Bonuses, words: "What am I missing\tCtrl+Alt+M" })
+    out.push(.Do { act: .Again, words: "Read the temple again\tCtrl+Alt+R" })
+    out.push(.Do { act: .Planner, words: "Temple planner\tCtrl+Alt+T" })
+    out.push(.Do { act: .Tracker, words: "Stash tracker\tCtrl+Alt+S" })
+    out.push(.Tick { act: .Stashes, words: "Worth of all tabs beside the stash", on: s.overall })
+    out.push(.Tick { act: .Track, words: "Keep stash history", on: s.track })
+    out.push(.Rule)
+    out.push(.Side)
+    out.push(.Sub { words: "League" })
+    if more.leagues.is_empty() { out.push(.One { act: .League { name: s.league.clone() }, words: if s.league.is_empty() { "Loading…" } else { s.league.clone() }, on: !s.league.is_empty() }) }
+    for n in more.leagues { out.push(.One { act: .League { name: n.clone() }, words: n.clone(), on: n == s.league }) }
+    out.push(.End)
+    out.push(.Do { act: .Refresh, words: "Refresh prices" })
+    out.push(.Rule)
+    if more.repository {
+        match more.newer {
+            .Some(v) => out.push(.Do { act: .Update, words: if more.updating { "Updating…" } else { "Update to $v and restart" } })
+            .None => out.push(.Do { act: .LookNow, words: "Look for updates now (this is ${more.version})" })
+        }
+        out.push(.Tick { act: .Updates, words: "Look for updates once a day", on: s.updates })
+        out.push(.Rule)
+    }
+    out.push(.Do { act: .Help, words: "How to use it" })
+    out.push(.Do { act: .Quit, words: "Quit" })
+    out
+}
+
+/// The numbers Windows gives back. An entry keeps its number for as long as the program runs, for a menu that is open
+/// stays as it was while the list behind it may change.
+pub struct Numbers { priv acts: Vec<Act> = [] }
+
+pub fn Numbers.new() -> Numbers { Numbers {} }
+
+pub fn Numbers.of(mut n: Numbers, act: Act) -> u32 {
+    for i in 0..n.acts.len() { if n.acts[i] == act { return i.to_u32() + 1 } }
+    n.acts.push(act.clone())
+    n.acts.len().to_u32()
+}
+
+pub fn Numbers.act(n: Numbers, id: u32) -> Option<Act> { if id == 0 || id.to_u64() > n.acts.len() { .None } else { .Some(n.acts[id.to_u64() - 1].clone()) } }
+
+/// The menu as `win` opens it.
+pub fn Numbers.menu(mut n: Numbers, all: [Line], side: app.side.Live) -> win.Menu {
+    let m = win.Menu.new()
+    for l in all {
+        match l {
+            .Do { act, words } => m.add(n.of(act), words)
+            .Tick { act, words, on } => m.tick(n.of(act), words, on)
+            .One { act, words, on } => m.choice(n.of(act), words, on)
+            .Rule => m.line()
+            .Sub { words } => m.open(words)
+            .End => m.close()
+            .Side => if side.has_menu() {
+                side.menu(mut m)
+                m.line()
+            }
+        }
+    }
+    m
+}

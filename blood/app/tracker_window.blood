@@ -25,8 +25,8 @@ const RANGES: [str; 4] = ["Session", "24 hours", "7 days", "All"]
     Clear, Really, Never
     /// the mouse over the chart, in points from its left side
     Point { x: Option<f32> }
-    /// the window is dragged: the main program moves it
-    Drag { phase: app.Phase }
+    /// the bar beside a list is pulled to this part of its height, `.None`: let go
+    Bar { list: u64, at: Option<f32> }
 }
 
 /// What the main program has to do for it.
@@ -54,6 +54,11 @@ pub struct Window {
     /// the question is asked
     pub asks: bool = false
     pub point: Option<f32> = .None
+    /// the three lists (tracker_bars.blood), the bar that is held and where on it, and where it was pulled to
+    pub reach: Vec<Reach> = [Reach {}, Reach {}, Reach {}]
+    pub held: Option<u64> = .None
+    pub grab: f32 = 0.0
+    pub to: Option<(u64, f32)> = .None
     // what it says
     pub league: str = ""
     pub unit: str = "divine"
@@ -81,7 +86,7 @@ pub fn ago(then: f64, now: f64) -> str {
 
 pub fn Window.on(mut w: Window, move m: Msg) -> Wish {
     match move m {
-        .Close => { w.open = false; w.asks = false; .Nothing }
+        .Close => { w.open = false; w.asks = false; w.held = .None; .Nothing }
         .Unit { unit } => .Unit { unit }
         .Range { at } => { w.range = at; w.point = .None; .Again }
         .List { changed } => { w.changed = changed; .Nothing }
@@ -90,7 +95,7 @@ pub fn Window.on(mut w: Window, move m: Msg) -> Wish {
         .Really => { w.asks = false; .Clear }
         .Never => { w.asks = false; .Nothing }
         .Point { x } => { w.point = x; .Nothing }
-        .Drag { phase: _ } => .Nothing
+        .Bar { list, at } => { w.pull(list, at); .Nothing }
     }
 }
 
@@ -226,16 +231,11 @@ priv const GAP: f32 = 12.0
 /// say: turns what was clicked into a message of the program.
 pub fn Window.draw<M>(w: Window, say: fn(Msg) -> M, mut v: ui.View<M>) {
     let size = v.vp()
-    let root = app.look.window(mut v)
+    let root = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x0c0c0eu32, 1.0)) })
     v.col("root", ui.Box { h: .Fill, style: root }) { mut v =>
-        v.row("head", ui.Box { h: .Fixed(40.0), align: .Center, pad: ui.Insets { left: PAD, right: 8.0 } }) { mut v =>
-            app.look.say_wide(mut v, "title", "Stash tracker", 15.0, app.look.text(), true)
-            app.look.mark(mut v, "close", "✕", 15.0, 32.0, app.look.soft(), say(.Close))
-        }
-        app.look.rule(mut v, "under")
         // the chart takes three parts of what is left, the lists four
         let wide = size.w - 2.0 * PAD
-        let free = size.h - 41.0 - 28.0 - 56.0 - 30.0 - (if w.left.is_empty() { 18.0f32 } else { 50.0 }) - 4.0 * GAP
+        let free = size.h - 28.0 - 56.0 - 30.0 - (if w.left.is_empty() { 18.0f32 } else { 50.0 }) - 4.0 * GAP
         let tall = (std.num.max<f32>(300.0, free) * 3.0 / 7.0).floor()
         v.col("body", ui.Box { h: .Fill, pad: ui.Insets.xy(PAD, 14.0), gap: GAP }) { mut v =>
             v.row("top", ui.Box { h: .Fixed(56.0), gap: 26.0 }) { mut v =>
@@ -266,14 +266,14 @@ pub fn Window.draw<M>(w: Window, say: fn(Msg) -> M, mut v: ui.View<M>) {
             v.on_input_masked(ui.InputMask.of(.Move).with(.Leave)) { move ev => match ev.kind { .Move => .Send(say(.Point { x: .Some(ev.x) })), .Leave => .Send(say(.Point { x: .None })), _ => .Pass } }
             v.row("low", ui.Box { h: .Fill, gap: GAP }) { mut v =>
                 let first = ((wide - GAP) * 0.4).floor()
-                list(mut v, "tabs", first, ["Tab", "Worth", "Last seen"], [0.0, 80.0, 100.0], w.tabs)
+                w.list(mut v, TABS, "tabs", first, ["Tab", "Worth", "Last seen"], [0.0, 80.0, 100.0], w.tabs, say)
                 v.col("right", ui.Box { h: .Fill, gap: 8.0 }) { mut v =>
                     v.row("which", ui.Box { gap: 6.0 }) { mut v =>
                         app.look.chip(mut v, "all", "All items", if w.changed { .Plain } else { .Lit }, 14.0, say(.List { changed: false }))
                         app.look.chip(mut v, "changed", "Changed this session", if w.changed { .Lit } else { .Plain }, 14.0, say(.List { changed: true }))
                     }
-                    if w.changed { list(mut v, "items", wide - GAP - first, ["Item", "Amount", "Worth"], [0.0, 80.0, 90.0], w.items) }
-                    else { list(mut v, "every", wide - GAP - first, ["Item", "Amount", "Worth", "Tab"], [0.0, 68.0, 78.0, 130.0], w.all) }
+                    if w.changed { w.list(mut v, CHANGED, "items", wide - GAP - first, ["Item", "Amount", "Worth"], [0.0, 80.0, 90.0], w.items, say) }
+                    else { w.list(mut v, EVERY, "every", wide - GAP - first, ["Item", "Amount", "Worth", "Tab"], [0.0, 68.0, 78.0, 130.0], w.all, say) }
                 }
             }
             v.col("note", ui.Box { }) { mut v =>
@@ -282,7 +282,6 @@ pub fn Window.draw<M>(w: Window, say: fn(Msg) -> M, mut v: ui.View<M>) {
             }
         }
     }
-    v.on_drag { e => .Some(say(.Drag { phase: app.phase(e.kind) })) }
 }
 
 /// A number that matters, with its name above it.
@@ -296,11 +295,13 @@ priv fn big<M>(mut v: ui.View<M>, key: str, title: str, words: str, ink: ui.Colo
     }
 }
 
-/// A list with a head. wides: how wide each column is, 0: what is left over.
-priv fn list<M>(mut v: ui.View<M>, key: str, wide: f32, heads: [str], wides: [f32], rows: [Vec<Cell>]) {
+/// A list with a head. n: its number for the bar; wides: how wide each column is, 0: what is left over.
+priv fn Window.list<M>(w: Window, mut v: ui.View<M>, n: u64, key: str, wide: f32, heads: [str], wides: [f32], rows: [Vec<Cell>], say: fn(Msg) -> M) {
     let box = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x111114u32, 1.0)), border: .Some(app.look.tile_edge()), border_w: 1.0, radius: 6.0, clip_children: true })
     let top = v.style(ui.Style { bg: .Some(app.look.tile()) })
-    let rest = wide - 2.0
+    let reach = w.reach[n]
+    let long = reach.most > 0.0
+    let rest = wide - 2.0 - if long { BAR } else { 0.0 }
     for x in wides { rest -= x }
     let font = app.look.face(14.0)
     // a style for each colour, on the left and on the right
@@ -313,16 +314,19 @@ priv fn list<M>(mut v: ui.View<M>, key: str, wide: f32, heads: [str], wides: [f3
         v.row("head", ui.Box { h: .Fixed(29.0), align: .Center, style: top }) { mut v =>
             for x in 0..heads.len { one(mut v, x, heads[x], if x == 0 { rest } else { wides[x] }, styles[if x == 0 { 4 } else { 5 }], font) }
         }
-        v.scroll("rows", ui.Box { h: .Fill, pad: ui.Insets.xy(0.0, 3.0) }) { mut v =>
-            for y in 0..rows.len {
-                v.row_ix(y, ui.Box { h: .Fixed(26.0), align: .Center }) { mut v =>
-                    for x in 0..rows[y].len() {
-                        let c = rows[y][x]
-                        let n: u64 = match c.ink { .Bright => 0, .Text => 1, .Dim => 2, .Up => 3, .Down => 4 }
-                        one(mut v, x, c.text, if x == 0 { rest } else { wides[x] }, styles[n * 2 + if x == 0 { 0 } else { 1 }], font)
+        v.row("both", ui.Box { h: .Fill }) { mut v =>
+            v.scroll("rows", ui.Box { h: .Fill, pad: ui.Insets.xy(0.0, 3.0) }) { mut v =>
+                for y in 0..rows.len {
+                    v.row_ix(y, ui.Box { h: .Fixed(26.0), align: .Center }) { mut v =>
+                        for x in 0..rows[y].len() {
+                            let c = rows[y][x]
+                            let n: u64 = match c.ink { .Bright => 0, .Text => 1, .Dim => 2, .Up => 3, .Down => 4 }
+                            one(mut v, x, c.text, if x == 0 { rest } else { wides[x] }, styles[n * 2 + if x == 0 { 0 } else { 1 }], font)
+                        }
                     }
                 }
             }
+            if long { bar(mut v, n, reach, w.held == .Some(n), say) }
         }
     }
 }

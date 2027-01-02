@@ -117,6 +117,13 @@ pub fn wheel_goes_to_mouse() -> bool needs { Os } {
 /// The window at this place, 0 if there is none.
 pub fn window_at(x: i64, y: i64) -> u64 needs { Os } { Os.window_at(move Point { x: x.to_i32(), y: y.to_i32() }) }
 
+/// The button at the side of the mouse that goes back in a browser.
+pub const BACK: i32 = 5
+pub const LEFT: i32 = 1
+
+/// Whether this key or button went down since this was asked the last time.
+pub fn tapped(key: i32) -> bool needs { Os } { Os.key_state(key) & 1 != 0 }
+
 /// Whether a window belongs to this program.
 pub fn is_ours(hwnd: u64) -> bool needs { Os } {
     let pid: u32 = 0
@@ -147,5 +154,23 @@ pub fn our_windows(class: str) -> Vec<u64> needs { Os } {
     out
 }
 
+/// Our window with this title, 0 if it is not there. One with a frame of Windows goes before the ones without.
+pub fn window_named(title: str) -> u64 needs { Os, Desktop } {
+    let best: u64 = 0
+    for h in our_windows("BloodUiWindowClass") {
+        if Desktop.title_of(h) != title { continue }
+        if Os.window_word(h, -16) & 0x00C0_0000 == 0x00C0_0000 { return h }
+        if best == 0 { best = h }
+    }
+    best
+}
+
+/// Brings an ordinary window of ours to the front, also out of the taskbar.
+pub fn raise(hwnd: u64) -> bool needs { Os, Desktop } {
+    if hwnd == 0 { return false }
+    if Os.iconic(hwnd) != 0 { let _ = Os.show(hwnd, 9) }
+    bring_to_front(hwnd)
+}
+
 /// Gives a window the keyboard, for example back to the game. Windows allows it only to the program in front.
-pub fn bring_to_front(hwnd: u64) -> bool needs { Os } { Os.set_foreground(hwnd) != 0 }
+pub fn bring_to_front(hwnd: u64) -> bool needs { Desktop } { Desktop.front(hwnd) }

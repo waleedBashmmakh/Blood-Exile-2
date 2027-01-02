@@ -108,7 +108,7 @@ fn lines(b: Bed) -> Vec<str> {
     let d: view ui.engine.Decl = scene.slab.v.decl
     let root = ui.key("root")
     let out: Vec<str> = []
-    if d.find(root) is .Some(i) { out.push(told(d, i.to_u64(), [root.child("mid"), root.child("find"), root.child("foot")])) }
+    if d.find(root) is .Some(i) { out.push(told(d, i.to_u64(), [root.child("mid"), root.child("find"), root.child("low")])) }
     for i in 0..b.w.lines.len() {
         if d.find(root.child("mid").child(b.w.body()).child("line").index(i)) is .Some(n) { out.push(told(d, n.to_u64(), [])) } else { out.push("line $i is not there") }
     }
@@ -632,7 +632,7 @@ test "typing, Enter and Escape" {
 /// The words at the bottom.
 fn foot(l: Live) -> str {
     let d: view ui.engine.Decl = l.s.scene.slab.v.decl
-    match d.find(ui.key("root").child("foot")) { .Some(i) => told(d, i.to_u64(), []), .None => "" }
+    match d.find(ui.key("root").child("low").child("foot")) { .Some(i) => told(d, i.to_u64(), []), .None => "" }
 }
 
 test "the line at the bottom says what the mouse is on" {

@@ -1,0 +1,31 @@
+/// When the internet is asked.
+namespace app.asking_tests
+
+test "prices: at the start, every ten minutes while the game is in front, and when the player wants them" {
+    let q = app.asking.Asking.new()
+    assert q.prices(.None, false, 1000.0)                   // none at all: also without the game
+    assert !q.prices(.None, true, 1001.0) && !q.prices(.None, true, 1001.0, true)        // one question is on its way
+    q.busy = false
+    assert !q.prices(.None, true, 1059.0) && q.prices(.None, true, 1060.0)               // after a failure a minute passes
+    q.busy = false
+    assert !q.prices(.Some(1060.0), true, 1659.0) && !q.prices(.Some(1060.0), false, 1661.0) && q.prices(.Some(1060.0), true, 1661.0)
+    q.busy = false
+    assert q.prices(.Some(1661.0), false, 1662.0, true)
+}
+
+test "uniques: only while a window says their prices" {
+    let q = app.asking.Asking.new()
+    assert !q.the_uniques(false, "A", 1000.0) && q.the_uniques(true, "A", 1000.0) && !q.the_uniques(true, "A", 1001.0)
+    q.got_uniques("A", true, 1002.0)
+    assert !q.the_uniques(true, "A", 2801.0) && q.the_uniques(true, "A", 2803.0)
+    q.got_uniques("A", false, 2804.0)
+    assert !q.the_uniques(true, "A", 2850.0) && q.the_uniques(true, "A", 2864.0)
+    q.got_uniques("A", true, 2865.0)
+    assert q.the_uniques(true, "B", 2866.0)                 // another league
+}
+
+test "a newer version: once a day, or when the player asks" {
+    let q = app.asking.Asking.new()
+    assert !q.version(false, 1000.0) && q.version(true, 1001.0) && !q.version(true, 2000.0) && q.version(false, 2001.0, true)
+    assert !q.version(true, 88000.0) && q.version(true, 88402.0)
+}

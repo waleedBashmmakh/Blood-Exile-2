@@ -12,7 +12,8 @@ The answers are not those of crafting.py as it is, but with two things mended he
   that nobody visits yet is only guessed by repetition. It may then stop at a dear way: 40,921 instead of 19,209 Exalted
   Orbs for a club, and rolling real items agrees with the lower one. Here circles are as dear as never, and the equations
   are solved for all states.
-- between things that are equally good, the last digit of a number decided. Now the first one wins.
+- between things that are equally good, the last digit of a number decided. Now the first one wins; also among the
+  wishes that can be given up (class Steady).
 Where crafting.py as it is ends at another cost, that stands beside the answer as "plain"; it must not be the lower one.
 """
 import json
@@ -40,10 +41,12 @@ PRICES = json.loads((ROOT / "tests" / "craft_prices.json").read_text(encoding="u
 LIFE, MANA, FIRE, COLD, LIGHTNING, CHAOS = "+# to maximum Life", "+# to maximum Mana", "+#% to Fire Resistance", "+#% to Cold Resistance", "+#% to Lightning Resistance", "+#% to Chaos Resistance"
 ACC, INT, DEX, STR, RARITY, REGEN = "+# to Accuracy Rating", "+# to Intelligence", "+# to Dexterity", "+# to Strength", "#% increased Rarity of Items found", "#% increased Mana Regeneration Rate"
 SPEED, PHYS, FLAT, ATTACK = "#% increased Movement Speed", "#% increased Physical Damage", "Adds # to # Physical Damage", "#% increased Attack Speed"
+MELEE, PER_KILL, CLUB = "+# to Level of all Melee Skills", "Gain # Mana per enemy killed", "flat phys t1, +4 melee skills, attack speed t5"
 D, FR, CR = "desecrated", "fractured", "crafted"
 
 # group -> [(base, item level, rarity, [(sentence, tier, kind)], wishes, more)]
-# more: stamp, base_cost, locked, unidentified, quality, prices (usual or none), waiting (a kind that has to be finished first)
+# more: stamp, base_cost, locked, unidentified, quality, prices (usual or none), waiting (a kind that has to be finished first),
+# budget (as a part of what the whole costs)
 ASKED = {
     "rings": [
         ("Sapphire Ring", 82, "Normal", [], "life t3, fire res t3, cold res t3", {}),
@@ -69,7 +72,10 @@ ASKED = {
         ("Sapphire Ring", 82, "Rare", [(MANA, 9, "")], "blood", {}),
         ("Sapphire Ring", 82, "Rare", [("abyss s", 0, D), (LIFE, 1, ""), (COLD, 6, ""), (ACC, 5, ""), (MANA, 9, "")], "abyss s, life t1, chaos res t1, rarity t1", {}),
         ("Emerald Ring", 75, "Rare", [("abyss p", 0, D), (LIFE, 4, ""), (FIRE, 5, "")], "life t4, fire res t4, dex t4", {}),
-        ("Emerald Ring", 80, "Rare", [(FIRE, 3, ""), (COLD, 3, "")], "2 res t3, life t3", {}),
+        ("Emerald Ring", 80, "Rare", [(FIRE, 3, ""), (COLD, 3, "")], "2 res t3, life t3", {"budget": .5}),
+        ("Sapphire Ring", 81, "Rare", [(LIFE, 1, ""), (FIRE, 2, ""), (INT, 8, "")], "life t1, fire res t2, chaos res t3, mana t4", {"budget": .3}),
+        ("Sapphire Ring", 82, "Normal", [], "life t2, fire res t2, cold res t2", {"budget": .2}),
+        ("Sapphire Ring", 82, "Normal", [], "life t2, 2 res t2", {"budget": .01}),
     ],
     "amulets": [
         ("Crimson Amulet", 74, "Normal", [], "life t1, +3 minion levels", {}),
@@ -98,6 +104,10 @@ ASKED = {
         ("Wooden Club", 82, "Rare", [(PHYS, 6, ""), (ATTACK, 2, "")], "% phys t2, attack speed t2", {}),
         ("Wooden Club", 82, "Rare", [(PHYS, 2, ""), (FLAT, 7, D), (ATTACK, 5, "")], "% phys t2, flat phys t4, attack speed t3", {}),
         ("Wooden Club", 40, "Magic", [(PHYS, 7, "")], "% phys t7, flat phys t6", {}),
+        ("Akoyan Club", 82, "Rare", [(FLAT, 1, ""), (MELEE, 1, "")], CLUB, {"base_cost": 400.0}),
+        ("Akoyan Club", 82, "Rare", [(MELEE, 1, ""), (ACC, 8, ""), (PER_KILL, 7, "")], CLUB, {"base_cost": 400.0}),
+        ("Akoyan Club", 82, "Rare", [(ACC, 8, ""), (PER_KILL, 7, "")], CLUB, {"base_cost": 400.0}),
+        ("Akoyan Club", 82, "Normal", [], CLUB, {"base_cost": 100.0, "budget": .3}),
     ],
     "states": [            # what stops the way, or ends it
         ("Sapphire Ring", 81, "Rare", [(LIFE, 1, "")], "life", {"locked": "Corrupted"}),
@@ -132,7 +142,7 @@ def find(pool, name, tier):
 
 
 def given(row):
-    """(item, wishes, stamp, price of a base, prices) of one row above."""
+    """(item, wishes, stamp, price of a base, prices, budget) of one row above."""
     base, level, rarity, mods, words, more = row
     pool, dice, it = itemtext.Pool(FACTS, base), random.Random(1), white(base, level, rarity)
     it.affixes = [affix(pool, find(pool, n, t), k, dice) for n, t, k in mods]
@@ -145,7 +155,7 @@ def given(row):
             lad = next(l for l in pool.ladders.values() if not l.mods and l.special[0].source == w.split()[0] and (w == "blood" and PRICES.get(l.special[0].vial) or l.side[0] == w[-1]))
             goals, words = [itemtext.Goal((lad.key,))], words[len(w):].lstrip(", ")
     goals += itemtext.wish(words, pool, level)[0] if words else []
-    return it, goals, more.get("stamp", 0), more.get("base_cost", crafting.BASE), more.get("prices", "")
+    return it, goals, more.get("stamp", 0), more.get("base_cost", crafting.BASE), more.get("prices", ""), more.get("budget", 0)
 
 
 def lucky(seed, classes=None):
@@ -189,7 +199,7 @@ def lucky(seed, classes=None):
         goals.append(itemtext.Goal((lad.key,), min(len(lad.mods), low + dice.choice((0, 1, 2, 3))), 0, ""))
         taken |= frozenset().union(*(m.family for m in lad.mods + lad.special))
         sides[lad.side] += 1
-    return it, goals, dice.choice((0, 7)), dice.choice((5.0, 5.0, 60.0)), ""
+    return it, goals, dice.choice((0, 7)), dice.choice((5.0, 5.0, 60.0)), "", dice.choice((0, .6, .25, .05))
 
 
 class Mended(crafting.Maker):
@@ -223,9 +233,26 @@ class Mended(crafting.Maker):
 
     def solve(self, *args, **more):
         super().solve(*args, **more)
-        size = 10.0 ** (9 - np.floor(np.log10(np.maximum(self.V, 1e-9))))       # ten digits: more are noise
-        self.V = np.round(self.V * size) / size
+        self.V = round_10(self.V)
         return self
+
+
+    def visits(self, start):
+        times, again, own = super().visits(start)
+        return times, again, float(round_10(own))
+
+
+def round_10(x):
+    size = 10.0 ** (9 - np.floor(np.log10(np.maximum(x, 1e-9))))       # ten digits: more are noise
+    return np.round(x * size) / size
+
+
+class Steady(crafting.Adviser):
+    """crafting.Adviser where of equals the first one is given up, not one by chance."""
+
+    def _sum_up(self, p, *args):
+        super()._sum_up(p, *args)
+        p.total = float(round_10(p.total))
 
 
 PLAIN = crafting.Maker
@@ -254,6 +281,15 @@ class Store:
             "missed": [self.step(s) for s in p.missed], "ways": [[self.word(n), self.way(q)] for n, q in p.ways], "notes": [self.word(n) for n in p.notes],
             "cheaper": [[self.word(w), number(c), [wish(g) for g in less]] for w, c, less in p.cheaper]}
 
+    def verdict(self, p):
+        """Whether the item has failed, and what the budget is enough for. Wishes are [place in the list, tier]."""
+        at = lambda goals: [[next(i for i, o in enumerate(p.goals) if o is g or o.keys == g.keys), g.tier] for g in goals]
+        out, o = {"says": [self.word(crafting.verdict(p)[0]), crafting.verdict(p)[1]], "looked": p.looked, "within": [[number(c), at(goals), self.word(differs)] for c, goals, differs in p.within]}, p.odds
+        if o:
+            out["odds"] = [self.word(o.state), *map(number, (o.own, o.now, o.full, o.half, o.share)), [self.word(n) for n in o.without],
+                           [number(o.near[0]), number(o.near[1]), [self.word(n) for n in o.near[2]], at(o.near[3])] if o.near else [], [[self.word(r.name), number(r.lose), number(r.after), r.final] for r in o.risks]]
+        return out
+
 
 def wish(g):
     return [list(g.keys), g.tier, g.least, g.text]
@@ -268,11 +304,14 @@ def price_of(which):
 
 
 def ask(question, maker):
-    it, goals, stamp, base_cost, which = question
-    early, t = [], time.perf_counter()
+    it, goals, stamp, base_cost, which, part = question
+    early, t, budget = [], time.perf_counter(), 0
     crafting.Maker = maker
+    adviser = (Steady if maker is Mended else crafting.Adviser)(FACTS)
     try:
-        p = crafting.Adviser(FACTS).plan(it, goals, price_of(which).get, stamp, base_cost, lambda: False, lambda q: early.append([number(q.total), len(q.ways)]))
+        if part:
+            budget = number(adviser.plan(it, goals, price_of(which).get, stamp, base_cost, lambda: True).total * part)
+        p = adviser.plan(it, goals, price_of(which).get, stamp, base_cost, lambda: False, lambda q: early.append([number(q.total), len(q.ways), int(q.odds is not None), len(q.within)]), budget)
     except AssertionError:                      # what craft_worker.py makes of it
         p = crafting.Plan(it, goals, base_cost=base_cost, trouble="I could not work this one out. Try other wishes, or copy the item again.", notes=["The odds of a step do not add up."])
     return p, early, time.perf_counter() - t
@@ -286,14 +325,14 @@ def answer(what):
 def write(path, asked):
     store, rows = Store(), []
     with ProcessPoolExecutor(3) as several:
-        for (it, goals, stamp, base_cost, which), (p, early, seconds), (plain, _, before) in several.map(answer, asked):
+        for (it, goals, stamp, base_cost, which, _), (p, early, seconds), (plain, _, before) in several.map(answer, asked):
             row = {"cls": it.cls, "rarity": it.rarity, "base": it.base, "level": it.level, "locked": it.locked, "unidentified": it.unidentified, "quality": it.quality,
                    "affixes": [[a.text, a.side, -1 if a.mod is None else a.mod.id, "" if a.mod is None else a.mod.source, a.values, a.kind, a.crafted] for a in it.affixes],
-                   "goals": [wish(g) for g in goals], "stamp": stamp, "ask_cost": base_cost, "prices": which, "early": early, "plan": store.way(p)}
+                   "goals": [wish(g) for g in goals], "stamp": stamp, "ask_cost": base_cost, "prices": which, "early": early, "budget": p.budget, "plan": store.way(p), **store.verdict(p)}
             mine, its = (q.total + crafting.CLICK * q.clicks for q in (p, plain))           # what is made as small as possible
             row["plain"] = [number(its)] if abs(its - mine) > .001 * mine else []
             rows.append(row)
-            print(f"{seconds:6.2f} s, plain {before:6.2f} s  {it.base} {it.rarity} {it.level}  {len(goals)} wishes  {p.total:.0f} ex  {[n for n, _ in p.ways]}  {p.trouble[:60]}  {row['plain'] or ''}", flush=True)
+            print(f"{seconds:6.2f} s, plain {before:6.2f} s  {it.base} {it.rarity} {it.level}  {len(goals)} wishes  {p.total:.0f} ex  {[n for n, _ in p.ways]}  {p.trouble[:60]}  {crafting.verdict(p)[0]}  {len(p.within)} within  {row['plain'] or ''}", flush=True)
     path.write_text(json.dumps({"cases": rows, "steps": list(store.steps), "words": list(store.words)}, ensure_ascii=False, separators=(",", ":")), encoding="utf-8", newline="\n")
     print(path.name, len(rows), "questions,", path.stat().st_size // 1000, "KB")
 

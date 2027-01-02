@@ -333,7 +333,7 @@ test "a search finds the thing itself first, and nothing got lost" {
         for f in [("divine orb", "Divine Orb"), ("whittling", "Omen of Whittling"), ("culling strike", "Culling Strike"), ("breachlord sac", "Breachlord Sac")] { std.test.assert_eq(f.0, s.search(f.0)[0].title.clone(), f.1.clone()) }
         for words in ["aberration", "triskelion makoru", "twisted empyrean", "easiest pinnacle"] { assert s.search(words).any { r => r.title == "The Aberration" } }
         // what was written by hand for the sheet before this one is still found, with all its words
-        for line in std.sys.Fs.read_text("../tests/sheet_entries.txt")?.lines() { if s.search(line, [], 1).is_empty() { std.test.assert_eq("found", "", line.clone()) } }
+        for line in std.sys.Fs.read_text("fixtures/sheet_entries.txt")?.lines() { if s.search(line, [], 1).is_empty() { std.test.assert_eq("found", "", line.clone()) } }
         for id in s.order { if s.page(id) is .Some(p) && p.group != "-" { assert s.search(p.title, [], 400).any { r => r.go == id } } }
     }
 }

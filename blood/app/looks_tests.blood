@@ -1,0 +1,152 @@
+/// What the main loop does with what was seen of the game, against overlay.py (cases_looks.py), without window and game.
+namespace app
+
+@derive(std.Json) struct CrystalStep { what: str, now: i64, args: Vec<i64>, code: Option<str>, kept: Vec<i64>, sure: i64, beacons: Vec<i64> }
+@derive(std.Json) struct HiddenCase { rect: Vec<i64>, mouse: Vec<i64>, boxes: Vec<Vec<i64>>, hidden: bool }
+@derive(std.Json) struct AsideStep { front: bool, seen: bool, change: str, keys: str, shown: Vec<i64> }
+@derive(std.Json) struct LooksCases { crystals: Vec<CrystalStep>, hidden: Vec<HiddenCase>, aside: Vec<Vec<AsideStep>> }
+
+priv fn looks_cases() -> LooksCases needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } { std.json.decode<LooksCases>(std.sys.Fs.read_text("app/cases/looks.json")?)? }
+priv fn looks_app() -> App needs { std.sys.Fs } fails { std.sys.IoError, book.Unreadable } {
+    App.new(app.shop.Shop { shelf: trade.Shelf { path: "", rows: [] }, now: 0.0 }, app.settings.Settings { league: "Test" }, book.Sheet.new("../data", Map.new())?)
+}
+priv fn digit(on: bool) -> i64 { if on { 1 } else { 0 } }
+
+test "the crystals through a long play: read, won, another character, other areas" {
+    provide { std.sys.Host } {
+        let h = app.hud.Hud.new()
+        h.rect = .Some(win.Rect { x: 0, y: 0, w: 1920, h: 1080 })
+        let code: Option<str> = .None
+        let had = false
+        let all = looks_cases()?.crystals
+        for i in 0..all.len() {
+            let s = all[i]
+            match s.what {
+                "read" => h.on_crystals(eyes.Stock { crystals: s.args[0].to_u64(), limit: s.args[1].to_u64(), paid: match s.args[2] { -1 => .None, 0 => .Some(false), _ => .Some(true) } }, s.now.to_f64())
+                "won" => { let _ = h.on_crystal_won() }
+                "go" => {
+                    code = s.code.clone()
+                    let _ = h.on_place(code, s.args[0])
+                    h.draw_crystals()
+                }
+                "login" => { h.login = s.now; h.draw_crystals() }
+                _ => { h.choice.show_crystals = !h.choice.show_crystals; h.draw_crystals() }
+            }
+            let may = match code { .Some(c) => c == "HideoutDivine" || c == "G1_town", .None => true }
+            let order = beacons_order(h, may, code, had, s.what == "go")
+            had = order ?? had
+            let c = h.choice
+            let (n, m) = c.crystals ?? (-1, -1)
+            std.test.assert_eq("step $i ${s.what}: what is kept", s.kept == [n, m, c.crystals_at, c.crystals_won, digit(c.run_paid), c.temple_seed], true)
+            if s.sure != -2 { std.test.assert_eq("step $i ${s.what}: the core", match h.core { .Some(x) => digit(x.sure), .None => -1 }, s.sure) }
+            std.test.assert_eq("step $i ${s.what}: beacons", s.beacons == [digit(had), digit(order == .Some(true))], true)
+        }
+    }
+}
+
+test "the settings keep what the core is drawn from" {
+    let h = app.hud.Hud.new()
+    h.on_crystals(eyes.Stock { crystals: 12, limit: 60, paid: .Some(true) }, 1000.4)
+    let _ = h.on_crystal_won()
+    let s = app.settings.Settings { large: true }
+    s.learn(h.choice)
+    let back = app.settings.Settings.from_json(s.to_json()).choice()
+    assert back.crystals == .Some((13, 60)) && back.crystals_at == 1000 && back.crystals_won == 1 && back.run_paid && back.large
+}
+
+test "what the log says about the crystals" {
+    assert crystals_line(true, .Some((12, 60)), .Some((14, 60))) == .Some("crystals: 12 counted, 14 at the console")
+    assert crystals_line(false, .Some((12, 60)), .Some((13, 60))) == .Some("crystals: 13, one from a beacon")
+    assert crystals_line(true, .Some((12, 60)), .Some((12, 60))) == .None && crystals_line(true, .None, .Some((12, 60))) == .None
+}
+
+test "a bag that something lies on is still open" {
+    provide { std.sys.Host } {
+        for c in looks_cases()?.hidden {
+            let windows: Vec<eyes.Rect> = [eyes.Rect { x: b[0].to_f64(), y: b[1].to_f64(), w: b[2].to_f64(), h: b[3].to_f64() } for b in c.boxes if b[4] == 1]
+            std.test.assert_eq("${c.rect} ${c.mouse} ${c.boxes}", lies_on_bag(win.Rect { x: c.rect[0], y: c.rect[1], w: c.rect[2], h: c.rect[3] }, (c.mouse[0], c.mouse[1]), windows), c.hidden)
+        }
+        let a = looks_app()?
+        let (far, near) = ((10i64, 10i64), (1700i64, 750i64))
+        assert !mind_bag(mut a, near)                       // the game was never there
+        a.rect = .Some(win.Rect { x: 0, y: 0, w: 1920, h: 1080 })
+        assert !mind_bag(mut a, near) && !a.hud.bag         // the mouse alone opens no bag
+        a.looks.bag = true
+        assert mind_bag(mut a, far) && a.hud.bag
+        a.looks.bag = false
+        assert !mind_bag(mut a, near) && a.hud.bag          // the game's box about an item lies on it
+        a.cost.open = true
+        a.put(.Cost, 1500.0, 500.0)
+        assert !mind_bag(mut a, far) && a.hud.bag           // and now our prices
+        a.looks.away.cost = true
+        assert mind_bag(mut a, far) && !a.hud.bag
+    }
+}
+
+// ---------- what steps aside ----------
+priv fn three(name: str) -> Three { Three { sheet: name == "sheet", cost: name == "cost", bench: name == "bench" } }
+
+test "windows step aside for what covers the game, and come back" {
+    provide { std.sys.Host } {
+        let plays = looks_cases()?.aside
+        for p in 0..plays.len() {
+            let l = Looks {}
+            let open = Three {}
+            for i in 0..plays[p].len() {
+                let s = plays[p][i]
+                match s.change { "sheet" => open.sheet = !open.sheet, "cost" => open.cost = !open.cost, "bench" => open.bench = !open.bench, _ => () }
+                let _ = l.step(open, s.front, !s.front && !s.seen, three(s.keys))
+                let shown: Vec<i64> = [digit(open.sheet && !l.away.sheet), digit(open.cost && !l.away.cost), digit(open.bench && !l.away.bench)]
+                std.test.assert_eq("play $p, step $i: $shown", shown == s.shown, true)
+            }
+        }
+        // prices that were opened without the game stay as well; in Python they went when something else was clicked
+        let l = Looks {}
+        assert !l.step(Three { cost: true }, false, true, Three {}) && !l.away.cost
+    }
+}
+
+test "the windows themselves: the tracker stays, the others come back with what was typed, and the icon opens and never closes unseen" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let a = looks_app()?
+        a.rect = .Some(win.Rect { x: 0, y: 0, w: 1920, h: 1080 })
+        a.track.open = true
+        a.cost.open = true
+        a.cost.list = true
+        a.cost.find = "chaos"
+        let (_, _) = (a.sheet.show(false, a.shop), a.bench.on(.Several))
+        a.bench.open = true
+        let r = ui.app.Runner.open_headless<Win, Msg>(.Scale1x)
+        r.set_quit_policy(.Explicit)
+        let turns: u64 = 0
+        let all = [Win.Sheet, .Cost, .Bench]
+        let (icons, pics) = (app.icons.Icons {}, app.icons.Shown {})
+        icons.drawn.insert("x", image.png_encode(image.Image { w: 2, h: 2, pixels: [255u8 for _ in 0..16u64] })?)
+        while r.next(mut a, shell, draw, update) {
+            app.icons.give(mut r, .Cost, ["x"], icons, mut pics)        // the pictures go and come with the window
+            if turns == 3 || turns == 16 { assert pics.get("x").is_some() }
+            if turns == 8 { assert pics.have.is_empty() }
+            let _ = a.looks.step(Three { sheet: a.sheet.open, cost: a.cost.open, bench: a.bench.open }, turns < 4, turns >= 4 && turns < 12, Three {})
+            a.aside = turns >= 4 && turns < 12
+            match turns {
+                3 => { assert all.all { w => r.is_open(w) } && r.is_open(.Tracker) }
+                8 => {
+                    assert !(all.any { w => r.is_open(w) }) && r.is_open(.Tracker)
+                    assert a.cost.open && a.sheet.open && a.bench.open && a.cost.find == "chaos"
+                    for what in ["sheet", "adviser", "labels"] { asked_for(mut a, what) }
+                    assert !a.sheet.open && !a.bench.open && a.cost.open && a.looks.away == Three { cost: true }
+                    a.bench.open = true                     // and now the icon's menu opens it
+                }
+                11 => { assert r.is_open(.Bench) && !r.is_open(.Cost) && !r.is_open(.Sheet) }
+                16 => { assert r.is_open(.Bench) && r.is_open(.Cost) && a.cost.find == "chaos"; r.request_quit() }
+                _ => ()
+            }
+            turns += 1
+            assert turns < 30
+            r.invalidate_all()
+            r.wake_now()
+        }
+        r.close()
+        assert turns > 16
+    }
+}

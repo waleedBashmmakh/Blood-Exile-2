@@ -1,5 +1,4 @@
-/// What the player chose. Kept in a folder of its own while the Python version is still in use: that one's settings are
-/// taken over at the first start and never written.
+/// What the player chose. What the Python version knew is taken over once (`app.takeover`) and never written there.
 namespace app.settings
 
 pub struct Settings {
@@ -19,9 +18,20 @@ pub struct Settings {
     /// whether there are prices of single items at all; without them another app has the keys
     pub prices: bool = true
     pub ask_prices: bool = true
+    /// whether viewers of a stream see the windows, and in larger letters
     pub share: bool = false
+    pub large: bool = false
+    /// "sheet", "price" or "craft" -> how large the player made the window, 1 is as usual
+    pub sizes: Map<str, f64> = Map.new()
+    /// look for a new version once a day
+    pub updates: bool = true
+    /// the start window was shown once
+    pub greeted: bool = false
     /// the crystals in stock and how many there can be; .None: never seen
     pub crystals: Option<(i64, i64)> = .None
+    /// when that was read at the console, in seconds since 1970, and how many were counted in maps since
+    pub crystals_at: i64 = 0
+    pub crystals_won: i64 = 0
     /// a temple run is paid for and waits; the seed of the last temple that was entered
     pub run_paid: bool = false
     pub temple_seed: i64 = 0
@@ -33,11 +43,25 @@ pub struct Settings {
     pub map: bool = true
     pub temple: bool = true
     pub craft_frame: bool = true
+    /// the adviser looks at the item again by itself after a click on it; what the player wants to spend, in Divine Orbs
+    pub craft_follow: bool = true
+    pub budget: f64 = 0.0
     /// character -> what the campaign map showed, {bonus: "open" or "done"}
     pub seen: Map<str, Map<str, str>> = Map.new()
     /// class of item -> its wishes, each as `items.Goal.save` writes it
     pub wishes: Map<str, Vec<str>> = Map.new()
+    /// whether all of the Python version was taken over already
+    pub taken: bool = false
+    /// what other versions and other parts keep here: key -> JSON. It survives every save.
+    pub others: Map<str, str> = Map.new()
 }
+
+/// The keys this version knows; `alt_e` was one of older versions, for a key that is gone.
+priv const KNOWN: [str; 37] = [
+    "unit", "league", "price_at", "craft_at", "sheet_at", "sheet", "sheet_key", "marks", "base_ex", "craft_several", "craft_more", "prices", "ask_prices",
+    "share", "large", "sizes", "updates", "greeted", "crystals", "crystals_at", "crystals_won", "run_paid", "temple_seed", "show_crystals", "labels", "missing",
+    "track", "overall", "map", "temple", "craft_frame", "craft_follow", "budget", "seen", "wishes", "taken", "alt_e"
+]
 
 /// The folder of this version, and the one of the Python version.
 pub fn folders() -> (str, str) needs { std.sys.Env } {
@@ -52,12 +76,15 @@ priv fn pair(v: std.json.Value, key: str) -> Option<(f64, f64)> {
 }
 
 priv fn truth(v: std.json.Value, key: str, usual: bool) -> bool { match v.get_view(key) { .Some(x) => x.as_bool() ?? usual, .None => usual } }
+priv fn number(v: std.json.Value, key: str, usual: f64) -> f64 { match v.get_view(key) { .Some(x) => x.as_f64() ?? usual, .None => usual } }
+priv fn whole(v: std.json.Value, key: str) -> i64 { match v.get_view(key) { .Some(x) => x.as_i64() ?? 0, .None => 0 } }
 priv fn word(v: std.json.Value, key: str, usual: str) -> str { match v.get_view(key) { .Some(x) => x.as_str() ?? usual.clone(), .None => usual.clone() } }
 
 pub fn Settings.from_json(text: str) -> Settings {
     let out = Settings {}
     let v = std.json.Value.parse(text) catch { std.json.Bad { .. } => return out }
     out.unit = word(v, "unit", "divine")
+    if !(trade.UNITS.any { u => u == out.unit }) { out.unit = "divine" }
     out.league = word(v, "league", "")
     out.price_at = pair(v, "price_at")
     out.craft_at = pair(v, "craft_at")
@@ -65,15 +92,21 @@ pub fn Settings.from_json(text: str) -> Settings {
     out.sheet = truth(v, "sheet", true)
     if v.get_view("sheet_key") is .Some(x) { if x.as_str() is .Some(key) { out.sheet_key = .Some(key.clone()) } }
     if v.get_view("marks") is .Some(x) { out.marks = std.json.decode<Map<str, str>>(x.encode()) catch { _ => Map.new() } }
-    out.base_ex = match v.get_view("base_ex") { .Some(x) => x.as_f64() ?? 5.0, .None => 5.0 }
+    out.base_ex = number(v, "base_ex", 5.0)
     out.craft_several = truth(v, "craft_several", false)
     out.craft_more = truth(v, "craft_more", false)
     out.prices = truth(v, "prices", true)
     out.ask_prices = truth(v, "ask_prices", true)
     out.share = truth(v, "share", false)
+    out.large = truth(v, "large", false)
+    if v.get_view("sizes") is .Some(w) && w is .Object { keys, .. } { for k in keys.view_of() { if number(w, k, 0.0) > 0.0 { out.sizes.insert(k.clone(), number(w, k, 1.0)) } } }
+    out.updates = truth(v, "updates", true)
+    out.greeted = truth(v, "greeted", false)
     out.crystals = match pair(v, "crystals") { .Some(p) => .Some((p.0.to_i64(), p.1.to_i64())), .None => .None }
+    out.crystals_at = whole(v, "crystals_at")
+    out.crystals_won = whole(v, "crystals_won")
     out.run_paid = truth(v, "run_paid", false)
-    out.temple_seed = match v.get_view("temple_seed") { .Some(x) => x.as_i64() ?? 0, .None => 0 }
+    out.temple_seed = whole(v, "temple_seed")
     out.show_crystals = truth(v, "show_crystals", true)
     out.labels = truth(v, "labels", true)
     out.missing = truth(v, "missing", true)
@@ -82,6 +115,15 @@ pub fn Settings.from_json(text: str) -> Settings {
     out.map = truth(v, "map", true)
     out.temple = truth(v, "temple", true)
     out.craft_frame = truth(v, "craft_frame", true)
+    out.craft_follow = truth(v, "craft_follow", true)
+    out.budget = number(v, "budget", 0.0)
+    out.taken = truth(v, "taken", false)
+    if v is .Object { keys, .. } {
+        for k in keys.view_of() {
+            if (KNOWN.any { n => n == k }) { continue }
+            if v.get_view(k) is .Some(x) { out.others.insert(k.clone(), x.encode()) }
+        }
+    }
     if v.get_view("seen") is .Some(w) && w is .Object { keys, .. } {
         for k in keys.view_of() { if w.get_view(k) is .Some(one) { out.seen.insert(k.clone(), std.json.decode<Map<str, str>>(one.encode()) catch { _ => Map.new() }) } }
     }
@@ -96,44 +138,53 @@ pub fn Settings.from_json(text: str) -> Settings {
 }
 
 pub fn Settings.to_json(s: Settings) -> str {
-    let at = "${place("price_at", s.price_at)}${place("craft_at", s.craft_at)}${place("sheet_at", s.sheet_at)}${match s.sheet_key { .Some(key) => "\"sheet_key\":${std.json.encode(key)},", .None => "" }}\"sheet\":${s.sheet},\"marks\":${std.json.encode(s.marks)},"
-    let wishes: Vec<str> = []
-    for k in s.wishes.keys_view() { wishes.push("${std.json.encode(k)}:[${std.text.join(s.wishes.get_cloned(k) ?? [], ",")}]") }
-    let seen: Vec<str> = []
-    for k in s.seen.keys_view() { seen.push("${std.json.encode(k)}:${std.json.encode(s.seen.get_cloned(k) ?? Map.new())}") }
-    let base = ""
-    base.push_f64_shortest(s.base_ex)
-    "{\"unit\":${std.json.encode(s.unit)},\"league\":${std.json.encode(s.league)},$at\"base_ex\":$base,\"craft_several\":${s.craft_several},\"craft_more\":${s.craft_more},\"prices\":${s.prices},\"ask_prices\":${s.ask_prices},\"share\":${s.share},${match s.crystals { .Some(c) => "\"crystals\":[${c.0},${c.1}],", .None => "" }}\"run_paid\":${s.run_paid},\"temple_seed\":${s.temple_seed},\"show_crystals\":${s.show_crystals},\"labels\":${s.labels},\"missing\":${s.missing},\"track\":${s.track},\"overall\":${s.overall},\"map\":${s.map},\"temple\":${s.temple},\"craft_frame\":${s.craft_frame},\"seen\":{${std.text.join(seen, ",")}},\"wishes\":{${std.text.join(wishes, ",")}}}"
+    let all: Vec<str> = []
+    add(mut all, "unit", std.json.encode(s.unit))
+    add(mut all, "league", std.json.encode(s.league))
+    if s.price_at is .Some(p) { add(mut all, "price_at", both(p)) }
+    if s.craft_at is .Some(p) { add(mut all, "craft_at", both(p)) }
+    if s.sheet_at is .Some(p) { add(mut all, "sheet_at", both(p)) }
+    if s.sheet_key is .Some(k) { add(mut all, "sheet_key", std.json.encode(k)) }
+    if s.crystals is .Some(c) { add(mut all, "crystals", "[${c.0},${c.1}]") }
+    add(mut all, "marks", std.json.encode(s.marks))
+    add(mut all, "base_ex", plain(s.base_ex))
+    add(mut all, "budget", plain(s.budget))
+    add(mut all, "crystals_at", "${s.crystals_at}")
+    add(mut all, "crystals_won", "${s.crystals_won}")
+    add(mut all, "temple_seed", "${s.temple_seed}")
+    let truths: [(str, bool); 20] = [
+        ("sheet", s.sheet), ("craft_several", s.craft_several), ("craft_more", s.craft_more), ("prices", s.prices), ("ask_prices", s.ask_prices), ("share", s.share)
+        ("large", s.large), ("updates", s.updates), ("greeted", s.greeted), ("run_paid", s.run_paid), ("show_crystals", s.show_crystals), ("labels", s.labels)
+        ("missing", s.missing), ("track", s.track), ("overall", s.overall), ("map", s.map), ("temple", s.temple), ("craft_frame", s.craft_frame)
+        ("craft_follow", s.craft_follow), ("taken", s.taken)
+    ]
+    for t in truths { add(mut all, t.0, "${t.1}") }
+    add(mut all, "sizes", "{${std.text.join(["${std.json.encode(k)}:${plain(s.sizes.get_cloned(k) ?? 1.0)}" for k in s.sizes.keys_view()], ",")}}")
+    add(mut all, "seen", "{${std.text.join(["${std.json.encode(k)}:${std.json.encode(s.seen.get_cloned(k) ?? Map.new())}" for k in s.seen.keys_view()], ",")}}")
+    add(mut all, "wishes", "{${std.text.join(["${std.json.encode(k)}:[${std.text.join(s.wishes.get_cloned(k) ?? [], ",")}]" for k in s.wishes.keys_view()], ",")}}")
+    for k in s.others.keys_view() { all.push("${std.json.encode(k)}:${s.others.get_cloned(k) ?? "null"}") }
+    "{${std.text.join(all, ",")}}"
 }
 
-priv fn place(key: str, at: Option<(f64, f64)>) -> str {
-    let .Some(p) = at else { return "" }
-    let (x, y) = ("", "")
-    x.push_f64_shortest(p.0)
-    y.push_f64_shortest(p.1)
-    "\"$key\":[$x,$y],"
+priv fn add(mut all: Vec<str>, key: str, json: str) { all.push("\"$key\":$json") }
+
+priv fn plain(x: f64) -> str {
+    let out = ""
+    out.push_f64_shortest(x)
+    out
 }
 
-/// Ours, or at the first start those of the Python version, with its list of items and its prices.
-pub fn load() -> Settings needs { std.sys.Env, std.sys.Fs } {
-    let (ours, old) = folders()
-    std.sys.Fs.make_dir_all(ours) catch { std.sys.IoError { .. } => () }
-    for name in ["items.json", "prices.json", "tracker.json"] {
-        if std.sys.Fs.exists("$ours/$name") ?? false { continue }
-        let bytes = std.sys.Fs.read("$old/$name") catch { std.sys.IoError { .. } => continue }
-        std.sys.Fs.write_atomic("$ours/$name", bytes) catch { std.sys.IoError { .. } => () }
-    }
-    let text = try { std.sys.Fs.read_text("$ours/settings.json")? } catch { _ => try { std.sys.Fs.read_text("$old/settings.json")? } catch { _ => return Settings {} } }
-    Settings.from_json(text)
-}
+priv fn both(p: (f64, f64)) -> str { "[${plain(p.0)},${plain(p.1)}]" }
 
 /// The part of them that what sits on the game needs, and back.
 pub fn Settings.choice(s: Settings) -> app.hud.Choice {
-    app.hud.Choice { unit: s.unit.clone(), league: s.league.clone(), labels: s.labels, missing: s.missing, track: s.track, overall: s.overall, map: s.map, temple: s.temple, show_crystals: s.show_crystals, crystals: s.crystals, run_paid: s.run_paid, temple_seed: s.temple_seed, seen: s.seen.clone() }
+    app.hud.Choice { unit: s.unit.clone(), league: s.league.clone(), labels: s.labels, missing: s.missing, track: s.track, overall: s.overall, map: s.map, temple: s.temple, show_crystals: s.show_crystals, crystals: s.crystals, crystals_at: s.crystals_at, crystals_won: s.crystals_won, run_paid: s.run_paid, temple_seed: s.temple_seed, large: s.large, seen: s.seen.clone() }
 }
 
 pub fn Settings.learn(mut s: Settings, c: app.hud.Choice) {
     s.crystals = c.crystals
+    s.crystals_at = c.crystals_at
+    s.crystals_won = c.crystals_won
     s.run_paid = c.run_paid
     s.temple_seed = c.temple_seed
     s.seen = c.seen.clone()

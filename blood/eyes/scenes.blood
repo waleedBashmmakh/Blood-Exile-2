@@ -280,6 +280,15 @@ pub fn Eyes.scene(e: Eyes, w: u64, h: u64, strokes: std.json.Value, pictures: st
                 let (mask, tw, th) = _lettering(e.glyphs.titles[i], e.glyphs.size / _real(v, 2)?, x - std.f64.floor(x))
                 _through(mut on, mask, tw, th, std.f64.floor(x).to_i64() - 1, std.f64.floor(y).to_i64() - 1, _num(v, 5)?.to_u8(), _num(v, 6)?.to_u8(), _num(v, 7)?.to_u8())
             }
+            "pale" => {             // as from a screen with HDR: less colour, less contrast, brighter
+                for i in 0..w * h {
+                    let (r, g, b) = on.picture().at(i % w, i / w)
+                    let all = (r.to_u32() + g.to_u32() + b.to_u32()) * 3
+                    on.bytes[i * 3] = (50 + (r.to_u32() * 11 + all) * 3 / 100).to_u8()
+                    on.bytes[i * 3 + 1] = (50 + (g.to_u32() * 11 + all) * 3 / 100).to_u8()
+                    on.bytes[i * 3 + 2] = (50 + (b.to_u32() * 11 + all) * 3 / 100).to_u8()
+                }
+            }
             "counter" => { _counter(mut on, e.glyphs, _word(v, 1)?, _real(v, 2)?) }
             "tab" => { _tab(mut on, e, _num(v, 1)?.to_u64(), _real(v, 2)?, _real(v, 3)?, _num(v, 4)?.to_u64()) }
             _ => { fail BadScene { what: v.encode() } }

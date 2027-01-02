@@ -165,6 +165,9 @@ def draw(w, h, strokes, on=None):
             text, px, x, y, *colour = v
             mask = lettering(reader._glyphs()[text], float(reader._glyphs()["size"]) / px, x - np.floor(x))
             through(on, mask, int(np.floor(x)) - 1, int(np.floor(y)) - 1, colour)
+        elif what == "pale":                # as from a screen with HDR: less colour, less contrast, brighter
+            a = on.astype(np.int64)
+            on = (50 + (a * 11 + a.sum(axis=2, keepdims=True) * 3) * 3 // 100).astype(np.uint8)
         elif what == "counter":
             counter(on, *v)
         elif what == "tab":
@@ -412,13 +415,14 @@ def beacons():
                 got = crystals.beacons(p.drawn[n][top:top + 2 * half, left:left + 2 * half], s)
                 sees.append([n, left, top, 2 * half, [[near(a), b, near(c, 3), near(d, 3)] for a, b, c, d in got]])
 
-    def play(h, frames, pace=.45):
-        """frames: the beacons of each look. Stores after how many looks a crystal was won."""
+    def play(h, frames, pace=.45, *over):
+        """frames: the beacons of each look. Stores after how many looks a crystal was won, and when one may come."""
         w, b, won, begun = h * 16 // 9, crystals.Beacons(), [], 100.0
-        for k, marks in enumerate(frames):
-            page = draw(w, h, map_marks(h, marks), p.drawn[ground[h]])
-            won.append(b.look(lambda x, y, a, t: page[y:y + t, x:x + a], w, h, begun + k * pace))
-        plays.append([h, ground[h], pace, [map_marks(h, m) for m in frames], won])
+        frames = [[*map_marks(h, marks), *over] for marks in frames]
+        for k, strokes in enumerate(frames):
+            page, now = draw(w, h, strokes, p.drawn[ground[h]]), begun + k * pace
+            won.append([b.look(lambda x, y, a, t: page[y:y + t, x:x + a], w, h, now), b.busy(now), b.busy(now + 3.1)])
+        plays.append([h, ground[h], pace, frames, won])
     c, m = False, True
     for h in (1080, 1440, 2160):
         for where, k in ((c, 1), (m, 1.8)):
@@ -433,7 +437,54 @@ def beacons():
     play(1080, one + one)
     play(1080, [[(c, True, 20, 0)]] * 3 + [[(m, False, 60, 0)]] * 3)
     play(1080, [both + [(c, True, 20, 0)]] * 3 + [both + [(c, False, 20, 0)]] * 3)
-    return {"scenes": p.rows, "sees": sees, "plays": plays}
+    # a slow PC and a fast player; the next one shines already; one that was passed by; a pale picture; on the large map, from far off
+    for h in (1080, 1440):
+        for at in ([(-95, 40), (-168, 90), (-170, 130)], [(-170, 60), (-170, 100), (-170, 170)]):
+            play(h, [[(c, True, 60, 10)], [(c, True, 8, 5)]] + [[(c, False, *q)] for q in at], 1.5)
+    play(1440, [[(c, True, 8, 5)]] + [[(c, False, -120, 40)]] * 2, 2.3)
+    other, edge = (c, True, 150, -60), (c, True, 170, 20)
+    play(1440, [[(c, True, 10, 0), other]] * 3 + [[(c, False, 10, 0), other]] * 3)
+    by = [[(c, True, 25, 5)], [(c, True, 60, 5)], [(c, True, 95, 10)], [(c, True, 130, 15)], [edge], [edge]]
+    play(1080, by + [[(c, False, 169, 21)]] * 4)
+    play(1080, by + [[edge, (c, False, -160, 0)], [edge, (c, False, -120, 0)]] + [[(c, False, -80, 0)]] * 3)
+    for h in (1080, 1440, 2160):
+        play(h, one, .45, ["pale"])
+    play(1440, [[(c, True, 150, 0)]] * 2 + [[(c, True, 30, 0)]] * 2)
+    play(1440, [[(m, True, 100, 0)], [(m, True, 200, 50)], [(m, False, 240, 60)], [(m, False, 240, 60)]])
+    return {"scenes": p.rows, "sees": sees, "plays": plays, "walks": walks()}
+
+
+def walks():
+    """The beacons of an area as the looks of a walk through it show them, without pictures: what is known after each look."""
+    r, out = iter(dice(61, 60000).tolist()), []
+    off = lambda n: next(r) % (2 * n + 1) - n
+    for run in range(60):
+        b, x, y, now, whole, looks = crystals.Beacons(), 0.0, 0.0, 50.0, False, []
+        there = [[off(300), off(300), next(r) % 4 > 0] for _ in range(1 + next(r) % 5)]
+        speed = (30, 60, 110)[run % 3]
+        for _ in range(40):
+            pace = (.22, .45, .45, .9, 1.5, 2.3)[next(r) % 6]
+            now = near(now + pace, 2)
+            goal = there[next(r) % len(there)] if not looks or next(r) % 6 == 0 else goal
+            far = max(1.0, float(np.hypot(goal[0] - x, goal[1] - y)))
+            step = min(speed * pace, far)
+            x, y = near(x + (goal[0] - x) / far * step, 1), near(y + (goal[1] - y) / far * step, 1)
+            if far < 40 and next(r) % 2:
+                goal[2] = False
+            whole ^= next(r) % 14 == 0
+            (k, limit), seen = (1.8, 290) if whole else (1, 170), []
+            for bx, by, full in there:
+                dx, dy = (bx - x) * k, (by - y) * k
+                if whole and max(abs(dx), abs(dy)) > limit or next(r) % 9 == 0:
+                    continue
+                dx, dy = (dx, dy) if whole else (max(-limit, min(limit, dx)), max(-limit, min(limit, dy)))
+                score = (80 + next(r) % 20) / 100
+                if score >= crystals.GOLD or not full:
+                    seen.append((score, full, near(dx + off(3) / 2, 1), near(dy + off(3) / 2, 1)))
+            won = b._follow("whole" if whole else "corner", seen, now) if seen else 0
+            looks.append([now, whole, seen, won, b.busy(now), [[a.full, a.x, a.y, a.gold, a.grey, a.missed] for a in b.seen]])
+        out.append(looks)
+    return out
 
 
 def panels():
@@ -503,6 +554,14 @@ def spots():
         for x, y, many, high in places:
             for a, b in ((0, 0), (many - 1, high - 1)):
                 ask(n, near(x + (a + .6) * c, 3), near(y + (b + .5) * c, 3), (many, high))
+    places = []
+    for n in range(len(p.rows)):
+        h, w = p.drawn[n].shape[:2]
+        s = h / 1600
+        for k in range(24):
+            x, y = (w - (962.2 - 78 * (k % 12)) * s, (873.3 + 78 * (k // 12 * 2)) * s) if n < 5 else ((23.8 + 78 * (k % 12)) * s, (186 + 156 * (k // 12)) * s)
+            box = [round(x), round(y), round(78 * s) * (1 + k % 2), round(78 * s)]
+            places.append([n, *box, spot.empty(p.drawn[n][box[1]:box[1] + box[3], box[0]:box[0] + box[2]])])
     black = p.add(1920, 1080)
     dots = p.add(1920, 1080, ["dots", 0, 0, 1920, 1080, 0, 60, 1, 0])
     ground = p.add(1920, 1080, ["rough", 8, 10, 3])
@@ -516,7 +575,8 @@ def spots():
         n = p.add(w, h, ["rough", 8, 10, 3])
         opened(n)
         ask(n, w - 60, h - 60, (1, 1))
-    return {"scenes": p.rows, "finds": finds, "bags": bags}
+    places += [[n, 1000, 700, 52, 104, spot.empty(p.drawn[n][700:804, 1000:1052])] for n in (black, dots, ground)] + [[black, 5, 5, 0, 9, spot.empty(p.drawn[black][5:14, 5:5])]]
+    return {"scenes": p.rows, "finds": finds, "bags": bags, "empty": places}
 
 
 # ---------- the campaign map ----------
@@ -657,9 +717,10 @@ def watch():
     story = [(None, 2, ""), (field, 1, ""), (moved, 2, ""), (stash1, 3, ""), (stash2, 2, "mouse"), (stash1, 3, ""), (stash3, 3, ""), (field, 3, ""), (guild, 3, ""), (moved, 1, ""), (plain, 2, ""), (field, 1, ""),
              (plain, 1, ""), (moved, 3, ""), (console1, 9, ""), (console2, 9, ""), (console3, 5, "fresh"), (console3, 8, "again"), (console3, 4, "no console"), (field, 1, "console"), (console1, 6, ""), (None, 2, ""),
              (console1, 3, ""), (act, 6, ""), (moved, 1, ""), (act2, 5, ""), (act2, 3, "no map"), (act2, 4, "map"), (world, 3, ""), (field, 1, "beacons"), (moved, 1, ""), (full, 4, ""), (grey, 4, ""),
-             (full, 3, ""), (world, 1, ""), (grey, 3, ""), (stash1, 3, "small move"), (moved, 2, ""), (None, 1, "")]
+             (full, 3, ""), (world, 1, ""), (grey, 3, ""), (stash1, 3, "small move"), (moved, 2, ""), (full, 2, ""), (act, 12, ""), (moved, 2, ""), (console1, 5, "no console"),
+             (console2, 5, ""), (None, 1, "")]
     looks = [(n, what if i == 0 else "") for n, many, what in story for i in range(many)]
-    told, now, steps = [], {"i": 0, "t": 50.0, "x": 100, "y": 40}, []
+    told, asked, now, steps = [], [], {"i": 0, "t": 50.0, "x": 100, "y": 40}, []
     watching = watcher.Watcher()
 
     def begin():
@@ -684,8 +745,9 @@ def watch():
 
         @staticmethod
         def sleep(pause):
-            steps.append([looks[now["i"]][0], looks[now["i"]][1], near(now["t"], 3), near(pause, 3), list(told)])
+            steps.append([looks[now["i"]][0], looks[now["i"]][1], near(now["t"], 3), near(pause, 3), list(told), list(asked)])
             told.clear()
+            asked.clear()
             now["t"] += max(pause, .05) + .03
             now["i"] += 1
             if now["i"] == len(looks):
@@ -698,6 +760,7 @@ def watch():
         return None if n is None else (now["x"], now["y"], w, h)
 
     def grab(x, y, a, b):
+        asked.append(f"{a}x{b}")            # each look at the screen costs the game some time
         rgb, x, y = p.drawn[looks[now["i"]][0]], x - now["x"], y - now["y"]
         return rgb[y:y + b, x:x + a].copy()
 
@@ -720,16 +783,41 @@ def watch():
         watching.vault.emit(f"box{zlib.adler32(part.tobytes())}")
     begin()
     with mock.patch.object(watcher, "time", Clock), mock.patch.object(watching, "_read_vault", vault), \
-            mock.patch.object(crystals.Beacons, "busy", lambda *_: False), \
             mock.patch.multiple(watcher.screen, game_rect=rect, grab=grab, cursor=lambda: now["cursor"]):
-        # busy: looking more often beside a beacon belongs to the way Python follows them since 1.6.0, which is not in Blood yet
         reader._nudge.clear()
+        watcher._looks.clear()
         watching._watch()
     return {"scenes": p.rows, "steps": steps}
 
 
 GROUPS = {"stash": stash, "numbers": numbers, "titles": titles, "icons": icons, "console": console, "beacons": beacons, "panels": panels,
           "spots": spots, "maps": maps, "lists": lists, "sights": sights, "watch": watch}
+
+
+def turns(w, h, page, beacons, runs):
+    """How long whole turns of the watcher take without the copying of the screen; page(x) is the picture a look at x gets.
+    Returns (milliseconds of each turn, pictures asked for in the last one)."""
+    import watcher
+    from types import SimpleNamespace
+    watching, began, ms, asked = watcher.Watcher(), [0.0], [], [0]
+    watching.beacons = beacons
+
+    def grab(x, y, a, b):
+        asked[0] += 1
+        return page(x)[y:y + b, x:x + a].copy()
+
+    def game_rect():
+        began[0], asked[0] = time.perf_counter(), 0
+        watcher._looks.clear()
+        return 0, 0, w, h
+
+    def sleep(_):
+        ms.append((time.perf_counter() - began[0]) * 1000)
+        watching.running = len(ms) < runs
+    clock = SimpleNamespace(perf_counter=time.perf_counter, monotonic=time.monotonic, sleep=sleep)
+    with mock.patch.object(watcher.screen, "grab", grab), mock.patch.object(watcher.screen, "game_rect", game_rect), mock.patch.object(watcher.screen, "cursor", lambda: (0, 0)), mock.patch.object(watcher, "time", clock):
+        watching._watch()
+    return ms, asked[0]
 
 
 def times():
@@ -755,11 +843,15 @@ def times():
         clock(f"{h} no stash there", 5, lambda: StashReader().look(field, s))
         x, y, a, b = reader.title_box("stash", w, s)
         clock(f"{h} one title", 10, lambda: reader.title_score(luma(p[y:y + b, x:x + a]), "Stash", s))
-        for name, cx, cy, reach in (("small", w - 211.1 * s, 210 * s, 80), ("large", w / 2, 775.6 * s, 150)):
+        for name, cx, cy, reach in (("small", w - 211.1 * s, 210 * s, 196), ("large", w / 2, 775.6 * s, 150), ("large again,", w / 2, 775.6 * s, 290)):
             half = round(reach * s + crystals.ICON * s / 2)
             left, top = round(cx) - half, round(cy) - half
             part = p[top:top + 2 * half, left:left + 2 * half]
             clock(f"{h} beacons, {name} map", 20, lambda: len(crystals.beacons(part, s)))
+        wild = draw(w, h, [["rough", 8, 10, 1]])
+        for name, page in (("a turn without a beacon", lambda x: wild), ("a turn beside a beacon", lambda x: p if x > w * .7 else wild), ("a turn with a tab open", lambda x: p)):
+            ms, asked = turns(w, h, page, crystals.Beacons(), 20)
+            print(f"{h} {name}: {sorted(ms)[10]:.3f} ms, first {ms[0]:.3f} ms  {asked} pictures", flush=True)
         x, y, a, b = crystals.panel_box(w, s)
         clock(f"{h} panel", 10, lambda: crystals.panel_open(luma(p[y:y + b, x:x + a]), s))
 

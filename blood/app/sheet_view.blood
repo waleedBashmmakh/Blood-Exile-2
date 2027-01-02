@@ -32,28 +32,28 @@ priv fn mark_says(tag: str) -> str { match tag { "deadly" => "Danger", "careful"
 
 // ---------- small parts ----------
 /// One line of text in the middle of its height, cut with … where there is no room.
-priv fn line<M>(mut v: ui.View<M>, key: str, words: str, px: f32, color: ui.Color, w: ui.Sizing, h: f32, bold: bool = false, align: ui.TextAlign = .Left, hot: Option<ui.Color> = .None) {
+pub fn line<M>(mut v: ui.View<M>, key: str, words: str, px: f32, color: ui.Color, w: ui.Sizing, h: f32, bold: bool = false, align: ui.TextAlign = .Left, hot: Option<ui.Color> = .None) {
     let st = v.style(ui.Style { font: app.look.face(px, bold, align), color: .Some(color), hover_color: hot, inherit_hover: hot.is_some(), text_trim: .Cap })
     v.text_box(key, words, w, .Fixed(h), st)
 }
 
 /// Words over as many lines as they need.
-priv fn words<M>(mut v: ui.View<M>, key: str, text: str, px: f32, color: ui.Color, wide: f32) {
+pub fn words<M>(mut v: ui.View<M>, key: str, text: str, px: f32, color: ui.Color, wide: f32) {
     let st = v.style(ui.Style { font: app.look.face(px), color: .Some(color) })
     v.text_box(key, text, .Fixed(wide), .Hug, st)
 }
 
-priv fn long<M>(mut v: ui.View<M>, text: str, px: f32, bold: bool = false) -> f32 { v.measure_text(text, app.look.face(px, bold)) }
+pub fn long<M>(mut v: ui.View<M>, text: str, px: f32, bold: bool = false) -> f32 { v.measure_text(text, app.look.face(px, bold)) }
 
 /// A tip for what was drawn last: its name, and in a second line more about it.
-priv fn hint<M>(mut v: ui.View<M>, mut tip: str, words: str) -> bool {
+pub fn hint<M>(mut v: ui.View<M>, mut tip: str, words: str) -> bool {
     let on = v.is_hovered(v.last_id())
     if on && !words.is_empty() { tip = "$words" }
     on
 }
 
 /// A small sign that can be clicked; without a message it only says something.
-priv fn chip<M>(mut v: ui.View<M>, key: str, words: str, px: f32, ink: ui.Color, edge: Option<ui.Color>, wide: f32, move msg: Option<M>) {
+pub fn chip<M>(mut v: ui.View<M>, key: str, words: str, px: f32, ink: ui.Color, edge: Option<ui.Color>, wide: f32, move msg: Option<M>) {
     let border = edge ?? if ink == app.look.bright() { app.look.blood() } else { app.look.tile_edge() }
     let clicks = msg.is_some()
     let st = v.style(ui.Style {
@@ -68,7 +68,7 @@ priv fn chip<M>(mut v: ui.View<M>, key: str, words: str, px: f32, ink: ui.Color,
 }
 
 /// A letter that can be clicked, without a ground of its own.
-priv fn letter<M>(mut v: ui.View<M>, key: str, sign: str, px: f32, wide: f32, high: f32, color: ui.Color, move msg: M) {
+pub fn letter<M>(mut v: ui.View<M>, key: str, sign: str, px: f32, wide: f32, high: f32, color: ui.Color, move msg: M) {
     let st = v.style(ui.Style { font: app.look.face(px, px > 18.0, .Center), color: .Some(color), hover_color: .Some(app.look.bright()), bg: .Some(ui.Color.clear()), hover_bg: .Some(app.look.hot()), pressed_bg: .Some(app.look.pressed()), radius: 6.0, text_trim: .Cap, pad: ui.Insets.all(0.0) })
     v.button_box(key, sign, .Fixed(wide), .Fixed(high), st, move msg)
 }
@@ -78,7 +78,7 @@ priv fn ground<M>(mut v: ui.View<M>, clicks: bool) -> ui.StyleId {
 }
 
 /// A dark label on a picture.
-priv fn badge<M>(mut v: ui.View<M>, key: str, words: str, ink: ui.Color, px: f32 = 12.0) {
+pub fn badge<M>(mut v: ui.View<M>, key: str, words: str, ink: ui.Color, px: f32 = 12.0) {
     let st = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x060608u32, 0.84)), radius: 4.0 })
     let wide = long(mut v, words, px, true) + 8.0
     v.col(key, ui.Box { w: .Fixed(wide), h: .Fixed(px * 1.35), style: st }) { mut v => line(mut v, "t", words, px, ink, .Fill, px * 1.35, true, .Center) }
@@ -100,7 +100,7 @@ priv fn face<M>(mut v: ui.View<M>, key: str, what: str, size: f32, color: ui.Col
 }
 
 /// Greater and Perfect orbs have the picture of the plain one.
-priv fn rank(name: str) -> str { if !name.contains("Orb") { "" } else if name.starts_with("Greater ") { "II" } else if name.starts_with("Perfect ") { "III" } else { "" } }
+pub fn rank(name: str) -> str { if !name.contains("Orb") { "" } else if name.starts_with("Greater ") { "II" } else if name.starts_with("Perfect ") { "III" } else { "" } }
 
 // ---------- the drawn signs, each in a field from -1 to 1 ----------
 pub fn is_sign(what: str) -> bool {
@@ -223,8 +223,8 @@ priv fn strokes(mut c: ui.canvas.Ctx, kind: str, x: f32, y: f32, r: f32, color: 
 pub fn Window.draw<M>(w: Window, shop: app.shop.Shop, say: fn(Msg) -> M, mut v: ui.View<M>) {
     let k = Known { w, shop }
     let tip = ""
-    let root = app.look.window(mut v)
-    v.col("root", ui.Box { h: .Fill, style: root }) { mut v =>
+    let root = app.board.root(w.fit, mut v)
+    v.col("root", root) { mut v =>
         head(w, say, mut v, mut tip)
         finder(w, say, mut v)
         tabs(w, say, mut v)
@@ -247,7 +247,8 @@ pub fn Window.draw<M>(w: Window, shop: app.shop.Shop, say: fn(Msg) -> M, mut v: 
         v.key(.Char { ch: 'g' }, ui.Mods { cmd: true, opt: true }, say(.Close))
         v.key(.Char { ch: 'f' }, ui.Mods { cmd: true, opt: true }, say(.Type))
     }
-    v.on_drag { e => .Some(say(.Drag { phase: app.phase(e.kind) })) }
+    v.on_input_masked(ui.InputMask.of(.Wheel)) { move ev => match ev.kind { .Wheel { dy, .. } if ev.mods.cmd => .Send(say(.Size { m: .Notch { up: dy < 0.0 } })), _ => .Pass } }
+    v.on_drag { e => .Some(say(.Drag { phase: app.phase(e) })) }
 }
 
 /// Where the player is or what is shown.
@@ -384,7 +385,13 @@ priv fn bar<M>(w: Window, say: fn(Msg) -> M, mut v: ui.View<M>) {
 
 /// What the mouse points at, or how fresh all this is.
 priv fn foot<M>(w: Window, say: fn(Msg) -> M, mut v: ui.View<M>, tip: str) {
-    v.row("foot", ui.Box { h: .Fixed(FOOT - 1.0), align: .Center, gap: 8.0, pad: ui.Insets { left: 16.0, right: 14.0 } }) { mut v =>
+    v.stack("low", ui.Box { h: .Fixed(FOOT - 1.0) }) { mut v => words_at_foot(w, say, mut v, tip) }
+}
+
+priv fn words_at_foot<M>(w: Window, say: fn(Msg) -> M, mut v: ui.View<M>, tips: str) {
+    let corner = app.board.corner(w.fit, mut v, WIDE, FOOT - 1.0) { m => say(.Size { m }) }
+    let tip = if corner { "${app.board.TIP.replace(". ", ".\n")}" } else { "$tips" }
+    v.row("foot", ui.Box { h: .Fixed(FOOT - 1.0), align: .Center, gap: 8.0, pad: ui.Insets { left: 16.0, right: 30.0 } }) { mut v =>
         let help = v.is_hovered(v.scope_id().child("help"))
         let says = if help { "Keys and tips\nWhat the overlay can do, and the keys for it" } else { tip }
         let quiet = says.is_empty()
@@ -1036,6 +1043,7 @@ pub fn turn<W: std.Copy + std.Eq + std.Storable, M: std.Clone + std.Storable>(mu
     let .Some(at) = found else {
         if w.live { w.pics = Pictures {} }                  // they went with the window
         w.live = false
+        w.hold = false                                      // nobody hears that the bar is let go
         return wish
     }
     if !w.open && !w.live { return wish }
@@ -1066,7 +1074,7 @@ pub fn turn<W: std.Copy + std.Eq + std.Storable, M: std.Clone + std.Storable>(mu
             wish = .Type
         }
         let size = s.session.scene.vp()
-        let dots = if size.w > 0.0 { s.sh.pixel_size().w.to_f32() / size.w } else { 1.0 }
+        let dots = if size.w > 0.0 { s.sh.pixel_size().w.to_f32() / size.w * w.fit.rest } else { 1.0 }
         if w.give(mut s.sh, dots, icons, data) { s.session.invalidate() }
         r.restore_slot(at, move s)
     }
@@ -1098,7 +1106,10 @@ pub fn Window.settle<M>(mut w: Window, mut s: ui.Session<M>, fresh: bool) -> boo
     }
     for i in 0..w.talls.len() {                             // the real heights of what is open
         if w.talls[i].1 { continue }
-        if s.scene.rect_of(line_id(body, i)) is .Some(r) { if (r.h - w.talls[i].0).abs() > 0.5 { w.talls[i] = (r.h, false); again = true } }
+        if s.scene.rect_of(line_id(body, i)) is .Some(r) {
+            let tall = r.h / w.fit.rest                     // `ui` says where it is on the screen
+            if (tall - w.talls[i].0).abs() > 0.5 { w.talls[i] = (tall, false); again = true }
+        }
     }
     if w.scroll_to is .Some(to) {
         w.scroll_to = .None
@@ -1136,8 +1147,9 @@ priv fn Window.over<M>(w: Window, scene: ui.Scene<M>, body: ui.Id) -> Option<f32
         }
         let .Some(it) = id else { continue }
         let .Some(r) = scene.rect_of(it) else { return .None }
-        let by = std.num.min<f32>(r.y + r.h + 6.0 - (all.y + all.h), r.y - all.y - 78.0)
-        return if r.h > 60.0 && by > 0.0 { .Some(by) } else { .None }
+        let (low, high, tall) = ((r.y + r.h - all.y - all.h) / w.fit.rest, (r.y - all.y) / w.fit.rest, r.h / w.fit.rest)
+        let by = std.num.min<f32>(low + 6.0, high - 78.0)
+        return if tall > 60.0 && by > 0.0 { .Some(by) } else { .None }
     }
     .None
 }

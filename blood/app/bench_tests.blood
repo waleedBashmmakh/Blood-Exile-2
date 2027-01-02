@@ -1,0 +1,222 @@
+/// What the adviser's window keeps in mind: tests/test_craft.py, TheWindow, as far as no window is needed for it.
+namespace app.bench_tests
+
+const RING: str = "Item Class: Rings\nRarity: Rare\nDoom Loop\nSapphire Ring\n--------\nItem Level: 81\n--------\n{ Prefix Modifier \"Virile\" (Tier: 1) — Life }\n+127(120-139) to maximum Life\n{ Suffix Modifier \"of Magma\" (Tier: 2) — Elemental, Fire, Resistance }\n+38(36-40)% to Fire Resistance\n{ Suffix Modifier \"of the Pupil\" (Tier: 8) — Attribute }\n+6(5-8) to Intelligence\n"
+const COLD: str = "{ Suffix Modifier \"of the Yeti\" (Tier: 4) — Elemental, Cold, Resistance }\n+28(26-30)% to Cold Resistance\n"
+const CHAOS: str = "{ Suffix Modifier \"of Eviction\" (Tier: 4) — Chaos, Resistance }\n+17(16-19)% to Chaos Resistance\n"
+
+fn read(text: str, facts: items.Facts) -> items.Item {
+    match items.parse(text, facts) { .Some(it) => it, .None => items.Item { cls: "", rarity: "", name: "", base: "" } }
+}
+
+fn white(base: str, facts: items.Facts) -> items.Item {
+    items.Item { cls: match facts.class_of(base) { .Some(c) => c.to_owned(), .None => "" }, rarity: "Normal", name: base.clone(), base: base.clone(), level: 82 }
+}
+
+/// The player writes something and presses Enter.
+fn write(mut b: app.bench.Bench, text: str) -> app.bench.Wish {
+    let _ = b.on(.Find { text: text.clone() })
+    b.on(.Enter)
+}
+
+/// The adviser's answer to the question that is asked.
+fn think(mut b: app.bench.Bench, mut a: craft.Adviser, facts: items.Facts) {
+    let .Some((id, turn)) = b.asking else { return }
+    let .Some(j) = b.jobs.find { j => j.id == id } else { return }
+    let .Some(it) = j.item else { return }
+    let plan = a.plan_first(facts, it, j.goals, craft.usual(), 1.0, 5.0)
+    b.answer(id, turn, move plan, true)
+}
+
+/// A plan with one step, for what does not depend on the numbers.
+fn short(kind: str, orb: str) -> craft.Plan {
+    craft.Plan { item: items.Item { cls: "Rings", rarity: "Rare", name: "x", base: "y" }, steps: [craft.Step { kind: kind.clone(), title: "Use one", items: [orb.clone()], chance: 0.1 }], ways: [("Cheapest", craft.Plan { item: items.Item { cls: "Rings", rarity: "Rare", name: "x", base: "y" } })] }
+}
+
+/// The short names of wishes, without their tiers.
+fn names(goals: [items.Goal], pool: items.Pool) -> Vec<str> { [craft.tiny(g, pool).split(" T")[0].clone() for g in goals] }
+
+const GAME: win.Rect = win.Rect { x: 0, y: 0, w: 1920, h: 1080 }
+fn spot(x: f64, y: f64) -> app.frame.Spot { app.frame.Spot { game: GAME, at: eyes.Rect { x, y, w: 60.0, h: 60.0 }, look: [] } }
+
+test "sums in words" {
+    for x in [("50 div", 50.0f64), ("budget 50", 50.0), ("my budget: 1,000 divines", 1000.0), ("2k div", 2000.0), ("up to 12.5 div", 12.5), ("3800 ex", 10.0), ("1 exalted", 0.0), ("10 max", 10.0), ("max 5 d", 5.0)] {
+        std.test.assert_eq(x.0, app.bench.budget_of(x.0, 380.0) ?? -1.0, x.1)
+    }
+    for x in ["life t1", "50", "budget", "", "t1 div", "2 res t3", "1.2.3 div"] { std.test.assert_eq(x, app.bench.budget_of(x, 380.0).is_none(), true) }
+}
+
+/// test_it_follows_what_is_done_to_the_item: a click on the item with an orb, and it is copied once more by itself.
+test "it follows what is done to the item" {
+    let facts = provide { std.sys.Host } { items.load_facts("../data")? }
+    let b = app.bench.Bench { follows: true }
+    let _ = b.take(read(RING, facts), facts, [], craft.usual(), .Some(spot(400.0, 300.0)), [], true)
+    let _ = write(mut b, "life t1, fire res t2, chaos res t4")
+    let f = app.follow.Follow {}
+    let on = app.follow.under(b, (430, 330), .Some(GAME))
+    assert on == .Some(b.jobs[0].id)
+    assert app.follow.under(b, (900, 900), .Some(GAME)).is_none() && app.follow.under(b, (430, 330), .None).is_none()
+    let none: Option<u64> = .None
+    let now: u64 = 1000
+    while now < 1400 { assert !f.watch(true, on, false, false, now); now += 40 }           // nobody clicked
+    assert !f.watch(true, on, true, false, now)                                             // the button goes down, and up
+    assert !f.watch(true, on, false, false, now + 50) && !f.watch(true, on, false, false, now + 290)
+    assert f.watch(true, on, false, false, now + 310)                                       // a quarter of a second later
+    assert f.expects(now + 400) && !f.expects(now + 900)
+    assert f.news(items.Item { base: "Ruby Ring", ..read(RING, facts) }, b).is_none()       // something else lay there
+    assert f.news(read(RING, facts), b).is_none() && !f.expects(now + 400)                  // nothing had changed yet
+    assert !f.watch(true, on, false, false, now + 900) && f.watch(true, on, false, false, now + 920)
+    let later = read("$RING$CHAOS", facts)
+    assert f.news(later, b) == .Some(0)
+    now += 1000
+    while now < 6000 { assert !f.watch(true, on, false, false, now) && !f.expects(now); now += 40 }         // the news is there, nothing more is asked
+    // the mouse leaves at once: it is asked when that comes back, and not with a key held that makes another copy of it
+    assert !f.watch(true, on, true, false, now) && !f.watch(true, on, false, false, now + 40)
+    assert !f.watch(true, none, false, false, now + 400) && !f.watch(true, none, false, false, now + 9000)
+    assert !f.watch(true, on, false, true, now + 9040) && f.watch(true, on, false, false, now + 9080)
+    assert f.watch(true, on, false, false, now + 9700) && f.watch(true, on, false, false, now + 10400)
+    for k in 0..100u64 { assert !f.watch(true, on, false, false, now + 11000 + k * 40) }                    // three looks are enough
+    now += 20000
+    assert !f.watch(true, none, true, false, now) && !f.watch(true, on, false, false, now + 400)            // it went down elsewhere
+    assert !f.watch(true, on, true, false, now) && !f.watch(true, none, false, false, now + 40) && !f.watch(true, on, false, false, now + 900)          // dragged away: no click
+    assert !f.watch(true, on, true, false, now) && !f.watch(false, on, false, false, now + 40) && !f.watch(true, on, false, false, now + 900)           // switched off, or not here
+}
+
+test "what was shown stays while the last step is checked" {
+    let facts = provide { std.sys.Host } { items.load_facts("../data")? }
+    let a = craft.Adviser.new()
+    let b = app.bench.Bench { follows: true }
+    let _ = b.take(read(RING, facts), facts, [], craft.usual(), .Some(spot(400.0, 300.0)), [], true)
+    let _ = write(mut b, "life t2, fire res t3, cold res t5")
+    assert b.ask() == .Some(0)
+    think(mut b, mut a, facts)
+    std.test.assert_eq(b.now().1, b.now().1.starts_with("Use ") && b.now().1.ends_with("Then keep the mouse on it for a moment."), true)
+    assert b.jobs[0].frame.state is .Go
+    let was = b.now().1
+    let _ = b.take(read("$RING$COLD", facts), facts, [], craft.usual(), .Some(spot(400.0, 300.0)), [], true)
+    assert b.ask() == .Some(0)
+    assert b.jobs[0].stale && b.jobs[0].busy && b.jobs[0].plan.is_some() && b.jobs[0].frame.waits && b.jobs[0].frame.state is .Go
+    assert b.now().1 == "Checking what that brought …" && b.jobs[0].frame.words == "Checking …"
+    assert b.jobs[0].work.len() == 1 && b.jobs[0].work[0].came == ["+28% to Cold Resistance"]
+    think(mut b, mut a, facts)
+    assert !b.jobs[0].stale && b.now().1 != was && b.jobs[0].frame.state is .Done
+}
+
+test "an answer finds its item, or nobody" {
+    let facts = provide { std.sys.Host } { items.load_facts("../data")? }
+    let b = app.bench.Bench { several: true }
+    let take = craft.usual()
+    for base in ["Sapphire Ring", "Laced Boots", "Heavy Belt"] {
+        let _ = b.take(white(base, facts), facts, [], take)
+        let _ = write(mut b, "life t4")
+        if b.asking.is_none() { assert b.ask() == .Some(0) }                         // the first is still worked out when the others come
+    }
+    assert b.jobs.len() == 3 && b.at == 2 && b.asking == .Some((b.jobs[0].id, b.jobs[0].turn))
+    assert b.next().is_none()                                                         // one at a time
+    let (ring, boots, belt) = (b.jobs[0].id, b.jobs[1].id, b.jobs[2].id)
+    b.answer(ring, b.jobs[0].turn, short("exalt", "Exalted Orb"), false)
+    assert b.jobs[0].plan.is_some() && !b.jobs[0].whole && b.next().is_none()       // more will come for it
+    b.answer(ring, b.jobs[0].turn, short("exalt", "Exalted Orb"), true)
+    assert b.jobs[0].whole && b.next() == .Some(1)
+    // the boots are closed while they are worked out: their answer reaches nobody, and the belt is next
+    let turn = b.jobs[1].turn
+    assert b.on(.Shut { at: 1 }) == .Chosen && b.at == 1
+    b.answer(boots, turn, short("chaos", "Chaos Orb"), true)
+    assert b.jobs.len() == 2 && b.jobs[1].plan.is_none() && b.next() == .Some(1)
+    // other wishes for it meanwhile: the old answer is not shown
+    let old = b.jobs[1].turn
+    let _ = write(mut b, "fire res t4")
+    b.answer(belt, old, short("chaos", "Chaos Orb"), true)
+    assert b.jobs[1].plan.is_none() && b.chosen() == .Some(1)
+    b.answer(belt, b.jobs[1].turn, short("chaos", "Chaos Orb"), true)
+    assert b.next().is_none() && b.jobs.all { j => j.whole && !j.busy }
+    assert b.on(.Pick { at: 0 }) == .Chosen && b.chosen().is_none()                 // it is done: nothing is asked again
+    // new prices: everything once more, the open one first, and what is shown stays
+    b.reprice()
+    assert b.ask() == .Some(0) && b.jobs.all { j => j.plan.is_some() && !j.whole }
+    b.answer(ring, b.jobs[0].turn, short("exalt", "Exalted Orb"), true)
+    assert b.next() == .Some(1)
+}
+
+test "another base of the same kind" {
+    let facts = provide { std.sys.Host } { items.load_facts("../data")? }
+    let b = app.bench.Bench {}
+    let _ = b.take(white("Tattered Robe", facts), facts, [], craft.usual())
+    let _ = write(mut b, "intelligence, life, energy shield")
+    let _ = b.on(.Drop { at: 0 })
+    assert b.jobs[0].spare.len() == 1 && b.jobs[0].goals.len() == 2
+    let _ = b.take(white("Rusted Cuirass", facts), facts, [], craft.usual())
+    assert b.jobs.len() == 1 && b.jobs[0].spare.is_empty() && b.jobs[0].goals.len() == 1          // no energy shield on iron
+    // another kind has its own wishes
+    let _ = b.take(white("Laced Boots", facts), facts, [], craft.usual())
+    assert b.jobs[0].goals.is_empty()
+}
+
+test "a typing mistake keeps the plan, and an offer takes only its own word" {
+    let facts = provide { std.sys.Host } { items.load_facts("../data")? }
+    let b = app.bench.Bench {}
+    let _ = b.take(read(RING, facts), facts, [], craft.usual())
+    assert write(mut b, "life t1") == .Ask
+    assert b.ask() == .Some(0)
+    b.answer(b.jobs[0].id, b.jobs[0].turn, short("exalt", "Exalted Orb"), true)
+    assert write(mut b, "blorp") == .Nothing
+    assert b.jobs[0].plan.is_some() && b.say_bad && b.find == "blorp"
+    let _ = b.on(.Find { text: "life; mana" })
+    let _ = b.on(.Add { key: "p|# to maximum mana" })
+    assert b.find == "life" && b.jobs[0].goals.len() == 2
+    let _ = b.on(.Find { text: "fire res t2;cold res ,  chaos" })
+    let _ = b.on(.Add { key: "s|#% to chaos resistance" })
+    assert b.find == "fire res t2, cold res" && b.jobs[0].goals.len() == 3
+}
+
+test "what a place without crafting leaves, and what a budget changes" {
+    let facts = provide { std.sys.Host } { items.load_facts("../data")? }
+    let b = app.bench.Bench {}
+    let _ = b.take(read(RING, facts), facts, [], craft.usual(), .Some(spot(400.0, 300.0)), [], true)
+    let _ = write(mut b, "life t1, fire res t2")
+    assert b.ask() == .Some(0)
+    let turn = b.jobs[0].turn
+    b.jobs[0].work.push(app.bench.Work { title: "Use one", good: 1 })
+    assert b.awake() && b.jobs[0].frame.shown
+    b.rest()
+    assert !b.awake() && !b.open && b.asking.is_none() && !b.jobs[0].frame.shown
+    assert b.jobs.len() == 1 && b.jobs[0].goals.len() == 2 && b.jobs[0].work.len() == 1          // at home it knows the item again
+    b.answer(b.jobs[0].id, turn, short("exalt", "Exalted Orb"), true)
+    assert b.jobs[0].plan.is_none()                                                                 // an answer from before
+    b.open = true
+    b.ask_again()
+    assert b.ask() == .Some(0)
+    b.answer(b.jobs[0].id, b.jobs[0].turn, short("exalt", "Exalted Orb"), true)
+    assert write(mut b, "50 div") == .Spend && b.budget == 50.0 && b.find.is_empty()
+    b.ask_again()
+    assert b.jobs[0].plan.is_some() && !b.jobs[0].whole && b.jobs[0].busy                        // it stays until the new one is there
+    assert b.on(.Close) == .Closed && !b.open && b.jobs[0].frame.spot.is_none()
+}
+
+/// test_a_picture_is_captured_and_trimmed, without the reading.
+test "wishes from a picture, and all of them away and back" {
+    let facts = provide { std.sys.Host } { items.load_facts("../data")? }
+    let b = app.bench.Bench {}
+    let _ = b.take(white("Sapphire Ring", facts), facts, [], craft.usual())
+    let .Some(pool) = b.jobs[0].pool.clone() else { assert false; return }
+    let (found, lost) = items.goals_from_lines(["Doom Loop", "Sapphire Ring", "+127 to maximum Life", "+38% to Fire Resistance", "+22% to Chaos Resistance", "+6 to Intelligence", "+12 to maximum Mana"], pool, [])
+    assert found.len() == 5 && lost == 0
+    let (goals, spare) = items.main_ones(move found, pool)
+    b.wish_for(move goals, move spare)
+    assert names(b.jobs[0].goals, pool) == ["Life", "Fire Res", "Chaos Res"] && names(b.jobs[0].spare, pool) == ["Intelligence", "Mana"]
+    let _ = b.on(.Drop { at: 1 })
+    assert names(b.jobs[0].goals, pool) == ["Life", "Chaos Res"] && names(b.jobs[0].spare, pool) == ["Fire Res", "Intelligence", "Mana"]
+    let _ = b.on(.Back { at: 0 })
+    assert names(b.jobs[0].goals, pool) == ["Life", "Chaos Res", "Fire Res"] && names(b.jobs[0].spare, pool) == ["Intelligence", "Mana"]
+    let _ = b.on(.Clear)
+    assert b.jobs[0].goals.is_empty() && b.jobs[0].spare.is_empty() && !b.loading()
+}
+
+/// test_only_in_friendly_places, with the areas of the game
+test "it works in hideouts and towns, and in no map" {
+    let sheet = provide { std.sys.Host } { book.Sheet.new("../data", Map.new())? }
+    let areas: Set<str> = Set.new()
+    for n in sheet.facts.areas.keys_view() { let _ = areas.insert(n.clone()) }
+    for code in ["HideoutDivine", "G3_town", "Abyss_Hub", "IncursionHubEndgame", "SomeNewHideout"] { std.test.assert_eq(code, app.may_craft(.Some(code.clone()), sheet.facts.friendly, areas), true) }
+    for code in ["MapMausoleum", "G1_4", "Sanctum_1_Foyer_1", "MapHideoutCanal_Claimable", "SomethingNew"] { std.test.assert_eq(code, app.may_craft(.Some(code.clone()), sheet.facts.friendly, areas), false) }
+}

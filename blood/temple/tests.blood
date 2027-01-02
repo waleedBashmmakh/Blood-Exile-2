@@ -68,6 +68,7 @@ priv fn hear(mut t: Temple, script: str) -> str needs { win.Os, Web } {
 }
 
 @timeout(ms: 120000)
+@tag("pc")                                          // needs the web view that comes with Windows 11
 test "the page runs unseen, nothing gets out, and what it saved is there the next time" {
     provide { std.sys.Host } { provide { win.Windows, Web } {
         let store = std.r#test.TempDir.new()?
@@ -83,7 +84,7 @@ test "the page runs unseen, nothing gets out, and what it saved is there the nex
 
         assert hear(mut t, "fetch('https://overlay.invalid/a')") == "refused"
         assert hear(mut t, "new Promise((y, n) => { const i = new Image(); i.onload = () => y('came'); i.onerror = n; i.src = 'https://overlay.invalid/b.png' })") == "refused"
-        assert hear(mut t, "fetch('/../overlay.py').then(r => r.ok ? 'came' : 'refused')") == "refused"
+        assert hear(mut t, "fetch('/../VERSION').then(r => r.ok ? 'came' : 'refused')") == "refused"
         assert hear(mut t, "typeof RTCPeerConnection + typeof WebSocket + typeof EventSource + typeof WebTransport") == "undefinedundefinedundefinedundefined"
         assert hear(mut t, "window.open('https://overlay.invalid/c') === null") == "true"
         assert hear(mut t, "innerWidth + 'x' + innerHeight + ' ' + devicePixelRatio").contains(" 1")

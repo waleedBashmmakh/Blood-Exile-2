@@ -1,0 +1,425 @@
+/// The main loop's own functions in front of a made-up desktop: who gets the keyboard, where the one key press goes, what
+/// steps aside, and what is asked for when. Nothing is pressed or shown, and settings are kept in memory only.
+namespace app
+
+/// What is on the made-up desktop, and what was asked of it. The game is window number 7.
+struct Table {
+    front: u64 = 7
+    /// the windows from the front to the back
+    pile: Vec<win.Layer> = []
+    /// Windows gives the keyboard to whoever asks for it
+    allows: bool = true
+    /// who asked for the keyboard for whom, and how many keys were pressed
+    asked: Vec<u64> = []
+    pressed: u64 = 0
+    /// our own hidden window: it stands for all of ours
+    own: u64 = 0
+}
+
+const GAME_AT: win.Rect = win.Rect { x: 0, y: 0, w: 1920, h: 1080 }
+priv fn lies(hwnd: u64) -> win.Layer { win.Layer { hwnd, area: GAME_AT } }
+
+layer Made(table: u64): win.Desktop {
+    fn foreground() -> u64 { std.hot.with_box<Table, u64>(table) { t => t.front } }
+    fn class_of(hwnd: u64) -> str { if hwnd == 7 { win.GAME.1.clone() } else { "Other" } }
+    fn title_of(hwnd: u64) -> str { if hwnd == 7 { win.GAME.0.clone() } else { "Other" } }
+    fn client(_hwnd: u64) -> Option<win.Rect> { .Some(GAME_AT) }
+    fn stack() -> Vec<win.Layer> { std.hot.with_box<Table, Vec<win.Layer>>(table) { t => t.pile.clone() } }
+    fn pointer() -> Option<(i64, i64)> { .Some((400, 300)) }
+    fn down(_key: i32) -> bool { false }
+    fn press(keys: [win.Press]) -> u32 {
+        std.hot.with_box_mut<Table, ()>(table) { mut t => t.pressed += 1 }
+        keys.len().to_u32()
+    }
+    fn front(hwnd: u64) -> bool {
+        std.hot.with_box_mut<Table, bool>(table) { mut t =>
+            t.asked.push(hwnd)
+            if t.allows { t.front = hwnd }
+            t.allows
+        }
+    }
+    fn claim_key(hwnd: u64, _id: i32, _mods: u32, _key: u32) { std.hot.with_box_mut<Table, ()>(table) { mut t => t.own = hwnd } }
+    fn free_key(_hwnd: u64, _id: i32) {}
+    fn affinity(_hwnd: u64, _kind: u32) -> bool { true }
+    fn screen() -> u64 { 0 }
+    fn leave_screen(_dc: u64) {}
+    fn print(_hwnd: u64, _dc: u64) -> bool { false }
+}
+
+/// A PC without Steam, without the game and without its log.
+layer Bare: book.Steam { fn folder() -> Option<str> { .None } }
+
+/// The program without its window and its three helpers: what they would be asked lies in the channels.
+linear struct Bed { a: App, k: Kit, desk: win.Desk, asks: std.sync.Channel<app.work.Ask>, ways: std.sync.Channel<app.work.Task>, orders: std.sync.Channel<app.watch.Order> }
+
+priv fn bed_of(facts: items.Facts, sheet: book.Sheet) -> Bed needs { std.sys.Fs, std.sys.Clock, win.Windows } fails { win.Failed, eyes.BadData, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let table = eyes.table("../data")?
+    let desk = win.Desk.open()?
+    desk.keys.claim(true)
+    let asks = std.sync.Channel.unbounded<app.work.Ask>()
+    let ways = std.sync.Channel.unbounded<app.work.Task>()
+    let orders = std.sync.Channel.unbounded<app.watch.Order>()
+    let areas: Set<str> = Set.new()
+    for code in sheet.facts.areas.keys_view() { let _ = areas.insert(code.clone()) }
+    let k = Kit {
+        asker: trade.Asker.new(facts), facts: facts.clone(), friendly: sheet.facts.friendly.clone(), areas, icons: app.icons.Icons.open("nowhere"), asks: asks.sink(), craft: ways.sink(), look: orders.sink(), planner: app.planner.Planner.new("home", "kept", true), tasks: [], beacons: false, layouts: [], tracker: book.Tracker.new("kept/tracker.json"), table, bonuses: [], about: Map.new(), history: book.History.new(), keeper: app.hud.Keeper.new(), screen: win.Screen.open(false), zone: 0, place: book.Place.new(), folder: "kept"
+        crafted: 0, others: 0, press: 0, soon: .None, said: "\n", hush: 0, picture: 0, dropped: 0, tapped: 0, follow: app.follow.Follow {}, offered: Set.new(), asking: app.asking.Asking.new(), home: "home", newer: .None, restart: false
+    }
+    let a = App.new(app.shop.Shop { shelf: trade.Shelf { path: "", rows: [] }, now: 100000.0 }, app.settings.Settings { league: "Test" }, sheet.clone())
+    a.rect = .Some(GAME_AT)
+    Bed { a: move a, k: move k, desk: move desk, asks: move asks, ways: move ways, orders: move orders }
+}
+
+priv fn Bed.close(move b: Bed) needs { win.Windows, temple.Web } {
+    let Bed { k, desk, asks: a1, ways: a2, orders: a3, .. } = move b
+    let Kit { asks, craft, look, planner, screen, .. } = move k
+    planner.close()
+    screen.close()
+    asks.release()
+    craft.release()
+    look.release()
+    a1.close_drain({ move _x => () })
+    a2.close_drain({ move _x => () })
+    a3.close_drain({ move _x => () })
+    desk.close()
+}
+
+/// Both of what nearly every test here needs: the facts and the sheet, read once from the disk.
+priv fn read_all() -> (items.Facts, book.Sheet) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.compress.gzip.Error, book.Unreadable } { (items.load_facts("../data")?, book.Sheet.new("../data", Map.new())?) }
+priv fn set_front(t: u64, hwnd: u64, pile: Vec<win.Layer>) { std.hot.with_box_mut<Table, ()>(t) { mut x => x.front = hwnd; x.pile = pile.clone() } }
+priv fn own(t: u64) -> u64 { std.hot.with_box<Table, u64>(t) { x => x.own } }
+priv fn asked_of(t: u64) -> Vec<u64> { std.hot.with_box<Table, Vec<u64>>(t) { x => x.asked.clone() } }
+priv fn presses(t: u64) -> u64 { std.hot.with_box<Table, u64>(t) { x => x.pressed } }
+
+test "Alt+C out of one of our lines: the game gets the keyboard first, and the keys only when it came" {
+    let t = std.hot.box_new<Table>(Table {})
+    provide { std.sys.Host, win.Windows } { provide { Made(t), Bare, std.sys.Env.Empty, temple.Web } {
+        let (facts, sheet) = read_all()?
+        let b = bed_of(facts, sheet)?
+        provide { std.sys.MemFs } {
+            // the game is in front: at once
+            hit(mut b.a, mut b.k, "craft", mut b.desk)
+            assert presses(t) == 1 && b.k.press == 0 && asked_of(t).is_empty()
+            // the player types in one of our lines
+            set_front(t, own(t), [lies(own(t)), lies(7)])
+            b.a.wanted = .Some(Wanted { hwnd: own(t), at: 0, left: 4 })
+            hit(mut b.a, mut b.k, "craft", mut b.desk)
+            assert asked_of(t) == [7u64] && presses(t) == 1 && b.k.press > 0
+            assert b.a.wanted.is_none()                         // our line does not ask for the keyboard back meanwhile
+            press_late(mut b.k, b.k.press - 1)
+            assert presses(t) == 1 && b.k.press > 0             // not yet
+            press_late(mut b.k, b.k.press)
+            assert presses(t) == 2 && b.k.press == 0
+            press_late(mut b.k, ms() + 5000)
+            assert presses(t) == 2                              // once
+            // the same, but something else is in front by then: one of our windows, a browser, nothing
+            for other in [own(t), 55u64, 0] {
+                set_front(t, own(t), [lies(own(t)), lies(7)])
+                hit(mut b.a, mut b.k, "craft", mut b.desk)
+                let due = b.k.press
+                assert due > 0
+                set_front(t, other, [lies(7)])
+                press_late(mut b.k, due)
+                assert presses(t) == 2 && b.k.press == 0
+            }
+            // the game is closed, or Windows does not let it come: no key goes anywhere
+            set_front(t, own(t), [lies(own(t))])
+            hit(mut b.a, mut b.k, "craft", mut b.desk)
+            assert presses(t) == 2 && b.k.press == 0
+            std.hot.with_box_mut<Table, ()>(t) { mut x => x.allows = false }
+            set_front(t, own(t), [lies(own(t)), lies(7)])
+            hit(mut b.a, mut b.k, "craft", mut b.desk)
+            press_late(mut b.k, ms() + 5000)
+            assert presses(t) == 2
+        }
+        b.close()
+    } }
+    std.hot.box_drop<Table>(t)
+}
+
+test "a line that was clicked gets the keyboard, also when Windows refuses at first" {
+    let t = std.hot.box_new<Table>(Table { allows: false })
+    provide { std.sys.Host, win.Windows } { provide { Made(t) } {
+        let a = looks_app()?
+        let desk = win.Desk.open()?
+        desk.keys.claim(true)
+        let line = own(t)
+        give_keyboard(mut a, line, 1000)
+        mind_keyboard(mut a, 1059, false)
+        assert asked_of(t) == [line] && a.wanted.is_some()      // it gets a moment
+        for now in [1060u64, 1100, 1140, 1220, 1300, 1380, 2000] { mind_keyboard(mut a, now, false) }
+        assert asked_of(t).len() == 5 && a.wanted.is_none()     // four more times, then never again
+        // Windows gives in at the second try
+        give_keyboard(mut a, line, 3000)
+        mind_keyboard(mut a, 3060, false)
+        std.hot.with_box_mut<Table, ()>(t) { mut x => x.allows = true }
+        mind_keyboard(mut a, 3140, false)
+        assert asked_of(t).len() == 8 && std.hot.with_box<Table, u64>(t) { x => x.front } == line
+        mind_keyboard(mut a, 3220, false)
+        assert asked_of(t).len() == 8 && a.wanted.is_none()
+        // it has it at once: nothing more, also when the player goes back to the game a moment later
+        give_keyboard(mut a, line, 4000)
+        mind_keyboard(mut a, 4060, false)
+        set_front(t, 7, [lies(7)])
+        mind_keyboard(mut a, 4140, false)
+        assert asked_of(t).len() == 9 && a.wanted.is_none()
+        // the player clicked into the game meanwhile: it keeps the keyboard
+        std.hot.with_box_mut<Table, ()>(t) { mut x => x.allows = false }
+        give_keyboard(mut a, line, 5000)
+        mind_keyboard(mut a, 5010, true)
+        mind_keyboard(mut a, 5060, false)
+        assert asked_of(t).len() == 10 && a.wanted.is_none()
+        desk.close()
+    } }
+    std.hot.box_drop<Table>(t)
+}
+
+test "a window that a shortcut opens from one of our lines steps aside like one that was opened over the game" {
+    let t = std.hot.box_new<Table>(Table {})
+    provide { std.sys.Host, win.Windows } { provide { Made(t), Bare, std.sys.Env.Empty, temple.Web } {
+        let (facts, sheet) = read_all()?
+        let b = bed_of(facts, sheet)?
+        provide { std.sys.MemFs } {
+            let ours = own(t)
+            // (what is in front, the pile, whether the window goes when a browser comes over the game)
+            let all: Vec<(u64, Vec<win.Layer>, bool)> = [(ours, [win.Layer { ours: true, ..lies(ours) }, lies(7)], true), (ours, [win.Layer { ours: true, ..lies(ours) }, lies(55), lies(7)], false), (55, [lies(55), lies(7)], false)]
+            for c in all {
+                b.a.cost.open = false
+                b.a.aside = false
+                b.a.looks = Looks {}
+                set_front(t, c.0, c.1)
+                let _ = mind_aside(mut b.a, b.k, false)
+                b.a.cost.open = true
+                let _ = mind_aside(mut b.a, b.k, false)
+                assert !b.a.looks.away.cost
+                set_front(t, 55, [lies(55), lies(7)])
+                b.a.looks.apart_at = 0
+                let _ = mind_aside(mut b.a, b.k, false)
+                assert b.a.aside && b.a.looks.away.cost == c.2 && b.a.cost.open
+                set_front(t, 7, [lies(7)])
+                let _ = mind_aside(mut b.a, b.k, true)
+                assert !b.a.aside && !b.a.looks.away.cost && b.a.cost.open
+            }
+        }
+        b.close()
+    } }
+    std.hot.box_drop<Table>(t)
+}
+
+priv fn questions(mut b: Bed) -> Vec<u64> {
+    let out: Vec<u64> = []
+    while (b.ways.try_recv()) is .Ok(t) { match move t { .Way { q } => out.push(q.job), .Rest => out.push(0), .Picture { .. } => () } }
+    out
+}
+priv fn answered(mut b: Bed) needs { win.Windows, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let .Some((job, turn)) = b.a.bench.asking else { return }
+    got(mut b.a, mut b.k, .Plan { job, turn, plan: app.bench_tests.short("use", "Chaos Orb"), last: true }, mut b.desk)
+}
+
+test "the adviser works on the next item only while its window is open" {
+    let t = std.hot.box_new<Table>(Table {})
+    provide { std.sys.Host, win.Windows } { provide { Made(t), Bare, std.sys.Env.Empty, temple.Web } {
+        let (facts, sheet) = read_all()?
+        let b = bed_of(facts, sheet)?
+        provide { std.sys.MemFs } {
+            b.a.bench.several = true
+            for base in ["Sapphire Ring", "Ruby Ring"] {
+                take_item(mut b.a, mut b.k, app.bench_tests.white(base, b.k.facts), .None)
+                let w = app.bench_tests.write(mut b.a.bench, "life t1")
+                do_bench(mut b.a, mut b.k, move w, b.desk)
+            }
+            assert b.a.bench.jobs.len() == 2
+            let sent = questions(mut b)
+            assert !sent.is_empty() && sent[sent.len() - 1] == b.a.bench.jobs[1].id
+            answered(mut b)                                     // the second is done: now the first, which was interrupted
+            assert questions(mut b) == [b.a.bench.jobs[0].id]
+            hit(mut b.a, mut b.k, "adviser", mut b.desk)        // the shortcut closes it while that is worked out
+            assert !b.a.bench.open && questions(mut b) == [0u64]
+            for j in 0..2u64 { b.a.bench.jobs[j].whole = false }
+            b.a.bench.asking = .Some((b.a.bench.jobs[0].id, b.a.bench.jobs[0].turn))
+            answered(mut b)                                     // its last answer was on the way already
+            assert questions(mut b).is_empty() && !b.a.bench.open
+        }
+        b.close()
+    } }
+    std.hot.box_drop<Table>(t)
+}
+
+priv fn asks(mut b: Bed) -> Vec<str> {
+    let out: Vec<str> = []
+    while (b.asks.try_recv()) is .Ok(x) { match move x { .Book { league } => out.push("book $league"), .Uniques { league } => out.push("uniques $league"), .Version { .. } => out.push("version"), .Offers { .. } => out.push("offers"), _ => out.push("other") } }
+    out
+}
+priv fn book_of(league: str, when: f64) -> trade.Book {
+    let b = trade.Book { league: league.clone(), when }
+    b.rates.insert("exalted", 342.0)
+    b.divine.insert("Chaos Orb", 0.07)
+    b
+}
+
+test "prices: what is asked at the start and at the console, and what there is without internet" {
+    let t = std.hot.box_new<Table>(Table {})
+    provide { std.sys.Host, win.Windows } { provide { Made(t), Bare, std.sys.Env.Empty, temple.Web } {
+        let (facts, sheet) = read_all()?
+        let b = bed_of(facts, sheet)?
+        provide { std.sys.MemFs } {
+            std.sys.Fs.make_dir_all(b.k.folder) catch { std.sys.IoError { .. } => () }
+            // the prices of the last time are fresh still, but the menu needs the leagues
+            b.a.shop.book = .Some(book_of("Test", 99990.0))
+            ask_in_time(mut b.a, mut b.k, false)
+            assert asks(mut b) == ["book Test"]
+            got(mut b.a, mut b.k, .Leagues { names: ["Test", "Standard"] }, mut b.desk)
+            got(mut b.a, mut b.k, .Book { book: .Some(book_of("Test", 100000.0)) }, mut b.desk)
+            assert b.a.more.leagues.len() == 2
+            b.a.shop.now = 100100.0
+            ask_in_time(mut b.a, mut b.k, true)
+            assert asks(mut b).is_empty()
+            // the temple's console opens: a vault may be next
+            b.a.hud.console_open = true
+            ask_in_time(mut b.a, mut b.k, true)
+            assert asks(mut b) == ["uniques Test"]
+            b.a.hud.console_open = false
+            // another league and no internet: nothing of the old one is shown, and nothing of its file either
+            set_league(mut b.a, mut b.k, "Standard")
+            assert asks(mut b) == ["book Standard"] && b.a.shop.book.is_none()
+            got(mut b.a, mut b.k, .Book { book: .None }, mut b.desk)
+            assert b.a.shop.book.is_none() && b.a.hud.failed
+            // back again: the prices of the last time are there
+            set_league(mut b.a, mut b.k, "Test")
+            assert asks(mut b) == ["book Test"] && b.a.shop.book.is_none()
+            got(mut b.a, mut b.k, .Book { book: .None }, mut b.desk)
+            assert (match b.a.shop.book { .Some(x) => x.league == "Test" && x.when == 100000.0, .None => false }) && b.a.hud.failed
+        }
+        b.close()
+    } }
+    std.hot.box_drop<Table>(t)
+}
+
+test "prices switched off: nothing that was just clicked is asked any more" {
+    let t = std.hot.box_new<Table>(Table {})
+    provide { std.sys.Host, win.Windows } { provide { Made(t), Bare, std.sys.Env.Empty, temple.Web } {
+        let (facts, sheet) = read_all()?
+        let b = bed_of(facts, sheet)?
+        provide { std.sys.MemFs } {
+            b.a.cost.open = true
+            b.a.cost.soon = true
+            b.k.soon = .Some((ms() + 700, 3))
+            act(mut b.a, mut b.k, .UsePrices, mut b.desk)
+            assert !b.a.cost.open && b.k.soon.is_none() && !b.a.cost.soon && !b.desk.keys.prices
+            hit(mut b.a, mut b.k, "prices", mut b.desk)         // another app has the shortcut now, and the menu no entry
+            assert !b.a.cost.open && asks(mut b).is_empty()
+            act(mut b.a, mut b.k, .UsePrices, mut b.desk)
+            hit(mut b.a, mut b.k, "prices", mut b.desk)
+            assert b.a.cost.open && b.desk.keys.prices
+        }
+        b.close()
+    } }
+    std.hot.box_drop<Table>(t)
+}
+
+// ---------- the start window: tests/test_start.py ----------
+test "the first start shows the window and the next ones do not; a click on the icon opens it" {
+    let t = std.hot.box_new<Table>(Table { front: 0 })
+    provide { std.sys.Host, win.Windows } { provide { Made(t), Bare, std.sys.Env.Empty, temple.Web } {
+        let (facts, sheet) = read_all()?
+        let b = bed_of(facts, sheet)?
+        provide { std.sys.MemFs } {
+            b.a.rect = .None
+            std.sys.Fs.make_dir_all(app.settings.folders().0) catch { std.sys.IoError { .. } => () }
+            started(mut b.a, b.k, b.desk)
+            assert b.a.hello.open && b.a.set.greeted
+            assert app.settings.Settings.from_json(std.sys.Fs.read_text("${app.settings.folders().0}/settings.json") catch { _ => "" }).greeted
+            let _ = b.a.hello.on(.Close)
+            started(mut b.a, b.k, b.desk)
+            assert !b.a.hello.open
+            greet(mut b.a, b.k, "")
+            assert b.a.hello.open && b.a.hello.note.is_empty()
+            greet(mut b.a, b.k, app.hello.other_version("9.9.9", "1.6.0"))
+            assert b.a.hello.open && b.a.hello.note.contains("9.9.9")
+        }
+        b.close()
+    } }
+    std.hot.box_drop<Table>(t)
+}
+
+test "one tick for a stream: seen by viewers and in large letters, both on and both off" {
+    let t = std.hot.box_new<Table>(Table { front: 0 })
+    provide { std.sys.Host, win.Windows } { provide { Made(t), Bare, std.sys.Env.Empty, temple.Web } {
+        let (facts, sheet) = read_all()?
+        let b = bed_of(facts, sheet)?
+        provide { std.sys.MemFs } {
+            greet(mut b.a, b.k, "")
+            assert !b.a.hello.streams && !b.a.set.share && !b.a.set.large
+            act(mut b.a, mut b.k, .Share, mut b.desk)           // shown already, but in small letters: the tick still has something to do
+            assert b.a.set.share && !b.a.hello.streams
+            for on in [true, false] {
+                let w = b.a.hello.on(.Stream)
+                do_hello(mut b.a, mut b.k, w, mut b.desk)
+                assert b.a.set.share == on && b.a.set.large == on && b.a.hello.streams == on && b.a.hello.open
+            }
+            let count = b.a.set.show_crystals
+            let w = b.a.hello.on(.Count)
+            do_hello(mut b.a, mut b.k, w, mut b.desk)
+            assert b.a.set.show_crystals != count
+        }
+        b.close()
+    } }
+    std.hot.box_drop<Table>(t)
+}
+
+// ---------- screens that come and go ----------
+test "a screen that is scaled anew, unplugged and there again" {
+    provide { std.sys.Host } {
+        let a = looks_app()?
+        let one = win.Monitor { area: win.Rect { x: 0, y: 0, w: 1920, h: 1080 }, work: win.Rect { x: 0, y: 0, w: 1920, h: 1040 }, scale: 1.0, primary: true }
+        let two = win.Monitor { area: win.Rect { x: 1920, y: -200, w: 2560, h: 1440 }, work: win.Rect { x: 1920, y: -200, w: 2560, h: 1400 }, scale: 1.25, primary: false }
+        a.on_screens([two, one])                                // no game yet: the main screen
+        assert a.monitor == one && a.hello_on == one && !a.lost && a.ground() == one.work
+        a.rect = .Some(two.area)
+        a.on_screens([one, two])
+        assert a.monitor == two && a.dots == 1.25 && !a.lost && a.ground() == two.area
+        let large = win.Monitor { scale: 1.5, ..two }
+        a.on_screens([one, large])
+        assert a.monitor == large && a.dots == 1.5
+        a.on_screens([])                                        // for a moment Windows has none
+        assert a.monitor == large && a.dots == 1.5 && !a.lost
+        a.on_screens([one])                                     // unplugged: what opens now opens where it can be seen
+        assert a.lost && a.monitor == one && a.dots == 1.0 && a.ground() == one.work
+        a.on_screens([one, large])
+        assert !a.lost && a.monitor == large && a.ground() == large.area
+        // the start window keeps its screen as long as there is one, and its place while it is open
+        a.hello_on = large
+        a.hello.open = true
+        let place = a.hello_in
+        a.on_screens([one, large])
+        assert a.hello_on == large && a.hello_in == place
+        a.hello.open = false
+        a.on_screens([one])
+        assert a.hello_on == one && a.hello_in == put_hello(one)
+    }
+}
+
+test "a window that goes while the mouse holds it is let go" {
+    provide { std.sys.Host } {
+        let a = looks_app()?
+        a.rect = .Some(GAME_AT)
+        for id in [Win.Cost, .Bench, .Sheet] {
+            a.put(id, 300.0, 200.0)
+            let at = place_of(a, id)
+            let _ = a.move_by(id, .Down, (310, 210))
+            a.let_go(if id == Win.Cost { .Bench } else { .Cost })       // another one
+            let _ = a.move_by(id, .Move, (360, 260))
+            assert place_of(a, id) != at
+            a.let_go(id)
+            let now = place_of(a, id)
+            let _ = a.move_by(id, .Move, (700, 700))            // it is open again, and the mouse passes over it
+            assert place_of(a, id) == now && !a.move_by(id, .Up, (700, 700))
+            let scale = a.fit_of(id).scale
+            let _ = a.pull(id, .Corner { phase: .Down }, (600, 600))
+            assert a.pulling.is_some()
+            a.let_go(id)
+            assert a.pulling.is_none() && !a.pull(id, .Corner { phase: .Move }, (900, 900)) && !a.pull(id, .Corner { phase: .Up }, (900, 900))
+            assert a.fit_of(id).scale == scale
+        }
+    }
+}

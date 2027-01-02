@@ -1,0 +1,432 @@
+/// The windows the player sizes, with the mouse and the keyboard: all of the program but Windows itself.
+namespace app
+
+/// One window of the program on a screen that is not there. Places of the mouse are units of the window.
+struct Stage { a: App, id: Win, s: ui.Session<Msg>, sh: ui.FakeShell = ui.FakeShell {}, ns: u64 = 1_000_000_000, saves: u64 = 0, note: str = "", asked: Vec<str> = [], size: Option<(f32, f32)> = .None }
+priv fn hear(mut a: App, move m: Msg, move c: ui.Cmds<Msg>) -> ui.Cmds<Msg> { update(mut a, move m, mut c); move c }
+
+priv fn stage(id: Win, screen: (i64, i64), dots: f64) -> Stage needs { std.sys.Fs } fails { std.sys.IoError, book.Unreadable } {
+    let b = trade.Book { league: "Test", when: 0.0 }
+    for x in [("exalted", 342.0f64), ("divine", 1.0), ("chaos", 13.0)] { b.rates.insert(x.0.clone(), x.1) }
+    for x in [("Chaos Orb", 0.07f64), ("Divine Orb", 1.0), ("Orb of Annulment", 0.4), ("Omen of Light", 9.0)] { b.divine.insert(x.0.clone(), x.1) }
+    for i in 0..30u64 { b.divine.insert("Some Rune $i", 0.1) }
+    let a = App.new(app.shop.Shop { shelf: trade.Shelf { path: "", rows: [] }, now: 100000.0, book: .Some(move b) }, app.settings.Settings { league: "Test" }, book.Sheet.new("../data", Map.new())?)
+    a.rect = .Some(win.Rect { x: 0, y: 0, w: screen.0, h: screen.1 })
+    a.dots = dots
+    Stage { a: move a, id, s: ui.Session.open<Msg>(60_000, 500.0, 400.0) }
+}
+priv fn Stage.see(mut s: Stage) {
+    for _ in 0..4u64 {
+        s.ns += 200_000_000
+        let id = s.id
+        s.s.scene.input_with(mut s.a, .Tick { now_ns: s.ns }, { a, mut v => draw(id, a, mut v) }, hear)
+        s.s.scene.invalidate()
+        let _ = s.s.scene.step_with(s.a, mut s.sh, ui.OutlineText {}, { a, mut v => draw(id, a, mut v) })
+    }
+}
+/// What the main loop does after a click, as far as it needs no Windows. mouse: on the screen.
+priv fn Stage.loops(mut s: Stage, mouse: (i64, i64)) {
+    for d in move std.mem.take(mut s.a.todo) {
+        match move d {
+            .Board { win: id, m } => if s.a.pull(id, m, mouse) { s.saves += 1 }
+            .Drag { win: id, phase } => if s.a.move_by(id, phase, mouse) { s.saves += 1; remember(mut s.a, id) }
+            .Sheet { w } => match move w {
+                .Move { phase } => if s.a.move_by(.Sheet, phase, mouse) { s.saves += 1; remember(mut s.a, .Sheet) }
+                .Size { m } => if s.a.pull(.Sheet, m, mouse) { s.saves += 1 }
+                .Type => s.asked.push("keys")
+                _ => ()
+            }
+            .Cost { w } => match move w {
+                .Nothing => ()
+                .Ask { .. } => s.asked.push("ask")
+                .Wait { .. } => s.asked.push("wait")
+                .Star { key } => s.asked.push("star $key")
+                .Look { key } => s.asked.push("look $key")
+                .OpenSite { key } => s.asked.push("site $key")
+                .Copy { text } => s.asked.push("copy $text")
+                .Type => s.asked.push("keys")
+            }
+            .Bench { w } => if w == app.bench.Wish.Type { s.asked.push("keys") }
+            _ => s.asked.push("?")
+        }
+    }
+    for _ in 0..4u64 {
+        s.a.cost.settle(s.a.shop)
+        let news = false
+        if s.id == Win.Cost { if s.a.cost.measure(s.s.scene) is .Some(tall) { if tall != s.a.cost.fit.tall { s.a.cost.fit.tall = tall; news = true } } }
+        if s.id == Win.Bench { if s.a.bench.measure(s.s.scene, s.a.ground().h.to_f64()) { news = true } }
+        if s.a.hold(s.id) { news = true }
+        let f = s.a.fit_of(s.id)
+        let size = (f.wide * f.rest, f.tall * f.rest)
+        if s.size != .Some(size) {
+            s.size = .Some(size)
+            news = true
+            let id = s.id
+            s.s.scene.input_with(mut s.a, .Resize { width: size.0, height: size.1 }, { a, mut v => draw(id, a, mut v) }, hear)
+        }
+        s.see()
+        if !news { break }
+    }
+}
+priv fn Stage.on_screen(s: Stage, x: f32, y: f32) -> (i64, i64) {
+    let (at, f) = (s.a.rect_of(s.id), s.a.fit_of(s.id))
+    (std.f64.round_ties_even(at.x + x.to_f64() * f.scale).to_i64(), std.f64.round_ties_even(at.y + y.to_f64() * f.scale).to_i64())
+}
+/// One notch of the wheel here, in units of the window.
+priv fn Stage.wheel(mut s: Stage, x: f32, y: f32, down: bool) {
+    let r = s.a.fit_of(s.id).rest
+    s.send(.Move { x: x * r, y: y * r }, (0, 0))
+    s.send(.Wheel { x: x * r, y: y * r, dy: if down { 100.0 } else { -100.0 }, notch: true }, (0, 0))
+}
+priv fn Stage.now(mut s: Stage, ev: ui.Input) { let id = s.id; s.s.scene.input_with(mut s.a, ev, { a, mut v => draw(id, a, mut v) }, hear) }
+priv fn Stage.send(mut s: Stage, ev: ui.Input, mouse: (i64, i64)) {
+    s.now(ev)
+    s.loops(mouse)
+}
+priv fn Stage.click(mut s: Stage, x: f32, y: f32) {
+    let (r, m) = (s.a.fit_of(s.id).rest, s.on_screen(x, y))
+    s.send(.Move { x: x * r, y: y * r }, m)
+    s.send(.Down { x: x * r, y: y * r }, m)
+    s.send(.Up { x: x * r, y: y * r }, m)
+}
+/// A click on a node; `across` and `down` are where in it, 0 to 1.
+priv fn Stage.press(mut s: Stage, id: ui.Id, across: f32 = 0.5, down: f32 = 0.5) -> bool {
+    s.loops((0, 0))
+    let .Some(r) = s.s.scene.rect_of(id) else { return false }
+    let rest = s.a.fit_of(s.id).rest
+    s.click((r.x + r.w * across) / rest, (r.y + r.h * down) / rest)
+    true
+}
+/// The mouse goes down here, over there in steps, and up again: in pixels of the screen.
+priv fn Stage.pulls(mut s: Stage, x: f32, y: f32, by: (i64, i64)) {
+    let m = s.on_screen(x, y)
+    let from_ = s.a.rect_of(s.id)
+    let per = s.a.dots * s.a.fit_of(s.id).milli.to_f64() / 1000.0
+    let at = (((m.0.to_f64() - from_.x) / per).to_f32(), ((m.1.to_f64() - from_.y) / per).to_f32())
+    s.send(.Move { x: at.0, y: at.1 }, m)
+    s.send(.Down { x: at.0, y: at.1 }, m)
+    for i in 1..5i64 {
+        let now = (m.0 + by.0 * i / 4, m.1 + by.1 * i / 4)
+        let is_at = s.a.rect_of(s.id)                                  // the window may have moved, or have another scale by now
+        let p = s.a.dots * s.a.fit_of(s.id).milli.to_f64() / 1000.0
+        s.send(.Move { x: ((now.0.to_f64() - is_at.x) / p).to_f32(), y: ((now.1.to_f64() - is_at.y) / p).to_f32() }, now)
+        if i == 4 { s.send(.Up { x: ((now.0.to_f64() - is_at.x) / p).to_f32(), y: ((now.1.to_f64() - is_at.y) / p).to_f32() }, now) }
+    }
+}
+priv fn Stage.took(mut s: Stage) -> Vec<str> { std.mem.take(mut s.asked) }
+priv fn part(name: str) -> ui.Id { ui.key("root").child("page").child("body").child(name) }
+
+priv fn some_ring() -> trade.Check {
+    let ids: Vec<str> = ["$i" for i in 0..25u64]
+    let offers = [trade.Offer { amount: n.to_f64(), money: "Exalted Orb", when: 1.0, level: 80, lines: ["+112 to maximum Life"], exalted: .Some(n.to_f64()), message: "@seller hi" } for n in 1..11u64]
+    trade.Check { kind: "gear", name: "Doom Loop", base: "Sapphire Ring", total: 25, ids, question: "q", offers
+        filters: [trade.Filter { label: "Life in all: 127", ids: [], value: .Some(127.0), on: true }, trade.Filter { label: "Fire: 38%", ids: [], value: .Some(38.0), on: true }] }
+}
+/// Screens from small to large, and the same where Windows enlarges everything.
+const SCREENS: [((i64, i64), f64); 6] = [((1280, 720), 1.0), ((1920, 1080), 1.0), ((2560, 1440), 1.25), ((3840, 2160), 1.0), ((3840, 2160), 1.5), ((3440, 1440), 1.0)]
+
+/// Every button of the price window, one after the other, on this screen and at this size.
+priv fn price_buttons(screen: (i64, i64), dots: f64, size: f64) -> () needs { std.sys.Fs, std.test.Asserts } fails { std.sys.IoError, book.Unreadable } {
+    let s = stage(.Cost, screen, dots)?
+    if size > 0.0 { s.a.set.sizes.insert("price", size) }
+    s.a.cost_at = (200.0, 30.0)
+    let _ = s.a.cost.show(trade.Check { kind: "exchange", name: "Chaos Orb", history: [("2026-12-10", 5.0, 1.0), ("2026-12-11", 6.0, 1.0)] })
+    s.loops((0, 0))
+    std.test.assert_eq("$screen $dots $size", s.press(part("under").child("site")) && s.took() == ["site Chaos Orb"], true)
+    assert s.press(part("top").child("words").child("name").child("star")) && s.took() == ["star Chaos Orb"]
+    let _ = s.a.cost.show(some_ring())
+    s.loops((0, 0))
+    let key = match s.a.cost.check { .Some(k) => k.key(), .None => "" }
+    assert s.press(part("name").child("star")) && s.took() == ["star $key"]
+    assert s.press(part("under").child("site")) && s.took() == ["site $key"]
+    assert s.press(part("signs").index(0).child("f1")) && s.took() == ["wait"] && s.a.cost.soon
+    assert s.press(part("rolls").child("n3")) && s.took() == ["wait"]
+    if s.a.cost.check is .Some(k) { assert !k.filters[1].on && k.filters[0].on && k.close == 0.0 }
+    for n in [0u64, 3, 7] {
+        let line = part("room").child("offers").index(n).child("box").child("line")
+        assert s.press(line, 0.1) && s.a.cost.offer == .Some(n) && s.took().is_empty()
+        assert s.press(line, 0.9) && s.a.cost.offer.is_none()
+        let _ = s.press(line)
+        assert s.press(part("room").child("offers").index(n).child("box").child("has").child("write")) && s.took() == ["copy @seller hi"] && s.a.cost.offer == .Some(n)
+        s.a.cost.offer = .None
+        s.a.cost.top = 0
+        s.loops((0, 0))
+    }
+    assert s.press(part("head").child("mine").child("word")) && s.a.cost.list
+    assert s.press(part("head").child("one").child("word")) && !s.a.cost.list
+    assert s.press(part("head").child("back")) && s.a.cost.past.is_empty()
+    if s.a.cost.check is .Some(k) { assert k.name == "Chaos Orb" }
+    let at = s.a.rect_of(.Cost)
+    assert at.y >= 4.0 && at.y + at.h <= screen.1.to_f64() - 3.0 && at.x + at.w <= screen.0.to_f64() + 0.5        // never cut off
+    assert s.a.cost.open && s.saves == 0
+    assert s.press(part("head").child("close")) && !s.a.cost.open
+}
+test "every button of the price window does its own, on screens from small to large" {
+    provide { std.sys.Host } { for screen in SCREENS { price_buttons(screen.0, screen.1, 0.0)? } }
+}
+test "every button of the price window does its own, however small or large the player made it" {
+    provide { std.sys.Host } { for screen in [SCREENS[0], SCREENS[3]] { for size in [0.5f64, 1.3, 2.6] { price_buttons(screen.0, screen.1, size)? } } }
+}
+
+/// Opens the sheet, or the adviser with an item, on this stage.
+priv fn Stage.opens(mut s: Stage) needs { std.sys.Fs } fails { std.sys.IoError, std.compress.gzip.Error, std.json.Bad } {
+    match s.id {
+        .Sheet => { s.a.sheet.show(false, s.a.shop); s.a.put(.Sheet, 60.0, 40.0) }
+        .Bench => {
+            let _ = s.a.bench.take(items.Item { cls: "Rings", rarity: "Rare", name: "One", base: "Sapphire Ring", level: 82 }, items.load_facts("../data")?, [], Map.new())
+            s.a.put(.Bench, 60.0, 40.0)
+        }
+        _ => { let _ = s.a.cost.show(some_ring()); s.a.put(.Cost, 60.0, 40.0) }
+    }
+    s.a.cost.offer = .None
+    s.loops((0, 0))
+    let _ = s.took()
+}
+priv fn Stage.is_open(s: Stage) -> bool { match s.id { .Sheet => s.a.sheet.open, .Bench => s.a.bench.open, _ => s.a.cost.open } }
+/// The middle of the corner, in units of the window.
+priv fn Stage.corner(s: Stage) -> (f32, f32) { let f = s.a.fit_of(s.id); (f.wide - 9.0, f.tall - 9.0) }
+priv fn Stage.size_kept(s: Stage) -> Option<f64> { s.a.set.sizes.get_cloned(sized_name(s.id)) }
+priv fn Stage.place_kept(s: Stage) -> Option<(f64, f64)> { match s.id { .Sheet => s.a.set.sheet_at, .Bench => s.a.set.craft_at, _ => s.a.set.price_at } }
+
+test "the corner makes each of the three larger and smaller, and the settings keep it" {
+    provide { std.sys.Host } {
+        for id in [Win.Cost, .Sheet, .Bench] { for screen in [SCREENS[1], SCREENS[3]] {
+            let s = stage(id, screen.0, screen.1)?
+            s.opens()?
+            let (x, y) = s.corner()
+            let (was, at) = (s.a.fit_of(id).scale, s.a.rect_of(id))
+            s.pulls(x, y, (-120, -120))
+            let now = s.a.fit_of(id).scale
+            assert now < was && s.a.pulling.is_none() && s.is_open() && s.took().is_empty()
+            assert s.saves == 1 && s.size_kept().is_some()
+            assert s.a.rect_of(id).x == at.x && s.a.rect_of(id).y == at.y                    // its upper left stays
+            let (x, y) = s.corner()
+            s.pulls(x, y, (3000, 3000))                                                      // never larger than the screen
+            let r = s.a.rect_of(id)
+            assert s.a.fit_of(id).scale > now && r.x + r.w <= screen.0.0.to_f64() + 1.0 && r.y + r.h <= screen.0.1.to_f64() + 1.0
+            s.pulls(s.corner().0, s.corner().1, (-4000, -4000))
+            assert s.a.fit_of(id).scale >= app.sizes.LEAST - 0.001 && s.a.fit_of(id).scale < 0.52 && s.saves == 3
+            // a click alone is no new size, two are the usual one
+            let kept = s.size_kept()
+            s.click(s.corner().0, s.corner().1)
+            assert s.saves == 3 && s.size_kept() == kept
+            let (c, r) = (s.corner(), s.a.fit_of(id).rest)
+            for _ in 0..2u64 { s.now(.Down { x: c.0 * r, y: c.1 * r }); s.now(.Up { x: c.0 * r, y: c.1 * r }) }
+            s.loops((0, 0))
+            std.test.assert_eq("usual $id", s.size_kept().is_none() && (s.a.fit_of(id).scale - was).abs() < 0.0001, true)
+            // what Ctrl and the wheel say; a test cannot hold that key
+            let f = s.a.fit_of(id)
+            s.a.todo.push(.Board { win: id, m: .Notch { up: true } })
+            s.loops((0, 0))
+            assert (s.a.fit_of(id).scale / f.scale - 1.07).abs() < 0.001 || s.a.fit_of(id).tall.to_f64() * f.scale * 1.07 > screen.0.1.to_f64() - 16.0
+            assert s.is_open() && s.place_kept().is_none() && s.took().is_empty()
+        } }
+    }
+}
+
+test "each of the three is moved by its head, stays there and is kept as part of the screen; a click that slips moves nothing" {
+    provide { std.sys.Host } {
+        for id in [Win.Cost, .Sheet, .Bench] { for size in [0.0f64, 0.6] {
+            let s = stage(id, (1920, 1080), 1.0)?
+            if size > 0.0 { s.a.set.sizes.insert(sized_name(id), size) }
+            s.opens()?
+            let at = s.a.rect_of(id)
+            let x = s.a.fit_of(id).wide * 0.6
+            s.pulls(x, 20.0, (4, 1))
+            assert s.a.rect_of(id) == at && s.saves == 0 && s.place_kept().is_none()
+            s.pulls(x, 20.0, (200, 60))
+            let now = s.a.rect_of(id)
+            std.test.assert_eq("moved $id $size", (now.x - at.x, now.y - at.y), (200.0, 60.0))
+            assert s.saves == 1 && s.is_open() && s.took().is_empty()
+            let .Some(part) = s.place_kept() else { assert false; return }
+            assert (part.0 * 1920.0 - now.x).abs() < 0.01 && (part.1 * 1080.0 - now.y).abs() < 0.01
+            s.pulls(x, 20.0, (5000, -3000))                                                  // it stays whole on the screen
+            s.loops((0, 0))
+            let r = s.a.rect_of(id)
+            assert r.x + r.w <= 1920.5 && r.y >= 4.0
+        } }
+    }
+}
+
+test "a click on the head or the corner is only a click, however far the mouse is when it gets its turn" {
+    provide { std.sys.Host } {
+        for id in [Win.Cost, .Sheet, .Bench] {
+            let s = stage(id, (1920, 1080), 1.0)?
+            s.opens()?
+            let (at, scale, c) = (s.a.rect_of(id), s.a.fit_of(id).scale, s.corner())
+            for p in [(s.a.fit_of(id).wide * 0.6, 20.0f32), c] {
+                let (r, m) = (s.a.fit_of(id).rest, s.on_screen(p.0, p.1))
+                let far = (m.0 - 300, m.1 + 250)                            // the player went on at once, and the windows were busy
+                s.send(.Move { x: p.0 * r, y: p.1 * r }, m)
+                s.send(.Down { x: p.0 * r, y: p.1 * r }, m)
+                s.send(.Move { x: p.0 * r + 1.0, y: p.1 * r }, far)
+                s.send(.Up { x: p.0 * r + 1.0, y: p.1 * r }, far)
+                assert s.a.rect_of(id) == at && s.a.fit_of(id).scale == scale && s.saves == 0 && s.is_open()
+                s.send(.Move { x: 0.0, y: 0.0 }, far)                       // the button is up: nothing hangs on the mouse
+                assert s.a.rect_of(id) == at && s.a.fit_of(id).scale == scale
+            }
+        }
+    }
+}
+
+test "✕ closes each of the three, also where it is drawn smaller or larger than Windows can" {
+    provide { std.sys.Host } {
+        for id in [Win.Cost, .Sheet, .Bench] { for screen in [SCREENS[0], SCREENS[3]] { for size in [0.0f64, 0.5, 2.6] {
+            let s = stage(id, screen.0, screen.1)?
+            if size > 0.0 { s.a.set.sizes.insert(sized_name(id), size) }
+            s.opens()?
+            let close = match id { .Cost => part("head").child("close"), .Bench => ui.key("root").child("main").child("head").child("close"), _ => ui.key("root").child("head").child("close") }
+            assert s.press(close) && !s.is_open()
+        } } }
+    }
+}
+
+test "the list of the price window: the wheel, the search, a row, its star and its page" {
+    provide { std.sys.Host } {
+        for size in [0.0f64, 0.5] {
+            let s = stage(.Cost, (1920, 1080), 1.0)?
+            if size > 0.0 { s.a.set.sizes.insert("price", size) }
+            s.a.cost.open = true
+            s.a.cost.list = true
+            s.loops((0, 0))
+            assert s.press(app.cost.field_id()) && s.took() == ["keys"]                      // only now the window gets the keyboard
+            for c in ["r", "u", "n", "e"] { s.send(.Commit { text: c.clone() }, (0, 0)) }
+            assert s.a.cost.find == "rune" && s.took().is_empty()
+            s.loops((0, 0))
+            s.wheel(200.0, 200.0, true)
+            assert s.a.cost.first == 3
+            for _ in 0..12u64 { s.wheel(200.0, 200.0, true) }
+            assert s.a.cost.first == 20                                                       // thirty of them, and ten are seen
+            let key = app.cost.entries(s.a.cost, s.a.shop)[20].key.clone()
+            let row = part("rows").index(20)
+            assert s.press(row, 0.5) && s.took() == ["look $key"]
+            assert s.press(row.child("star")) && s.took() == ["star $key"]
+            assert s.press(row.child("site")) && s.took() == ["site $key"]
+            assert s.a.cost.open && s.saves == 0
+            s.send(.Key { key: .Escape }, (0, 0))
+            assert !s.a.cost.open
+        }
+    }
+}
+
+test "the wheel goes through the offers one by one, and asks for more before the end" {
+    provide { std.sys.Host } {
+        let s = stage(.Cost, (1920, 1080), 1.0)?
+        s.opens()?
+        let tall = s.a.fit_of(.Cost).tall
+        let turn: u64 = 0
+        while s.took().is_empty() {
+            s.wheel(200.0, 300.0, true)
+            turn += 1
+            assert turn < 9
+        }
+        assert turn == 1 && s.a.cost.top == 1                                                 // ten offers, and eight are seen: two more are near the end
+        if s.a.cost.check is .Some(k) { assert k.busy }
+        s.wheel(200.0, 300.0, true)
+        assert s.took().is_empty() && s.a.cost.top == 2                                       // asked only once
+        for _ in 0..3u64 { s.wheel(200.0, 300.0, true) }
+        assert s.a.cost.top == 2
+        for _ in 0..5u64 { s.wheel(200.0, 300.0, false) }
+        assert s.a.cost.top == 0 && s.a.fit_of(.Cost).tall == tall                            // nothing below moves while offers pass
+    }
+}
+test "the days before say their price under the mouse" {
+    provide { std.sys.Host } {
+        for size in [0.0f64, 0.5] {
+            let s = stage(.Cost, (1920, 1080), 1.0)?
+            if size > 0.0 { s.a.set.sizes.insert("price", size) }
+            let _ = s.a.cost.show(trade.Check { kind: "exchange", name: "Chaos Orb", history: [("2026-12-10", 5.0, 1.0), ("2026-12-11", 6.0, 1.0), ("2026-12-12", 7.0, 1.0)] })
+            s.loops((0, 0))
+            let rest = s.a.fit_of(.Cost).rest
+            let .Some(r) = s.s.scene.rect_of(part("days").child("chart")) else { assert false; return }
+            let hot: Set<str> = Set.new()
+            for x in [0.02f32, 0.5, 0.98] {
+                s.send(.Move { x: r.x + r.w * x, y: r.y + r.h / 2.0 }, (0, 0))
+                let _ = hot.insert("${s.s.scene.hovered()}")
+            }
+            assert hot.len() == 3 && rest > 0.0
+            s.send(.Down { x: r.x + r.w / 2.0, y: r.y + r.h / 2.0 }, (0, 0))
+            s.send(.Up { x: r.x + r.w / 2.0, y: r.y + r.h / 2.0 }, (0, 0))
+            assert s.a.cost.open && s.saves == 0 && s.took().is_empty()
+        }
+    }
+}
+
+/// The program with the three windows open, for a loop like that of `play` with windows that nobody sees.
+priv fn three_open(screen: (i64, i64), dots: f64) -> App needs { std.sys.Fs } fails { std.sys.IoError, book.Unreadable, std.compress.gzip.Error, std.json.Bad } {
+    let s = stage(.Sheet, screen, dots)?
+    let a = App.new(app.shop.Shop { shelf: trade.Shelf { path: "", rows: [] }, now: 100000.0 }, app.settings.Settings { league: "Test" }, book.Sheet.new("../data", Map.new())?)
+    a.rect = .Some(win.Rect { x: 0, y: 0, w: screen.0, h: screen.1 })
+    a.monitor = win.Monitor { area: win.Rect { x: 0, y: 0, w: screen.0, h: screen.1 }, work: win.Rect { x: 0, y: 0, w: screen.0, h: screen.1 - 48 }, scale: dots, primary: true }
+    a.dots = dots
+    let _ = a.cost.show(some_ring())
+    a.put(.Cost, 300.0, 100.0)
+    a.sheet.show(false, a.shop)
+    a.put(.Sheet, 20.0, 100.0)
+    let _ = a.bench.take(items.Item { cls: "Rings", rarity: "Rare", name: "One", base: "Sapphire Ring", level: 82 }, items.load_facts("../data")?, [], Map.new())
+    a.put(.Bench, 800.0, 100.0)
+    a.track_in = in_middle(a.monitor, app.tracker.WIDE, app.tracker.TALL)
+    a.track.open = true
+    a.hello_on = a.monitor
+    a.hello_in = put_hello(a.monitor)
+    a.set.crystals = .Some((1200, 5000))
+    a.set.crystals_at = 1700000000
+    a.hello.show(app.hello.other_version("1.5.2", "1.6.0"), a.set, "1.6.0")
+    let _ = a.hello.tell(false, app.hello.runs(a.set, app.hello.Around { small_map: .Some(false), log: false, login: 1800000000 }))      // the most it ever says
+    a
+}
+
+test "the windows themselves: shown once they have their size, as large as they say, away and back" {
+    provide { std.sys.Host, ui.WindowHost } {
+        for screen in [((1280i64, 720i64), 1.0f64), ((3840, 2160), 1.5)] {
+            let a = three_open(screen.0, screen.1)?
+            let r = ui.app.Runner.open_headless<Win, Msg>(.Scale1x)
+            r.set_quit_policy(.Explicit)
+            let turns: u64 = 0
+            let tall: f32 = 0.0
+            while r.next(mut a, shell, { id, b, mut v => draw(id, b, mut v) }, update) {
+                let _ = fit_windows(mut a, mut r)
+                let _ = fit_hello(mut a, mut r)
+                if turns == 0 { for id in [Win.Cost, .Sheet, .Bench, .Hello] { assert r.is_open(id) } }
+                if turns == 8 {
+                    for id in [Win.Cost, .Sheet, .Bench] {
+                        let f = a.fit_of(id)
+                        let .Some(i) = r.window(id) else { assert false; return }
+                        std.test.assert_eq("$id", ((i.w - f.wide * f.rest).abs() < 1.1, (i.h - f.tall * f.rest).abs() < 1.1), (true, true))
+                        let at = a.rect_of(id)
+                        assert a.drawn.contains(id) && at.y >= 4.0 && at.y + at.h <= screen.0.1.to_f64()
+                    }
+                    let .Some(h) = r.window(.Hello) else { assert false; return }
+                    assert a.drawn.contains(.Hello) && h.h == a.hello.tall && a.hello.tall > 680.0 && a.hello.tall <= app.hello.MOST
+                    let size = a.hello.tall.to_f64() * hello_scale(a.hello.tall, a.monitor).to_f64() / 1000.0
+                    assert a.hello_in.at.y.to_f64() + size + 32.0 <= (screen.0.1 - 48).to_f64() / screen.1 + 2.0
+                    let .Some(t) = r.window(.Tracker) else { assert false; return }
+                    assert t.h <= ((screen.0.1 - 48).to_f64() / screen.1).to_f32() - 60.0 && t.w <= app.tracker.WIDE
+                    tall = a.cost.fit.tall
+                    a.cost.list = true                                                       // it says less now
+                }
+                if turns == 14 {
+                    assert a.cost.fit.tall < tall
+                    a.cost.list = false
+                    a.looks.away = Three { sheet: true, cost: true, bench: true }
+                }
+                if turns == 18 {
+                    for id in [Win.Cost, .Sheet, .Bench] { assert !r.is_open(id) && !a.drawn.contains(id) }
+                    assert r.is_open(.Tracker) && r.is_open(.Hello) && a.cost.open && a.sheet.open && a.bench.open
+                    a.looks.away = Three { sheet: false, cost: false, bench: false }
+                }
+                if turns == 26 {
+                    for id in [Win.Cost, .Sheet, .Bench] { assert r.is_open(id) && a.drawn.contains(id) }
+                    assert a.cost.fit.tall == tall
+                    let _ = a.hello.on(.Close)
+                }
+                if turns == 28 { assert !r.is_open(.Hello) && !a.drawn.contains(.Hello); r.request_quit() }
+                turns += 1
+                assert turns < 40
+                r.invalidate_all()
+                r.wake_now()
+            }
+            r.close()
+        }
+    }
+}

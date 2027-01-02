@@ -1,9 +1,9 @@
 /// The cheat sheet, the game's log and the stash tracker. No windows and no internet here.
-/// The one call to Windows itself asks the registry where Steam is (steam.blood).
+/// The few calls to Windows itself ask where Steam, the running game and the player's papers are (steam.blood).
 Package {
     name: "book"
     ffi: Ffi {
-        symbols: ["RegGetValueW"]
-        windows: Link { libs: ["advapi32"] }
+        symbols: ["RegGetValueW", "FindWindowW", "GetWindowThreadProcessId", "NtQuerySystemInformation", "QueryDosDeviceW", "GetCurrentProcessId", "book_*"]
+        windows: Link { libs: ["advapi32", "user32", "ntdll"] }
     }
 }

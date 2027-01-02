@@ -10,7 +10,8 @@ pub fn soft() -> ui.Color { ui.Color.from_rgb(0xd0d0d5u32, 1.0) }
 pub fn dim() -> ui.Color { ui.Color.from_rgb(0x9d9da6u32, 1.0) }
 pub fn blood() -> ui.Color { ui.Color.from_rgb(0xa51320u32, 1.0) }
 pub fn live() -> ui.Color { ui.Color.from_rgb(0xe5283au32, 1.0) }
-pub fn faint() -> ui.Color { ui.Color.from_rgb(0xb21422u32, 0.41) }
+/// #b21422, 41 % of it on our black: `ui` mixes what is half transparent brighter than Python did.
+pub fn faint() -> ui.Color { ui.Color.from_rgb(0x500f16u32, 1.0) }
 pub fn warn() -> ui.Color { ui.Color.from_rgb(0xff858du32, 1.0) }
 pub fn good() -> ui.Color { ui.Color.from_rgb(0x8fc98au32, 1.0) }
 pub fn back() -> ui.Color { ui.Color.from_rgb(0x0c0c0eu32, 0.972) }
@@ -42,6 +43,13 @@ pub fn say_wide<Msg>(mut v: ui.View<Msg>, key: str, words: str, px: f32, color: 
     v.text_box(key, words, .Fill, .Hug, st)
 }
 
+/// White or another colour, so strong (0 to 1) on our black, as one colour: see `faint`.
+pub fn on_black(rgb: (f32, f32, f32), part: f32) -> ui.Color {
+    ui.Color.from_rgb((between(12.0, rgb.0, part) << 16) | (between(12.0, rgb.1, part) << 8) | between(14.0, rgb.2, part), 1.0)
+}
+
+priv fn between(low: f32, top: f32, part: f32) -> u32 { std.num.clamp<f32>(low + (top - low) * part, 0.0, 255.0).to_u32() }
+
 /// How a sign looks.
 @derive(Copy, Eq, Show) pub enum Tone { Plain, Main, Good, Quiet, Lit }
 
@@ -60,8 +68,8 @@ pub fn chip<Msg>(mut v: ui.View<Msg>, key: str, words: str, tone: Tone, px: f32,
 /// A letter that can be clicked, such as × or ✕, without a frame.
 pub fn mark<Msg>(mut v: ui.View<Msg>, key: str, sign: str, px: f32, size: f32, color: ui.Color, move msg: Msg) {
     let st = v.style(ui.Style {
-        font: face(px, false, .Center), color: .Some(color), hover_color: .Some(text()), hover_bg: .Some(hot()), pressed_bg: .Some(pressed())
-        radius: 6.0, pad: ui.Insets.all(0.0)
+        font: face(px, false, .Center), color: .Some(color), hover_color: .Some(text()), bg: .Some(ui.Color.clear()), hover_bg: .Some(hot())
+        pressed_bg: .Some(pressed()), radius: 6.0, pad: ui.Insets.all(0.0)
     })
     v.button_box(key, sign, .Fixed(size), .Fixed(size), st, move msg)
 }
@@ -98,7 +106,7 @@ pub fn loading<Msg>(mut v: ui.View<Msg>, on: bool, wide: f32) {
 pub fn chance_color(chance: f64) -> ui.Color { if chance > 0.5 { good() } else if chance > 0.12 { bright() } else { warn() } }
 
 pub fn chance_bar<Msg>(mut v: ui.View<Msg>, key: str, wide: f32, chance: f64) {
-    let under = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0xffffffu32, 0.086)), radius: 5.0 })
+    let under = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x212123u32, 1.0)), radius: 5.0 })
     let over = v.style(ui.Style { bg: .Some(chance_color(chance)), radius: 5.0 })
     let part = std.num.max<f32>(10.0, wide * chance.to_f32())
     v.stack(key, ui.Box { w: .Fixed(wide), h: .Fixed(10.0), style: under }) { mut v => v.rect("part", ui.Box { w: .Fixed(part), h: .Fixed(10.0), style: over }) }

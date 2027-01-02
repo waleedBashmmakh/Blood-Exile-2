@@ -1,0 +1,84 @@
+/// The bars beside the lists of the stash tracker: to see where one is, and to pull.
+///
+/// `ui` scrolls the lists. A drawing cannot ask how far, so the main loop asks for it (`bars`) and the window keeps it.
+namespace app.tracker
+
+/// One list: how far it is scrolled, how much of it is seen, and how far it can go.
+@derive(Copy, Eq, Show) pub struct Reach { pub top: f32 = 0.0, pub seen: f32 = 0.0, pub most: f32 = 0.0 }
+
+/// The lists by number, as `Window.reach` has them.
+const TABS: u64 = 0
+const CHANGED: u64 = 1
+const EVERY: u64 = 2
+
+/// So wide is the room for a bar.
+const BAR: f32 = 12.0
+
+fn rows_of(list: u64) -> ui.Id {
+    let low = ui.key("root").child("body").child("low")
+    (match list { TABS => low.child("tabs"), CHANGED => low.child("right").child("items"), _ => low.child("right").child("every") }).child("both").child("rows")
+}
+
+/// Where the bar begins and how long it is.
+pub fn Reach.bar(r: Reach) -> (f32, f32) {
+    let long = std.num.min<f32>(r.seen, std.num.max<f32>(30.0, r.seen * r.seen / std.num.max<f32>(1.0, r.seen + r.most)))
+    ((r.seen - long) * (if r.most > 0.0 { ui.clamp01(r.top / r.most) } else { 0.0 }), long)
+}
+
+/// The mouse pulls a bar to this part of its track, `.None`: it lets go. Beside the bar, that takes its middle.
+fn Window.pull(mut w: Window, list: u64, part: Option<f32>) {
+    let .Some(at) = part else { w.held = .None; return }
+    let r = w.reach[list]
+    let (from, long) = r.bar()
+    let y = at * r.seen
+    if w.held != .Some(list) { w.grab = if y >= from && y <= from + long { y - from } else { long / 2.0 } }
+    w.held = .Some(list)
+    w.to = .Some((list, ui.clamp01((y - w.grab) / std.num.max<f32>(1.0, r.seen - long)) * r.most))
+}
+
+fn bar<M>(mut v: ui.View<M>, list: u64, r: Reach, held: bool, say: fn(Msg) -> M) {
+    let (at, long) = r.bar()
+    let ink = if held { app.look.live() } else if v.is_hovered(v.scope_id().child("bar")) { app.look.blood() } else { app.look.tile_edge() }
+    let st = v.style(ui.Style { bg: .Some(ink), radius: 2.0 })
+    v.col("bar", ui.Box { w: .Fixed(BAR), h: .Fill, pad: ui.Insets { left: 4.0, top: at } }) { mut v => v.rect("thumb", ui.Box { w: .Fixed(4.0), h: .Fixed(long), style: st }) }
+    v.on_input_masked(ui.InputMask.of(.Down).with(.Move).with(.Up).with(.Cancel)) { move ev =>
+        let part = ui.clamp01(ev.y / std.num.max<f32>(1.0, ev.rect.h))
+        match ev.kind {
+            .Down { button: .Left, .. } => .Send(say(.Bar { list, at: .Some(part) }))
+            .Move => if held { .Send(say(.Bar { list, at: .Some(part) })) } else { .Pass }
+            .Up { .. } | .Cancel => .Send(say(.Bar { list, at: .None }))
+            _ => .Pass
+        }
+    }
+}
+
+/// Reads how far the lists are scrolled, and moves the one whose bar was pulled. true: it has to be drawn again.
+pub fn Window.settle<M>(mut w: Window, mut s: ui.Session<M>) -> bool {
+    let was = w.reach.clone()
+    let now = s.now_ns()
+    for i in 0..w.reach.len() {
+        let id = rows_of(i)
+        let .Some(range) = s.scene.scroll_range_of(id) else { continue }          // the other list of the two is shown
+        if w.to is .Some(to) {
+            if to.0 == i {
+                let _ = s.scene.eph.cancel_wheel_ease(id, now)
+                let _ = s.scene.eph.scroll_by(id, to.1 - s.scene.eph.scroll_at(id, now).x, range.most, now)
+                s.scene.scroll_moved = true
+                w.to = .None
+            }
+        }
+        w.reach[i] = Reach { top: s.scene.eph.scroll_at(id, now).x, seen: range.height, most: range.most }
+    }
+    w.reach != was
+}
+
+/// The main loop calls this in every turn after `runner.next`.
+pub fn bars<W: std.Copy + std.Eq + std.Storable, M: std.Clone + std.Storable>(mut r: ui.app.Runner<W, M>, id: W, mut w: Window) needs { ui.WindowHost } {
+    if !w.open { return }
+    let .Some(at) = r.find_slot(id) else { return }
+    let leased = r.take_slot(at)
+    if move leased is .Some(s) {
+        if w.settle(mut s.session) { s.session.invalidate() }
+        r.restore_slot(at, move s)
+    }
+}

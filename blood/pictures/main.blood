@@ -1,0 +1,296 @@
+/// Renews the small pictures in ../data. In the folder `blood`, after `source env.sh`:
+///
+///     blood run pictures.main icons                    every priced item, for the stash reader   (data/icons.npz)
+///     blood run pictures.main craft                    what crafting uses                        (data/craft_icons.zip)
+///     blood run pictures.main uniques                  every unique                              (data/uniques.zip)
+///     blood run pictures.main map FOLDER               map symbols, from tools/update_map.mjs    (data/mapicons.npz)
+///     blood run pictures.main marks PLAYER.DDS WORLD.PNG   beacons and the plaque of large panels (data/marks.npz)
+///     blood run pictures.main glyphs FONT.TTF          the lettering                             (data/glyphs.npz)
+///
+/// The first three ask poe.ninja, once for the list and once for each picture: only needed after a new league adds items.
+/// For `marks`: player.dds is the sheet with the icons of the game's own map (art/2dart/minimap/player.dds in the game's files),
+/// 14 in a row, 64 points each, in the order of the table MinimapIcons; world.png is a picture of the game, 2560 x 1440, with the
+/// world map open. Two more words may follow: `--to FOLDER` writes there instead, `--only 5` fetches the first five pictures.
+namespace pictures
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, trade.WinHttp } { provide { trade.Net.Windows } {
+        let words: Vec<str> = []
+        let (to, only) = ("../data", std.u64.MAX)
+        let args = std.os.args()
+        let i: u64 = 0
+        while i < args.len() {
+            if args[i] == "--to" && i + 1 < args.len() { to = args[i + 1].clone(); i += 2; continue }
+            if args[i] == "--only" && i + 1 < args.len() { only = std.num.parse_u64(args[i + 1]) ?? only; i += 2; continue }
+            words.push(args[i].clone())
+            i += 1
+        }
+        let said = try work(words, "../data", to, only)
+        match said {
+            .Ok(text) => { std.sys.Stdio.eprintln(text); 0 },
+            .Err(e) => { std.sys.Stdio.eprintln(e.what); 1 },
+        }
+    } }
+}
+
+/// What was asked for. data: the folder to read from, to: the folder to write to. Fails with a sentence.
+pub fn work(words: [str], data: str, to: str, only: u64) -> str needs { trade.Net, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { Bad } {
+    try {
+        match (if words.len == 0 { "" } else { words[0].clone() }, words.len) {
+            ("icons", 1) => icons(to, only)?,
+            ("craft", 1) => craft(data, to, only)?,
+            ("uniques", 1) => uniques(to, only)?,
+            ("map", 2) => map(data, words[1], to)?,
+            ("marks", 3) => marks(words[1], words[2], to)?,
+            ("glyphs", 2) => {
+                std.sys.Fs.write_atomic("$to/glyphs.npz", letters_of(std.sys.Fs.read(words[1])?)?)?
+                "glyphs.npz saved"
+            },
+            _ => "icons | craft | uniques | map FOLDER | marks PLAYER.DDS WORLD.PNG | glyphs FONT.TTF   [--to FOLDER] [--only NUMBER]",
+        }
+    } catch {
+        Bad { what } => fail Bad { what },
+        std.sys.IoError { path, kind } => fail Bad { what: "$path: $kind" },
+        trade.Offline { why } => fail Bad { what: why },
+        text.font.Error { .. } => fail Bad { what: "this is no font that can be drawn" },
+        _ => fail Bad { what: "a picture or a file is not what it should be" },
+    }
+}
+
+const NINJA: str = "https://assets.poe.ninja/"
+const POECDN: str = "https://web.poecdn.com/"
+/// So many pictures are fetched side by side.
+const LANES: u64 = 5
+
+/// What is made of a picture that came.
+enum Make { Icon, Craft, Unique }
+
+priv fn made(how: Make, img: image.Image) -> Vec<u8> fails { image.Error } {
+    match how {
+        .Icon => signature(img)?,
+        .Craft => webp(centred(img, 80)?)?,
+        .Unique => webp(fitted(img, 112)?)?,
+    }
+}
+
+/// What is made of the pictures at these addresses; `.None` for those that do not come, which are named.
+priv fn fetched(all: [(str, str)], host: str, how: Make) -> Vec<Option<Vec<u8>>> needs { trade.Net, std.tasks.Tasks, std.sys.Stdio } {
+    let got = std.tasks.for_n_bounded(all.len, LANES) { i =>
+        one(all[i].1, host, how)
+    }
+    let out: Vec<Option<Vec<u8>>> = []
+    let i: u64 = 0
+    for g in move got {
+        match move g {
+            .Ok(b) => out.push(.Some(b)),
+            .Err(why) => { std.sys.Stdio.eprintln("skipped ${all[i].0}: $why"); out.push(.None) },
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn one(address: str, host: str, how: Make) -> Result<Vec<u8>, str> needs { trade.Net } {
+    if !address.starts_with(host) { return .Err("no picture") }
+    let r = trade.Net.send(trade.Request { url: address.clone(), seconds: 20, most: 4_000_000 }) catch { trade.Offline { why } => return .Err(why) }
+    if r.status != 200 { return .Err("status ${r.status}") }
+    let out = try { made(how, image.decode(r.body, image.Caps.default())?)? } catch { _ => return .Err("not a picture") }
+    .Ok(out)
+}
+
+/// Some pictures may be missing for a day; a file with nearly none is worse than the old one.
+priv fn enough(got: u64, of_: u64) fails { Bad } {
+    if got == 0 || got * 10 < of_ * 8 { fail Bad { what: "only $got of $of_ pictures came; nothing was saved" } }
+}
+
+priv fn icons(to: str, only: u64) -> str needs { trade.Net, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { trade.Offline, Bad, zip.Error, std.sys.IoError } {
+    let all: Vec<(str, str)> = []
+    for p in trade.fetch(trade.leagues()?[0])?.images.entries() { if p.1.starts_with(NINJA) { all.push(p.clone()) } }
+    all.sort_by({ (a: (str, str), b: (str, str)) -> Ordering => a.0.cmp(b.0) })
+    all.truncate(only)
+    let (names, points) = (Vec.new<str>(), Vec.new<u8>())
+    let i: u64 = 0
+    for g in fetched(all, NINJA, .Icon) {
+        if g is .Some(b) { names.push(all[i].0.clone()); points.push_bytes(b) }
+        i += 1
+    }
+    enough(names.len(), all.len())?
+    let out = Arrays.new()
+    out.texts("names", names)?
+    out.put("icons", "|u1", [names.len(), 24, 24, 3], points)?
+    std.sys.Fs.write_atomic("$to/icons.npz", out.pack())?
+    "${names.len()} icons saved"
+}
+
+/// What the crafting adviser and its windows show.
+priv fn crafting(name: str) -> bool {
+    let rest = if name.starts_with("Greater ") { name[8..].clone() } else if name.starts_with("Perfect ") { name[8..].clone() } else { name.clone() }
+    for w in ["Orb of", "Regal", "Exalted", "Chaos", "Divine", "Vaal Orb", "Fracturing"] { if rest.starts_with(w) { return true } }
+    for w in ["Omen of", "Artificer's Orb", "Hinekora"] { if name.starts_with(w) { return true } }
+    for w in ["Flux", "Catalyst", "Scrap", "Whetstone", "Etcher"] { if name.ends_with(w) { return true } }
+    false
+}
+
+/// The names of everything used for crafting, from the facts of the game.
+priv fn for_crafting(data: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, Bad } {
+    let text_ = std.compress.gzip.decompress(std.sys.Fs.read("$data/sheet.json.gz")?, 200_000_000) catch { _ => fail Bad { what: "sheet.json.gz is broken" } }
+    let facts = std.json.Value.parse_bytes(text_) catch { _ => fail Bad { what: "sheet.json.gz is broken" } }
+    let names: Set<str> = Set.new()
+    for name in keys_of(facts, "items") { if crafting(name) { let _ = names.insert(name.clone()) } }
+    if facts.get_view("craft") is .Some(c) {
+        for g in list(c, "groups") { for e in list(g, "ess") { first(e, mut names) } }
+        for b in list(c, "bones") { first(b, mut names) }
+        for m in list(c, "marks") { first(m, mut names) }
+    }
+    let out = names.items()
+    out.sort()
+    out
+}
+
+priv fn list(v: std.json.Value, key: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if v.get_view(key) is .Some(l) { for i in 0..l.len() { if l.at_view(i) is .Some(x) { out.push(x.to_owned()) } } }
+    out
+}
+
+priv fn keys_of(v: std.json.Value, key: str) -> Vec<str> {
+    if v.get_view(key) is .Some(own) && own is .Object { keys, .. } { return keys.view_of().to_vec() }
+    []
+}
+
+priv fn first(v: std.json.Value, mut names: Set<str>) { if v.at_view(0) is .Some(x) { if x.as_str() is .Some(s) { let _ = names.insert(s) } } }
+
+priv fn craft(data: str, to: str, only: u64) -> str needs { trade.Net, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { trade.Offline, Bad, zip.Error, std.sys.IoError } {
+    let images = trade.fetch(trade.leagues()?[0])?.images
+    let (all, without) = (Vec.new<(str, str)>(), Vec.new<str>())
+    for name in for_crafting(data)? {
+        let address = images.get_cloned(name) ?? ""
+        if address.starts_with(NINJA) { all.push((name.clone(), address)) } else { without.push(name.clone()) }
+    }
+    all.truncate(only)
+    let got = fetched(all, NINJA, .Craft)
+    let (names, files) = (Vec.new<(str, str)>(), zip.Archive.new())
+    let (list_, n) = (zip.Archive.new(), 0u64)
+    for i in 0..got.len() {
+        if got[i] is .Some(b) {
+            names.push((all[i].0.clone(), "$n.webp"))
+            files.put("$n.webp", b, .Stored)?
+            n += 1
+        } else { without.push(all[i].0.clone()) }
+    }
+    enough(n, all.len())?
+    list_.put("names.json", std.bytes.of_str(index(names)), .Stored)?       // the list comes first
+    for i in 0..n { list_.put("$i.webp", files.bytes("$i.webp", zip.Options.default())?, .Stored)? }
+    std.sys.Fs.write_atomic("$to/craft_icons.zip", zip.Archive.to_bytes(list_))?
+    let few = ""
+    for i in 0..std.num.min(without.len(), 12) { few.push(if i == 0 { ": " } else { ", " }); few.push(without[i]) }
+    "$n pictures saved, ${without.len()} have none$few"
+}
+
+/// name -> file, as JSON.
+priv fn index(names: [(str, str)]) -> str {
+    let out = "{"
+    for n in names { out.push("${if out.len() > 1 { ", " } else { "" }}${std.json.Value.Str(n.0.clone()).encode()}: \"${n.1}\"") }
+    out.push("}")
+    out
+}
+
+priv fn uniques(to: str, only: u64) -> str needs { trade.Net, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { trade.Offline, Bad, zip.Error, std.sys.IoError } {
+    let found: Map<str, str> = Map.new()
+    for page in trade.unique_pages(trade.leagues()?[0])? {
+        for line in list(page.data, "lines") {
+            let (name, base) = (text_in(line, "name"), text_in(line, "baseType"))
+            // reworked copies look different from what drops
+            if found.contains(name) && (base.starts_with("Runeforged ") || base.starts_with("Runemastered ")) { continue }
+            found.insert(name, text_in(line, "icon"))
+        }
+    }
+    let all: Vec<(str, str)> = found.entries()
+    all.sort_by({ (a: (str, str), b: (str, str)) -> Ordering => a.0.cmp(b.0) })
+    all.truncate(only)
+    let got = fetched(all, POECDN, .Unique)
+    let (names, files, have) = (Vec.new<(str, str)>(), zip.Archive.new(), 0u64)
+    for i in 0..got.len() {
+        // a unique without a picture stays in the list: its name has to be known all the same
+        names.push((all[i].0.clone(), if got[i].is_some() { "$i.webp" } else { "" }))
+        if got[i] is .Some(b) { files.put("$i.webp", b, .Stored)?; have += 1 }
+    }
+    enough(have, all.len())?
+    files.put("names.json", std.bytes.of_str(index(names)), .Stored)?
+    std.sys.Fs.write_atomic("$to/uniques.zip", zip.Archive.to_bytes(files))?
+    "$have of ${names.len()} pictures saved"
+}
+
+priv fn text_in(v: std.json.Value, key: str) -> str { if v.get_view(key) is .Some(x) { x.as_str() ?? "" } else { "" } }
+
+/// The map symbols that data/bonuses.json names, and a few that the reader always needs.
+priv fn map(data: str, folder: str, to: str) -> str needs { std.sys.Fs } fails { Bad, zip.Error, std.sys.IoError } {
+    let have: Map<str, str> = Map.new()
+    for e in std.sys.Fs.list(folder)? {
+        if !e.name.ends_with(".dds") { continue }
+        let name = e.name.replace(".dds", "").replace("WorldMapContent", "").replace("WorldMap", "")
+        have.insert(move name, "$folder/${e.name}")
+    }
+    let table = std.json.Value.parse(std.sys.Fs.read_text("$data/bonuses.json")?) catch { _ => fail Bad { what: "bonuses.json is broken" } }
+    let need: Set<str> = Set.new()
+    for n in ["Boss", "BossDone", "RareMonster", "RareMonsterDone", "QuestionMark", "QuestionMarkDone"] { need.insert(n.clone()) }
+    if table.get_view("symbols") is .Some(symbols) {
+        for key in keys_of(table, "symbols") {
+            let .Some(s) = symbols.get_view(key) else { continue }
+            for which in ["open", "done"] { for n in list(s, which) { if n.as_str() is .Some(x) { need.insert(x) } } }
+        }
+    }
+    // symbols that only one act has tell which act it is; act 6 borrows this one from act 2
+    let marks_ = keys_of(table, "marks")
+    for n in have.keys_view() {
+        let act = n.len() > 5 && n.starts_with("Act") && std.text.is_ascii_digit(n.byte(3)) && n.byte(4) == '_'
+        if act && !n.contains("Border") && !n.contains("Essence") && marks_.contains(n) { need.insert(n.clone()) }
+    }
+    let (names, missing) = (need.items(), "")
+    names.sort()
+    for n in names { if !have.contains(n) { missing.push(" $n") } }
+    if !missing.is_empty() { fail Bad { what: "not found:$missing" } }
+    let (points, side) = (Vec.new<u8>(), 0u32)
+    for n in names {
+        let img = dds(std.sys.Fs.read(have.get_cloned(n) ?? "")?)?
+        if side == 0 { side = img.w }
+        if img.w != side || img.h != side { fail Bad { what: "$n is ${img.w} x ${img.h}, others are $side x $side" } }
+        points.push_bytes(img.pixels)
+    }
+    let out = Arrays.new()
+    out.texts("names", names)?
+    out.put("icons", "|u1", [names.len(), side.to_u64(), side.to_u64(), 4], points)?
+    let file = out.pack()
+    std.sys.Fs.write_atomic("$to/mapicons.npz", file)?
+    "${names.len()} symbols, ${file.len()} bytes"
+}
+
+/// The rows of the table MinimapIcons: a beacon that still has its crystal (IncursionArchitectUpgrade), and one without
+/// (IncursionEncounterComplete).
+const BEACONS: [u32; 2] = [37, 993]
+
+priv fn marks(player: str, world: str, to: str) -> str needs { std.sys.Fs } fails { Bad, zip.Error, std.sys.IoError, image.Error } {
+    let icons_ = dds(std.sys.Fs.read(player)?)?
+    let scene = image.decode(std.sys.Fs.read(world)?, image.Caps.default())?
+    let beacon: Vec<u8> = []
+    for n in BEACONS {
+        let (x, y) = (n % 14 * 64, n / 14 * 64)
+        if x + 64 > icons_.w || y + 64 > icons_.h { fail Bad { what: "$player has no icon number $n" } }
+        beacon.push_bytes(image.crop(icons_, image.Rect { x, y, w: 64, h: 64 })?.pixels)
+    }
+    if scene.w < 370 || scene.h < 64 { fail Bad { what: "$world is too small" } }
+    // both ends of the golden plaque in the middle of the upper edge; the title between them changes
+    let plaque: Vec<u8> = []
+    for left in [scene.w / 2 - 185, scene.w / 2 + 110] {
+        let end = image.crop(scene, image.Rect { x: left, y: 8, w: 75, h: 56 })?
+        for i in 0..end.pixels.len() / 4 { plaque.push(brightness(end.pixels[i * 4..i * 4 + 3])) }
+    }
+    let out = Arrays.new()
+    out.put("beacon", "|u1", [2, 64, 64, 4], beacon)?
+    out.put("plaque", "|u1", [2, 56, 75], plaque)?
+    std.sys.Fs.write_atomic("$to/marks.npz", out.pack())?
+    "marks.npz saved"
+}
+
+/// As Pillow weighs the colours.
+priv fn brightness(p: [u8]) -> u8 { ((p[0].to_u32() * 19595 + p[1].to_u32() * 38470 + p[2].to_u32() * 7471 + 0x8000) >> 16).to_u8() }

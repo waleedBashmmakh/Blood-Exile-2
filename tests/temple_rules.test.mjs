@@ -1,4 +1,4 @@
-// The temple planner may only propose what the game accepts. Run by tests/test_temple.py, or: node --test tests/temple_rules.test.mjs
+// The temple planner may only propose what the game accepts. Run: node --test tests/temple_rules.test.mjs
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { afterRun, atlasRules, coord, eligible, options, paths, place, reachable, start, tile, turnCards } from '../temple/engine.mjs'

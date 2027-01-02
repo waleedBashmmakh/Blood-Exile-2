@@ -5,12 +5,14 @@
 Writes cases/sheet.json, cases/history.json and cases/tracker.json, and ../app/cases/sheet.json with every word the
 Python window shows. A row is stored as a checksum of all its fields, so that every page fits in a small file.
 """
+import calendar
 import hashlib
 import json
 import random
 import re
 import sys
 import tempfile
+import time
 import zlib
 from pathlib import Path
 
@@ -368,6 +370,11 @@ def written():
            ("+", b'Generating level  area "X"\nGenerating level 3 area ""\nGenerating level 3 area "Generating level 4 area "Y"\nGenerating level 5 area "open\nGenerating level 6 area "G1_4" with seed x\n'),
            ("+", b'poe2_production/tags/ poe2_production/tags/2.0.0b/ poe2_production/tags/\n] : a b (T) is now level 9\n] : (T) is now level 9\n] : c () is now level 9\n] : \xc3\x96l (T x) is now level 2\n'),
            ("+", b'Generating level 7 area "G2_1" ] : a\xffb (T) is now level 8\n] : a\xffb (T) is now level 9\nno end] : a\xffb (T) is now level 10'), ("=", b""), ("+", b"\n"), ("+", b'Generating level 1 area "G1_1"\n] : New (T) is now level 2')]
+    # when a character was picked: the last line of a connection, and not one of the chat
+    came = lambda when, text="] Async connecting to x.login.example:1": ("+", f"{when} 2253 2d9 [DEBUG Client 1{text}\n".encode())
+    yield [("+", b"x] Async connecting to a\n"), came("2026/12/31 01:44:34"), ("+", b'2026/12/31 01:44:50 2254 2d9 [DEBUG Client 1] Generating level 65 area "HideoutDivine" with seed 1\n'),
+           came("2026/12/31 02:00:00", "] #somebody: Async connecting to nothing"), came("2026/12/31 03:00:00"), came("at 2026/12/31 04:00:00"), ("+", b"2026/12/31 05:00:00 1 a [DEBUG Client 1] Async conn"),
+           ("+", b"ecting to y\n2026/12/31 05:00:01 1 a [DEBUG Client 1] Async connecting to\n] Async connecting to z\n"), ("=", b"2026/06/30 23:59:59 ] Async connecting to y\n"), ("+", b"2026/07/01 00:00:00] Async connecting to y\n")]
 
 
 def made(rng):
@@ -414,7 +421,7 @@ def follow(steps, folder, seen):
         with open(log, "ab" if how == "+" else "wb") as f:
             f.write(text)
         out.append(short({"new": how == "=", "text": text.decode("latin-1"), "changed": h.read(), "at": h.at, "zone": h.zone, "now": h.now and h.now.name, "mine": [c.name for c in h.mine],
-                    "went": p.read(), "place": [p.code, str(p.level), p.version, str(p.seed), str(p.at)]}))
+                    "went": p.read(), "place": [p.code, str(p.level), p.version, str(p.seed), str(p.at), str(int(p.login and calendar.timegm(time.localtime(p.login))))]}))
     chars = [*h.mine, *([h.now] if h.now and not h.now.name else [])]
     return {"steps": out, "seen": seen, "characters": [someone(c, seen) for c in chars]}
 

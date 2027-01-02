@@ -1,0 +1,18 @@
+/// A second start of the program: the one that runs shows itself, and the new one ends.
+namespace app.second
+
+pub const OLDER: str = "An older version is running already.\n\nLook for its icon by the clock (Windows may hide it behind the ^), right-click it and choose Quit. Then start this one again."
+
+/// Takes the place of the one that runs, until the lock is released. `.None`: one runs already and was told, so this one has
+/// to end. folder: of this version's settings; python: of those of the Python version, which has the same shortcuts.
+pub fn enter(folder: str, python: str, version: str) -> Option<win.Lock> needs { win.Windows } {
+    let mine = win.Lock.take("$folder/running.lock")
+    if move mine is .Some(lock) {
+        if !win.Lock.held("$python/running.lock") { return .Some(move lock) }
+        lock.release()
+        if !win.knock_python(python, version) { win.say(OLDER, false) }
+        return .None
+    }
+    if !win.knock(folder, version) { win.say(OLDER, false) }
+    .None
+}

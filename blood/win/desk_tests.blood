@@ -53,6 +53,7 @@ test "where the menu was asked for, also left of the main screen" {
     let at = (0xFB50u64) | (0x0123u64 << 16)        // x = -1200, y = 291
     assert event_of(MSG_TRAY, at, 0x1007B, 0) == .Some(.MenuWanted { x: -1200, y: 291 })
     assert event_of(0x001A, 0, 0, 0).is_none() && event_of(0, 0, 0, 0).is_none()
+    assert event_of(0x0010, 0, 0, 0) == .Some(.Leave)
 }
 
 test "waiting ends with an event and sleeps without one" {

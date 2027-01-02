@@ -123,6 +123,53 @@ fn Cases.plan(c: Cases, mut r: Report, at: str, p: Plan, w: std.json.Value) {
     if kinds.len() == all.len() { for i in 0..kinds.len() { c.plan(mut r, "$at ${kinds[i]}:", p.ways[i].1, nth(nth(ways, i), 1)) } }
 }
 
+/// Wishes as the places they have in the list, with their tiers.
+fn places(goals: [items.Goal], some: [items.Goal]) -> str {
+    let out: Vec<str> = []
+    for g in some { out.push("${goals.find_index({ x => x.keys == g.keys }) ?? 99} T${g.tier}") }
+    std.text.join(out, ", ")
+}
+
+fn places_of(v: std.json.Value) -> str {
+    let out: Vec<str> = ["${whole(nth(nth(v, i), 0))} T${whole(nth(nth(v, i), 1))}" for i in 0..v.len()]
+    std.text.join(out, ", ")
+}
+
+/// Whether the item has failed, and what the budget is enough for.
+fn Cases.verdict(c: Cases, mut r: Report, at: str, p: Plan, w: std.json.Value) {
+    let (says, good) = verdict(p)
+    r.same("$at verdict", "$says $good", "${c.word(nth(part(w, "says"), 0))} ${whole(nth(part(w, "says"), 1))}")
+    r.same("$at looked", "${p.looked}", "${part(w, "looked").as_bool() ?? false}")
+    let within = part(w, "within")
+    let mine: Vec<str> = ["${x.2} (${places(p.goals, x.1)})" for x in p.within]
+    let its: Vec<str> = ["${c.word(nth(nth(within, i), 2))} (${places_of(nth(nth(within, i), 1))})" for i in 0..within.len()]
+    r.same("$at within", std.text.join(mine, " | "), std.text.join(its, " | "))
+    if mine.len() == its.len() { for i in 0..mine.len() { r.near("$at ${mine[i]}", p.within[i].0, real(nth(nth(within, i), 0))) } }
+    let .Some(o) = p.odds else { r.same("$at odds", "none", if w.get_view("odds").is_some() { "some" } else { "none" }); return }
+    let .Some(x) = w.get_view("odds") else { r.wrong.push("$at: odds ${o.state}, Python has none"); return }
+    r.same("$at state", o.state, c.word(nth(x, 0)))
+    let names = ["own", "now", "full", "half", "share"]
+    let all = [o.own, o.now, o.full, o.half, o.share]
+    for i in 0..5u64 { r.near("$at odds ${names[i]}", all[i], real(nth(x, i + 1))) }
+    r.same("$at without", std.text.join(o.without, " | "), c.list(nth(x, 6)))
+    let near = nth(x, 7)
+    if o.near is .Some(n) && near.len() > 0 {
+        r.near("$at near chance", n.chance, real(nth(near, 0)))
+        r.near("$at near share", n.share, real(nth(near, 1)))
+        r.same("$at near without", std.text.join(n.without, " | "), c.list(nth(near, 2)))
+        r.same("$at near wishes", places(p.goals, n.goals), places_of(nth(near, 3)))
+    } else { r.same("$at near", "${o.near.is_some()}", "${near.len() > 0}") }
+    let risks = nth(x, 8)
+    r.same("$at risks", "${o.risks.len()}", "${risks.len()}")
+    if o.risks.len() == risks.len() {
+        for i in 0..risks.len() {
+            r.same("$at risk $i", "${o.risks[i].name} ${o.risks[i].final}", "${c.word(nth(nth(risks, i), 0))} ${nth(nth(risks, i), 3).as_bool() ?? false}")
+            r.near("$at ${o.risks[i].name} loses", o.risks[i].lose, real(nth(nth(risks, i), 1)))
+            r.near("$at after ${o.risks[i].name}", o.risks[i].after, real(nth(nth(risks, i), 2)))
+        }
+    }
+}
+
 /// The modifier of this number and origin in a pool.
 fn mod_of(pool: items.Pool, id: i64, source: str) -> Option<items.Mod> {
     for l in pool.ladders.values_view() {
@@ -144,7 +191,7 @@ fn item_of(v: std.json.Value, pool: items.Pool) -> items.Item {
 }
 
 fn day_prices() -> Map<str, f64> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
-    let v = std.json.Value.parse(std.sys.Fs.read_text("../tests/craft_prices.json")?)?
+    let v = std.json.Value.parse(std.sys.Fs.read_text("fixtures/craft_prices.json")?)?
     let out: Map<str, f64> = Map.new()
     if v is .Object { keys, values } { for i in 0..keys.len() { out.insert(keys[i].clone(), real(values[i])) } }
     out
@@ -165,21 +212,22 @@ fn compare(path: str, loud: bool) -> Report needs { std.sys.Fs, std.sys.Stdio } 
         let item = item_of(v, a.pool(facts, text(part(v, "base")))?)
         let goals: Vec<items.Goal> = [wish_of(nth(part(v, "goals"), k)) for k in 0..part(v, "goals").len()]
         let which = text(part(v, "prices"))
-        let early: Vec<(f64, u64)> = []
+        let early: Vec<(f64, str)> = []
         let before = r.wrong.len()
         let worst = r.worst
         r.worst = 0.0
         let t = std.perf.now_ns()
-        let p = a.plan(facts, item, goals, if which == "" { day } else if which == "usual" { common } else { none }, real(part(v, "stamp")), real(part(v, "ask_cost")), { => false }, { p => early.push((p.total, p.ways.len())) }) catch { Stopped { .. } => Plan { item: item.clone(), trouble: "stopped" } }
+        let p = a.plan(facts, item, goals, if which == "" { day } else if which == "usual" { common } else { none }, real(part(v, "stamp")), real(part(v, "ask_cost")), { => false }, { p => early.push((p.total, "${p.ways.len()} ${if p.odds.is_some() { "1" } else { "0" }} ${p.within.len()}")) }, real(part(v, "budget"))) catch { Stopped { .. } => Plan { item: item.clone(), trouble: "stopped" } }
         let ms = (std.perf.now_ns() - t) / 1000000
         let at = "$i ${item.base} ${item.rarity} ${item.level}"
         c.plan(mut r, at, p, part(v, "plan"))
+        c.verdict(mut r, at, p, v)
         let its = part(v, "early")
         r.same("$at early", "${early.len()}", "${its.len()}")
         if early.len() == its.len() {
             for k in 0..early.len() {
                 r.near("$at early total", early[k].0, real(nth(nth(its, k), 0)))
-                r.same("$at early ways", "${early[k].1}", "${whole(nth(nth(its, k), 1))}")
+                r.same("$at early $k", early[k].1, "${whole(nth(nth(its, k), 1))} ${whole(nth(nth(its, k), 2))} ${whole(nth(nth(its, k), 3))}")
             }
         }
         let plain = part(v, "plain")            // where crafting.py as it is goes another way, ours must not be the dearer one
@@ -192,11 +240,13 @@ fn compare(path: str, loud: bool) -> Report needs { std.sys.Fs, std.sys.Stdio } 
     r
 }
 
+@timeout(ms: 120000)
 test "rings" { provide { std.sys.Host } { assert compare("craft/cases/rings.json", false)?.wrong.is_empty() } }
 test "amulets and belts" { provide { std.sys.Host } { assert compare("craft/cases/amulets.json", false)?.wrong.is_empty() } }
 test "armour" { provide { std.sys.Host } { assert compare("craft/cases/armour.json", false)?.wrong.is_empty() } }
 test "weapons" { provide { std.sys.Host } { assert compare("craft/cases/weapons.json", false)?.wrong.is_empty() } }
 test "jewels" { provide { std.sys.Host } { assert compare("craft/cases/jewels.json", false)?.wrong.is_empty() } }
+@timeout(ms: 120000)
 test "questions by chance" { provide { std.sys.Host } { assert compare("craft/cases/luck.json", false)?.wrong.is_empty() } }
 
 /// What stops the way; or questions that are not kept: CRAFT_CASES names a file that cases.py wrote elsewhere.

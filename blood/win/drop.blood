@@ -1,0 +1,38 @@
+/// Files that are dropped onto a window of ours, for example a picture out of the Explorer.
+namespace win
+
+const MSG_DROP: u32 = 0x0233
+const MSG_FILES: u32 = 0x8005
+
+/// The window takes files from now on; they arrive as `Event.Dropped`. The user interface knows nothing of files and throws
+/// the message away. To look for it first is not enough: from another program it comes a moment after it ended our sleep.
+/// So it is caught in front of the window's own procedure. Once for each window, on its own thread.
+pub fn take_files(hwnd: u64) needs { Os } {
+    Os.accept_files(hwnd, 1)
+    let _ = Os.set_procedure(hwnd, -4, Os.drop_proc())
+}
+
+@c_fn("win_drop_proc")
+pub fn on_drop_message(hwnd: u64, msg: u32, w: u64, l: i64) -> i64 needs { Os } {
+    if msg != MSG_DROP { return Os.call_procedure(Os.class_word(hwnd, -24), hwnd, msg, w, l) }          // the one all windows of its kind have
+    let pid: u32 = 0
+    let thread = Os.window_process(hwnd, mut pid)
+    for d in our_windows(DESK_CLASS) { if Os.window_process(d, mut pid) == thread && Os.post(d, MSG_FILES, w, 0) != 0 { return 0 } }
+    Os.drop_done(w)
+    0
+}
+
+/// The names in such a message, which is done with then. No copy of the files is made, and none is opened.
+priv fn files_of(h: u64) -> Vec<str> needs { Os } {
+    let out: Vec<str> = []
+    let none: [u16; 1] = [0]
+    let n = Os.dropped_file(h, 0xFFFF_FFFF, mut none, 0)
+    for i in 0..n {
+        let name: Vec<u16> = Vec.filled<u16>(Os.dropped_file(h, i, mut none, 0).to_u64() + 1, 0)
+        let long = name.len().to_u32()
+        let _ = Os.dropped_file(h, i, mut name, long)
+        out.push(narrow(name))
+    }
+    Os.drop_done(h)
+    out
+}

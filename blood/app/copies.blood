@@ -1,0 +1,33 @@
+/// Who a copied item is for. Several programs can have the game copy the item under the mouse; a window of ours opens only
+/// when the player asked us.
+namespace app.copies
+
+/// Others: another program copied it, or nobody asked. Then the clipboard is not even looked at.
+@derive(Copy, Eq, Show) pub enum For { Others, Price, Advice }
+
+/// What is known in the moment something is copied.
+@derive(Copy) pub struct Asked {
+    /// Alt+C was pressed a moment ago
+    pub ours: bool = false
+    /// Ctrl and Alt are held, or were just now: with them the game names every modifier
+    pub both: bool = false
+    /// the keys of another price app are down, or were just now
+    pub others: bool = false
+    /// nothing attacks here, so the adviser works
+    pub may: bool = true
+    /// the settings: our prices are switched on, and Ctrl+C asks for one
+    pub prices: bool = true
+    pub ask: bool = true
+}
+
+pub fn Asked.who(a: Asked) -> For {
+    if a.others && !a.ours { return .Others }
+    // with our prices off another app may copy with Ctrl+Alt+C itself: then only our own Alt+C counts
+    if a.may && (a.ours || a.prices && a.both) { .Advice } else if a.prices && a.ask { .Price } else { .Others }
+}
+
+/// The same once the text is known: only Ctrl+Alt+C names the modifiers, also when it was over before the copy came.
+pub fn Asked.what(a: Asked, text: str) -> For {
+    let who = a.who()
+    if who == .Price && a.may && text.contains("\n{ ") { .Advice } else { who }
+}

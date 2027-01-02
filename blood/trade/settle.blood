@@ -1,0 +1,183 @@
+/// How a newer version takes the place of this one. A program that runs cannot be written over, so this happens in turns:
+///
+/// 1. The running program unpacks the new one beside itself (`update.part`), lets it look at its own data (`--check`), and only
+///    then names the folder `update.new` (`download`). Until here nothing of the old version is touched.
+/// 2. It starts the new one from there (`--settle`, `restart`) and ends.
+/// 3. The new one waits for that, moves the old data to `update.old` and its own into their place, and writes its own program
+///    over the old one in a single step (`settle`). If something is in the way it puts everything back. Then it starts
+///    the program from its usual place and ends.
+/// 4. The next start clears away what is left (`tidy`).
+///
+/// The program in the folder can be started at every moment: when the power goes in the middle, the next start goes on
+/// where it stopped (`resumed`).
+namespace trade
+
+/// The program's file, in the package and for updates.
+pub const PROGRAM: str = "Blood Exile 2.exe"
+/// Where the new version waits, and where the old one is kept until the new one runs.
+pub const NEW: str = "update.new"
+priv const PART: str = "update.part"
+priv const OLD: str = "update.old"
+/// The new version's file after its work, as a sign: all is done, or the old files have to go back to their place.
+priv const DONE: str = "done"
+priv const UNDO: str = "undo"
+/// What only the versions up to 1.6.0 need from an app.zip. They were written in another language.
+priv fn for_older(name: str) -> bool { name == "overlay.py" || name == "requirements.txt" }
+
+/// Other programs, as far as an update needs them. A service, so that a test starts nothing.
+pub shareable service Programs {
+    /// Starts one and does not wait for it. False: Windows refused.
+    fn start(program: str, args: Vec<str>) -> bool
+    /// Runs one to its end. False: it did not say that all is well, or took longer than a minute.
+    fn good(program: str, args: Vec<str>) -> bool
+    /// The number of this process, and whether another one still runs.
+    fn me() -> u64
+    fn runs(process: u64) -> bool
+    /// Waits a quarter of a second.
+    fn pause()
+}
+
+pub layer Programs.Windows: Programs needs { std.sys.Process, std.sys.Clock } {
+    fn start(program: str, args: Vec<str>) -> bool {
+        let c = std.sys.command(program)
+        for a in args { std.sys.arg(mut c, a) }
+        std.sys.in_dir(mut c, above(program) catch { _ => "" })
+        let child = std.sys.spawn_io(c, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: false, detached: true }) catch { std.sys.IoError { .. } => return false }
+        match std.sys.IoChild.detach(move child) {
+            .Ok(_) => true,
+            .Err(e) => {
+                let std.sys.IoDetachError { child: left, .. } = move e
+                std.sys.IoChild.abort(move left)
+                false
+            },
+        }
+    }
+    fn good(program: str, args: Vec<str>) -> bool {
+        let c = std.sys.command(program)
+        for a in args { std.sys.arg(mut c, a) }
+        c.timeout_ns = 60_000_000_000
+        let out = std.sys.Process.run_status(c) catch { std.sys.IoError { .. } => return false }
+        out.status == .Code { code: 0 }
+    }
+    fn me() -> u64 { std.sys.Process.pid().to_u64() }
+    fn runs(process: u64) -> bool {
+        try { std.sys.Process.kill(process, 0)?; true } catch { std.os.Errno { .. } => false }
+    }
+    fn pause() { std.sys.Clock.sleep(std.time.Duration { ns: 250_000_000 }) }
+}
+
+/// Something may still hold a file for a moment: the program that ends, or a virus scanner. 15 seconds.
+priv fn moved(from: str, to: str) -> bool needs { std.sys.Fs, Programs } {
+    for _ in 0..60u64 {
+        let done = try { std.sys.Fs.rename(from, to)?; true } catch { std.sys.IoError { .. } => false }
+        if done { return true }
+        Programs.pause()
+    }
+    false
+}
+
+priv fn present(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+
+/// Whether a new version waits that did not get to its place yet.
+pub fn unfinished(here: str) -> bool needs { std.sys.Fs } { present(joined(joined(here, NEW), PROGRAM)) }
+
+/// Starts the new version, which waits for this program to end and then takes its place. False: it cannot be started,
+/// and this version stays; then it is not tried again.
+pub fn restart(here: str) -> bool needs { std.sys.Fs, Programs } {
+    let new = joined(here, NEW)
+    if Programs.start(joined(new, PROGRAM), ["--settle", "${Programs.me()}"]) { return true }
+    std.sys.Fs.remove_tree(new) catch { std.sys.IoError { .. } => () }
+    false
+}
+
+/// The new version's part, run from `here/update.new`. old: the process that has to end first. True: it stands in its place.
+pub fn settle(here: str, old: u64) -> bool needs { std.sys.Fs, Programs } {
+    let waited: u64 = 0
+    while Programs.runs(old) || !idle(joined(here, PROGRAM)) {
+        if waited == 240 { return false }                   // it stays open; the next start tries again
+        waited += 1
+        Programs.pause()
+    }
+    let alone = std.sys.Fs.try_lock_path(joined(here, "update")) catch { std.sys.IoError { .. } => return false }
+    let .Some(lock) = move alone else { return false }      // started twice: the other one does it
+    defer std.sys.Fs.Lock.release(move lock)
+    if !unfinished(here) { return false }
+    let done = swapped(here)
+    // this file is the sign that there is something to do; where it goes says what is left to do
+    let kept = joined(here, OLD)
+    let sign = joined(kept, if done { DONE } else { UNDO })
+    let _ = moved(joined(joined(here, NEW), PROGRAM), sign)
+    if !done { put_back(here) }
+    let _ = Programs.start(joined(here, PROGRAM), ["--stay"])
+    done
+}
+
+/// Whether nobody runs this program: Windows lets nobody write to one that runs.
+priv fn idle(program: str) -> bool needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(program, .ReadWrite) catch { std.sys.IoError { kind, .. } => return kind is .NotFound }
+    std.sys.Fs.close_quiet(move fd)
+    true
+}
+
+priv fn swapped(here: str) -> bool needs { std.sys.Fs, Programs } {
+    let (new, kept) = (joined(here, NEW), joined(here, OLD))
+    let program = joined(here, PROGRAM)
+    let all = std.sys.Fs.list(new) catch { std.sys.IoError { .. } => return false }
+    std.sys.Fs.make_dir_all(kept) catch { std.sys.IoError { .. } => return false }
+    for e in all {
+        if e.name == PROGRAM { continue }
+        let (now, was) = (joined(here, e.name), joined(kept, e.name))
+        if present(now) && !present(was) && !moved(now, was) { return false }
+        if present(now) { std.sys.Fs.remove_tree(now) catch { std.sys.IoError { .. } => return false } }
+        if !moved(joined(new, e.name), now) { return false }
+    }
+    // the program itself is never away, not even for a moment
+    let beside = "$program.new"
+    let _ = std.sys.Fs.copy_file(joined(new, PROGRAM), beside) catch { std.sys.IoError { .. } => return false }
+    if moved(beside, program) { return true }
+    std.sys.Fs.remove(beside) catch { std.sys.IoError { .. } => () }
+    false
+}
+
+/// The old version's files back to where they were.
+priv fn put_back(here: str) needs { std.sys.Fs, Programs } {
+    let kept = joined(here, OLD)
+    for e in std.sys.Fs.list(kept) catch { std.sys.IoError { .. } => return } {
+        if e.name == DONE || e.name == UNDO { continue }
+        let now = joined(here, e.name)
+        std.sys.Fs.remove_tree(now) catch { std.sys.IoError { .. } => continue }
+        let _ = moved(joined(kept, e.name), now)
+    }
+    let _ = moved(joined(kept, UNDO), joined(kept, DONE))
+}
+
+/// At the start of the program in its usual place: goes on with an update that stopped in the middle. True: the new version
+/// has taken over, and this one ends.
+pub fn resumed(here: str) -> bool needs { std.sys.Fs, Programs } {
+    if present(joined(joined(here, OLD), UNDO)) { put_back(here) }
+    unfinished(here) && restart(here)
+}
+
+/// Clears away what an update left, and the other language's program of the versions up to 1.6.0. What cannot go yet goes
+/// after the next start. To be called on a thread of its own: these are thousands of files.
+pub fn tidy(here: str) needs { std.sys.Fs } {
+    if unfinished(here) { return }
+    for name in [PART, OLD, NEW, ".update.lock"] { std.sys.Fs.remove_tree(joined(here, name)) catch { std.sys.IoError { .. } => () } }
+    after_python(here)
+}
+
+/// An installation of 1.6.0 or older has this program in its folder `app`, and beside that a whole Python. Its Start.cmd
+/// leads here by now (the build wrote that into app.zip), so nobody needs the rest.
+priv fn after_python(here: str) needs { std.sys.Fs } {
+    let root = above(here) catch { _ => return }
+    let start = std.sys.Fs.read_text(joined(root, "Start.cmd")) catch { _ => return }
+    if last_part(here) != "app" || !start.contains("app\\$PROGRAM") { return }
+    let (runtime, gone) = (joined(root, "runtime"), joined(root, "runtime.old"))
+    if present(joined(runtime, "pythonw.exe")) && present(joined(root, "start.py")) {
+        std.sys.Fs.rename(runtime, gone) catch { std.sys.IoError { .. } => return }          // in use: it is still ending
+    }
+    if !present(gone) { return }
+    for name in ["app.old", "app.new", "app.part", "start.py", "app/overlay.py", "app/requirements.txt", "app/__pycache__", "runtime.old"] {
+        std.sys.Fs.remove_tree("$root/$name") catch { std.sys.IoError { .. } => () }
+    }
+}

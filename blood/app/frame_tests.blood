@@ -127,18 +127,18 @@ test "the frame sits on the item and leaves with it" {
         assert (s.at.x - x).abs() + (s.at.y - y).abs() < 5.0
         assert f.is_at(eyes.Rect { x: s.at.x + 20.0, ..s.at }) && !f.is_at(eyes.Rect { x: s.at.x + 40.0, ..s.at })
         let away = (30i64, 30i64)
-        assert f.watch(away, true, .Some(game), 10.0, { r => part(picture, game, r) })
+        assert f.watch(away, true, true, .Some(game), 10.0, { r => part(picture, game, r) })
         assert f.shown && !f.quiet && f.words == "Use Chaos Orb"
-        assert f.watch(away, true, .Some(game), 11.0, { r => part(empty, game, r) }) && !f.shown       // the bag is closed, or the item was moved
-        assert f.watch(away, true, .Some(game), 12.0, { r => part(picture, game, r) }) && f.shown
-        assert f.watch(away, true, .None, 13.0, { r => part(picture, game, r) }) && !f.shown           // another program is in front
-        assert f.watch(away, true, .Some(game), 14.0, { r => part(picture, game, r) }) && f.shown
-        assert f.watch(mouse, true, .Some(game), 15.0, { r => part(empty, game, r) }) && f.shown && f.quiet      // an orb in the hand covers it
+        assert f.watch(away, true, false, .Some(game), 11.0, { r => part(empty, game, r) }) && !f.shown       // the bag is closed
+        assert f.watch(away, true, true, .Some(game), 12.0, { r => part(picture, game, r) }) && f.shown
+        assert f.watch(away, true, true, .None, 13.0, { r => part(picture, game, r) }) && !f.shown           // another program is in front
+        assert f.watch(away, true, true, .Some(game), 14.0, { r => part(picture, game, r) }) && f.shown
+        assert f.watch(mouse, true, true, .Some(game), 15.0, { r => part(empty, game, r) }) && f.shown && f.quiet      // an orb in the hand covers it
         // the words stay seven seconds after they could first be read
-        assert f.watch(away, true, .Some(game), 16.9, { r => part(picture, game, r) }) && !f.words.is_empty()
-        assert f.watch(away, true, .Some(game), 17.0, { r => part(picture, game, r) }) && f.words.is_empty() && f.shown
-        assert !f.watch(away, true, .Some(game), 18.0, { r => part(picture, game, r) })
-        assert f.watch(away, false, .Some(game), 19.0, { r => part(picture, game, r) }) && f.faint      // another item is open
+        assert f.watch(away, true, true, .Some(game), 16.9, { r => part(picture, game, r) }) && !f.words.is_empty()
+        assert f.watch(away, true, true, .Some(game), 17.0, { r => part(picture, game, r) }) && f.words.is_empty() && f.shown
+        assert !f.watch(away, true, true, .Some(game), 18.0, { r => part(picture, game, r) })
+        assert f.watch(away, false, true, .Some(game), 19.0, { r => part(picture, game, r) }) && f.faint      // another item is open
         f.put(.None, true, .None, true)                                                               // not certain where it lies: no frame
         assert !f.shown
     }
@@ -159,4 +159,50 @@ test "all frames share one window inside the game" {
     assert w.list.len() == 2 && w.at.x + w.at.w == 2020 && w.at.y + w.at.h == 1130
     assert w.at.x.to_f64() + w.list[0].at.x == 1300.0 && w.at.y.to_f64() + w.list[0].at.y == 620.0
     assert app.frame.window([]).is_none()
+}
+
+/// test_the_verdict_on_the_item_and_in_the_window
+test "the verdict stands above the item" {
+    let f = app.frame.Frame.new()
+    let p = plan(false, "", [step("exalt", "Use one", ["Greater Exalted Orb"], 0.2)])
+    for x in [("goal", "Goal 1.0%  ·  half value 30%", 0i64, "Use Greater Exalted Orb"), ("half", "Goal failed  ·  half value 30%", -1, "Use Greater Exalted Orb"), ("near", "Goal failed  ·  30% of the value 40%", -1, "Use Greater Exalted Orb"), ("failed", "Failed: no better than a new base", -1, "")] {
+        p.odds = .Some(craft.Odds { own: 0.01, state: x.0.clone(), now: 50.0, full: 900.0, half: 0.3, share: 0.5, without: ["Chaos Res"], near: .Some(craft.Near { chance: 0.4, share: 0.3, without: ["Chaos Res"], goals: [] }) })
+        f.tell(.Some(p), true)
+        std.test.assert_eq("${x.0}: ${f.says}", f.says == x.1 && f.good == x.2 && f.words == x.3, true)
+    }
+    f.tell(.None, true)                                                         // another look: what was said stays until the new plan is there
+    assert f.waits && f.says.starts_with("Failed") && f.words == "Checking …" && f.kind == "exalt"
+    f.tell(.None, false)                                                        // nothing is wished for any more
+    assert !f.waits && f.says.is_empty() && f.words == "What do you want on it?"
+}
+
+/// test_the_frame_stays_while_something_lies_over_the_item and test_an_empty_place
+test "the frame stays while something lies over the item" {
+    let game = win.Rect { x: 0, y: 0, w: 1920, h: 1080 }
+    let picture = bag(1920, 1080, [(4, 1, 1, 1)])
+    let bare = bag(1920, 1080, [])
+    let box = bag(1920, 1080, [(4, 1, 1, 1)])                                   // the game's box about another item lies over it, with words
+    for y in 0..400u64 { for x in 0..900u64 { let i = ((y + 600) * 1920 + x + 1000) * 3; let ink: u8 = if y % 14 == 5 && x % 9 < 6 { 190 } else { 6 }; for k in 0..3u64 { box.bytes[i + k] = ink } } }
+    let (x, y): (f64, f64) = (1920.0 - 962.2 * 0.675 + 4.0 * 52.65, (873.3 + 78.0) * 0.675)
+    let at = eyes.Rect { x, y, w: 52.65, h: 52.65 }
+    let look = app.frame.glance((part(picture, game, win.Rect { x: x.round_ties_even().to_i64(), y: y.round_ties_even().to_i64(), w: 53, h: 53 }) ?? eyes.Shot.new(1, 1, .Rgb)).picture())
+    let f = app.frame.Frame.new()
+    f.put(.Some(app.frame.Spot { game, at, look }), true, .None, true)
+    let away = (5i64, 5i64)
+    let _ = f.watch(away, true, true, .Some(game), 10.0, { r => part(picture, game, r) })
+    assert f.shown && !f.faint
+    let _ = f.watch(away, true, true, .Some(game), 12.0, { r => part(box, game, r) })
+    assert f.shown && f.faint                                                   // paler, but there
+    let _ = f.watch(away, true, false, .Some(game), 12.3, { r => part(box, game, r) })
+    assert !f.shown                                                             // the bag is closed
+    let _ = f.watch(away, true, true, .Some(game), 12.6, { r => part(box, game, r) })
+    assert f.shown
+    let _ = f.watch(away, true, true, .Some(game), 15.9, { r => part(box, game, r) })
+    assert f.shown
+    let _ = f.watch(away, true, true, .Some(game), 16.1, { r => part(box, game, r) })
+    assert !f.shown                                                             // for six seconds nobody has seen it
+    let _ = f.watch(away, true, true, .Some(game), 20.0, { r => part(picture, game, r) })
+    assert f.shown && !f.faint
+    let _ = f.watch(away, true, true, .Some(game), 20.3, { r => part(bare, game, r) })
+    assert !f.shown                                                             // its place is empty: it was taken out
 }

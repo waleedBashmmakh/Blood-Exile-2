@@ -40,3 +40,4 @@
 - A view into something three levels deep (`pages[i].parts[k].blocks[b].rows[r]`) is refused as "view_escapes" when it is returned: go there in two small functions that each return a view (`book.Page.row`).
 - `ui.Mods.cmd` is Ctrl on Windows (`ctrl` is the Windows key): Ctrl+V is `ui.Mods { cmd: true }`.
 - A click gives no window of ours the keyboard: a field needs `on_input_masked(.Focus)` and `win.bring_to_front` (`keyboard` and `again` in `app/main.blood`). `app/clicks_tests.blood` clicks and types through the windows without showing them.
+- `std.sys.Fs.write_atomic` puts a new file in the old one's place: who still has the old one open writes into nothing. `open(path, .Truncate)` empties it instead, `.Append` writes at its end.

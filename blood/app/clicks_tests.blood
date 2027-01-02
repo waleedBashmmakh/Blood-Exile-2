@@ -20,6 +20,18 @@ fn on(mut b: Bed, move m: app.Msg, move c: ui.Cmds<app.Msg>) -> ui.Cmds<app.Msg>
 struct Live { s: ui.Session<app.Msg>, sh: ui.FakeShell = ui.FakeShell {}, ns: u64 = 1_000_000_000 }
 
 fn rest(mut l: Live, mut b: Bed) {
+    settle(mut l, mut b)
+    if b.id == .Cost {                              // the window is as tall as what it says
+        for _ in 0..3u64 {
+            let .Some(tall) = b.cost.measure(l.s.scene) else { break }
+            if tall == b.cost.fit.tall { break }
+            b.cost.fit.tall = tall
+            l.s.scene.input_with(mut b, .Resize { width: app.cost.WIDE, height: tall }, draw, on)
+            settle(mut l, mut b)
+        }
+    }
+}
+fn settle(mut l: Live, mut b: Bed) {
     for _ in 0..60u64 {
         l.ns += 16_000_000
         l.s.scene.input_with(mut b, .Tick { now_ns: l.ns }, draw, on)
@@ -28,7 +40,7 @@ fn rest(mut l: Live, mut b: Bed) {
     }
 }
 fn live(mut b: Bed) -> Live {
-    let l = Live { s: ui.Session.open<app.Msg>(60_000, if b.id == .Cost { app.cost.WIDE } else { app.bench.WIDE }, if b.id == .Cost { app.cost.TALL } else { app.bench.TALL }) }
+    let l = Live { s: ui.Session.open<app.Msg>(60_000, if b.id == .Cost { app.cost.WIDE } else { app.bench.WIDE }, if b.id == .Cost { app.cost.LOW } else { app.bench.TALL }) }
     rest(mut l, mut b)
     l
 }
@@ -55,7 +67,7 @@ fn shop() -> app.shop.Shop {
 }
 fn bed(id: app.Win) -> Bed { Bed { cost: app.cost.Cost { open: true }, bench: app.bench.Bench { open: true }, shop: shop(), id } }
 
-fn inside(name: str) -> ui.Id { ui.key("root").child("body").child(name) }
+fn inside(name: str) -> ui.Id { ui.key("root").child("page").child("body").child(name) }
 
 test "a row of the list opens on every part of it, and its buttons do their own" {
     let b = bed(.Cost)
@@ -81,7 +93,7 @@ test "an offer opens with a click on every part of its line" {
     let offers = [trade.Offer { amount: n.to_f64(), money: "Exalted Orb", when: 0.0, level: 80, lines: ["+112 to maximum Life"], exalted: .Some(n.to_f64()), message: "@seller hi" } for n in 1..3u64]
     let _ = b.cost.show(trade.Check { kind: "gear", name: "Ring", base: "Ring", offers })
     let l = live(mut b)
-    let second = inside("offers").index(1)
+    let second = inside("room").child("offers").index(1).child("box")
     for part in [0.05f32, 0.4, 0.95] {
         assert click_on(mut l, mut b, second.child("line"), part) && b.cost.offer == .Some(1)
         assert click_on(mut l, mut b, second.child("line"), part) && b.cost.offer.is_none()
@@ -92,7 +104,7 @@ test "an offer opens with a click on every part of its line" {
     assert b.costs == [app.cost.Wish.Copy { text: "@seller hi" }] && b.cost.offer == .Some(1)
 }
 
-test "the search asks for the keyboard, and Escape empties it" {
+test "the search asks for the keyboard, and Escape closes the window" {
     let b = bed(.Cost)
     b.cost.list = true
     let l = live(mut b)
@@ -102,7 +114,10 @@ test "the search asks for the keyboard, and Escape empties it" {
     assert b.cost.find == "omen" && app.cost.entries(b.cost, b.shop).len() == 1
     send(mut l, mut b, .Key { key: .Escape })
     rest(mut l, mut b)
-    assert b.cost.find == "" && b.cost.open
+    assert !b.cost.open
+    b.cost.open = true
+    send(mut l, mut b, .Key { key: .Char { ch: 'p' }, mods: ui.Mods { cmd: true, opt: true } })
+    assert !b.cost.open && b.cost.find == "omen"
 }
 
 test "wishes are written, a suggestion is taken with a click, Ctrl+V reads a picture" {
@@ -115,7 +130,7 @@ test "wishes are written, a suggestion is taken with a click, Ctrl+V reads a pic
         assert b.benches == [app.bench.Wish.Type] && l.s.scene.focused() == app.bench.field_id()
         for c in ["l", "i", "f", "e"] { send(mut l, mut b, .Commit { text: c.clone() }); rest(mut l, mut b) }
         assert b.bench.find == "life"
-        let row = ui.key("root").child("body").index(0)
+        let row = ui.key("root").child("main").child("body").child("offers").index(0)
         for part in [0.1f32, 0.95] {
             b.bench.jobs[0].goals = []
             b.bench.find = "life"

@@ -13,8 +13,12 @@ const TAIL: u64 = 4_000_000         // where the player is stands this near the 
 const WENT: str = "Generating level "
 const SAID: str = "] : "
 
-/// Where the game writes its log, or None.
+/// Where the game writes its log, or None. The running game knows best; else the usual places.
 pub fn log_file() -> Option<str> needs { std.sys.Fs, Steam } {
+    if Steam.game() is .Some(home) {
+        let log = std.path.join(home, "logs/Client.txt")
+        if is_file(log) { return .Some(move log) }
+    }
     let roots: Vec<str> = ["C:/Program Files (x86)/Grinding Gear Games/Path of Exile 2"]
     if Steam.folder() is .Some(steam) {
         let list = std.path.join(steam, "steamapps/libraryfolders.vdf")
@@ -51,8 +55,25 @@ priv fn library_folders(steam: str, list: str) -> Vec<str> {
     out
 }
 
+/// Whether the game's options have the small map in the corner switched on; None if that can't be read.
+pub fn small_map() -> Option<bool> needs { std.sys.Fs, Steam } {
+    let .Some(papers) = Steam.papers() else { return .None }
+    let .Ok(text) = (try std.sys.Fs.read(std.path.join(papers, "My Games/Path of Exile 2/poe2_production_Config.ini"))) else { return .None }
+    let all = text.view_of()
+    let key = "show_corner_map="
+    let at = std.bytes.find(all, 0, all.len(), key)
+    while at < all.len() {
+        let from = at + key.len()
+        let to = from
+        while to < all.len() && (std.text.is_ascii_alnum(all[to]) || all[to] == '_') { to += 1 }
+        if (at == 0 || all[at - 1] == '\n') && to > from { return .Some(ascii(all[from..to]) == "true") }
+        at = std.bytes.find(all, from, all.len(), key)
+    }
+    .None
+}
+
 // ---------- where the player is ----------
-/// The area the player is in and the version of the game, from the end of the log.
+/// The area the player is in, when a character was last picked, and the version of the game, from the end of the log.
 pub struct Place {
     /// The log, or None to look for it at the first `read`.
     pub path: Option<str>
@@ -63,19 +84,27 @@ pub struct Place {
     pub version: Option<str> = .None
     /// The number the game made this area from: the same when coming back through a portal.
     pub seed: i64 = 0
+    /// When the player last came from the list of characters, in seconds since 1970: it may be another one since.
+    pub login: i64 = 0
+    priv fixed: bool = false
+    priv home: Option<str> = .None
 }
 
-pub fn Place.new(path: Option<str> = .None) -> Place { Place { path: path.clone() } }
+pub fn Place.new(path: Option<str> = .None) -> Place { Place { path: path.clone(), fixed: path.is_some() } }
 
 /// True if the player went somewhere since the last time.
-pub fn Place.read(mut p: Place) -> bool needs { std.sys.Fs, Steam } {
-    if p.path is .None {
+pub fn Place.read(mut p: Place) -> bool needs { std.sys.Fs, std.sys.Clock, Steam } {
+    let home: Option<str> = if p.fixed { .None } else { Steam.game() }
+    if p.path is .None || home.is_some() && home != p.home {        // two copies of the game can be on one PC
         let .Some(whole) = log_file() else { return false }
+        p.home = home
         let new = beside(whole, "LatestClient.txt")       // only this session, so it is short
         let log = if is_file(new) { new } else { whole }
-        let size = file_size(log) ?? 0
-        p.at = if size > TAIL { size - TAIL } else { 0 }
-        p.path = .Some(move log)
+        if p.path != Option.Some(log.clone()) {
+            let size = file_size(log) ?? 0
+            p.at = if size > TAIL { size - TAIL } else { 0 }
+            p.path = .Some(move log)
+        }
     }
     let log: str = p.path ?? ""
     let got = std.bytes.Bytes.new()
@@ -89,6 +118,7 @@ pub fn Place.read(mut p: Place) -> bool needs { std.sys.Fs, Steam } {
     new = new[0..after_last_line(new)]
     p.at += new.len()
     if last_version(new) is .Some(v) { p.version = .Some(move v) }
+    if last_login(new) is .Some(here) { p.login = from_local(here) }
     let last: Option<Went> = .None
     let from: u64 = 0
     while next_area(new, from) is .Some(w) {
@@ -121,6 +151,38 @@ priv fn last_version(log: [u8]) -> Option<str> {
     .None
 }
 
+/// The time of the last line that tells of a connection, in seconds of the clock on the wall: the game makes one when a
+/// character is picked, and also on the way back to the characters.
+priv fn last_login(log: [u8]) -> Option<i64> {
+    let text = "] Async connecting to "
+    let end = log.len()
+    while std.bytes.rfind(log[0..end], text) is .Some(at) {
+        let from = if std.bytes.rfind_byte(log[0..at], '\n') is .Some(b) { b + 1 } else { 0 }
+        if at >= from + 20 && wall_time(log[from..from + 20]) is .Some(when) { return .Some(when) }
+        end = at + text.len() - 1
+    }
+    .None
+}
+
+/// "2026/12/31 23:59:58 " as seconds since the beginning of 1970.
+priv fn wall_time(text: [u8]) -> Option<i64> {
+    let like = "0000/00/00 00:00:00 "
+    if text.len() != like.len() { return .None }
+    for i in 0..text.len() { if if like.byte(i) == '0' { !std.text.is_ascii_digit(text[i]) } else { text[i] != like.byte(i) } { return .None } }
+    let (month, date) = (whole(text[5..7]).to_u8(), whole(text[8..10]).to_u8())
+    if month < 1 || month > 12 || date < 1 || date > 31 { return .None }
+    let day = std.time.date(whole(text[0..4]).to_i32(), month, date) catch { _ => return .None }
+    .Some(std.time.days_from_civil(day) * 86400 + whole(text[11..13]) * 3600 + whole(text[14..16]) * 60 + whole(text[17..19]))
+}
+
+/// The same moment in seconds since 1970 everywhere, as the clock on the wall stood then.
+priv fn from_local(wall: i64) -> i64 needs { std.sys.Clock } {
+    wall - zone_at(wall - zone_at(wall))
+}
+
+/// Seconds east of UTC on the player's clock at that time.
+priv fn zone_at(t: i64) -> i64 needs { std.sys.Clock } { std.sys.Clock.zone_offset(std.time.Timestamp { ns: t * 1_000_000_000 }) catch { _ => 0 } }
+
 // ---------- the characters ----------
 pub struct Character {
     /// None until level 2, when the log first names it.
@@ -151,6 +213,11 @@ pub fn History.new(path: Option<str> = .None) -> History { History { path: path.
 pub fn History.now(h: History) -> Option<view Character> {
     if h.playing is .Some(i) { return h.mine.get_view(i) }
     h.fresh.get_view(0)
+}
+
+/// The character played now, as soon as the log named it. In Python: self.history.now and self.history.now.name.
+pub fn History.character(h: History) -> Option<view Character> {
+    if h.playing is .Some(i) { h.mine.get_view(i) } else { .None }
 }
 
 /// True if anything about the characters changed.

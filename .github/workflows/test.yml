@@ -1,0 +1,42 @@
+# Checks, tests and builds the program after every push to main. A release does the same first (release.yml).
+name: test
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_call:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        parts: ["items trade book guide win temple app pictures", "craft", "eyes"]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10  # v6.0.3
+      - uses: ./.github/actions/blood
+      # the screen pictures for some tests are not in the repository; the tests say what they leave out without them
+      - run: cd blood && source env.sh && blood test ${{ matrix.parts }} --skip-tag pc --show-output
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10  # v6.0.3
+      - uses: ./.github/actions/blood
+      - run: cd blood && source env.sh && blood check
+      - run: node --test tests/temple_rules.test.mjs
+      - run: powershell -NoProfile -ExecutionPolicy Bypass -File tools/build.ps1 -Repository "$GITHUB_REPOSITORY" -Out dist
+      # the number in VERSION is also in blood/app/package.blood; the build puts it there, but it has to be committed
+      - run: git diff --exit-code
+      # these need Windows' text reader and its web view as a player's PC has them; a server may have others or none
+      - run: cd blood && source env.sh && blood test win temple --tag pc --show-output
+        continue-on-error: true

@@ -1,0 +1,72 @@
+/// The tools for other packages: the search against the plain sum it stands for, and numpy's files.
+namespace eyes
+
+/// How alike the small picture is to the place at (x, y), straight from the definition.
+priv fn plainly(g: [f32], w: u64, x: u64, y: u64, t: [f32], mask: [f32], side: u64) -> f64 {
+    let (n, gs, ts): (f64, f64, f64) = (0.0, 0.0, 0.0)
+    for i in 0..side * side {
+        let m = mask[i].to_f64()
+        n += m
+        gs += m * g[(y + i / side) * w + x + i % side].to_f64()
+        ts += m * t[i].to_f64()
+    }
+    let (top, a, b): (f64, f64, f64) = (0.0, 0.0, 0.0)
+    for i in 0..side * side {
+        let m = mask[i].to_f64()
+        let (p, q) = (g[(y + i / side) * w + x + i % side].to_f64() - gs / n, t[i].to_f64() - ts / n)
+        top += m * p * q
+        a += m * p * p
+        b += m * q * q
+    }
+    top / (std.f64.max(a, 25.0 * n) * b).sqrt()
+}
+
+test "the search says what the plain sum says, over the borders of its tiles too" {
+    let (w, h, side) = (611u64, 407u64, 24u64)
+    let g = [(scene_dice(5, i) % 200).to_f32() for i in 0..w * h]
+    let mask = [if scene_dice(6, i) % 3 == 0 { 0.0f32 } else { 1.0f32 } for i in 0..side * side]
+    let spots = [(270u64, 255u64), (587, 383), (0, 0)]
+    let small = [[g[(s.1 + i / side) * w + s.0 + i % side] for i in 0..side * side] for s in spots]
+    let hunt = Hunt.new()
+    let ready = hunt.ready(small, mask, side, side)
+    let planes = hunt.scores(g, w, h, ready)
+    assert planes.len() == 3
+    for k in 0..3 {
+        let best: u64 = 0
+        for i in 0..w * h { if planes[k][i] > planes[k][best] { best = i } }
+        assert (best % w, best / w) == spots[k]
+        assert planes[k][w - 1] == -1.0         // it does not fit in there
+        for i in 0..300u64 {
+            let (x, y) = (scene_dice(8, i * 2) % (w - side + 1), scene_dice(8, i * 2 + 1) % (h - side + 1))
+            assert (planes[k][y * w + x].to_f64() - plainly(g, w, x, y, small[k], mask, side)).abs() < 1e-4
+        }
+    }
+    assert hunt.scores([1.0f32, 2.0], 2, 1, ready)[0] == [-1.0f32, -1.0]
+}
+
+test "a file of numpy" {
+    let head = "{'descr': '<U2', 'fortran_order': False, 'shape': (2,), }"
+    while (head.len() + 11) % 64 != 0 { head.push(" ") }
+    let raw = std.bytes.Bytes.new()
+    raw.push_byte(147)
+    raw.push_str("NUMPY")
+    raw.push_u16_le(1)
+    raw.push_u16_le((head.len() + 1).to_u16())
+    raw.push_str("$head\n")
+    for c in [97u32, 98, 252, 0] { raw.push_u32_le(c) }
+    let a = npy(raw.view_of())?
+    assert a.kind == "<U2" && a.shape == [2u64]
+    assert a.texts() == ["ab", "ü"]
+}
+
+test "sizes, and drawing" {
+    let a = Shot.new(40, 20, .Rgb)
+    a.fill(0, 0, 40, 20, (10, 200, 30))
+    for how in [Scaling.Box, .Bicubic, .Lanczos] {
+        let b = resized(a.picture(), 17, 31, how)
+        assert b.width == 17 && b.height == 31
+        for i in 0..17 * 31u64 { assert b.bytes[i * 3] == 10 && b.bytes[i * 3 + 1] == 200 && b.bytes[i * 3 + 2] == 30 }
+    }
+    a.lay([255, 0, 0, 255, 255, 0, 0, 0], 4, 2, 1, 39, 5)          // the second pixel lies outside, and nothing shows of it anyway
+    assert a.picture().at(39, 5) == (255, 0, 0) && a.picture().at(38, 5) == (10, 200, 30)
+}

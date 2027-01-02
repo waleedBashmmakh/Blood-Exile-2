@@ -1,0 +1,101 @@
+/// The start window: what it says (cases/menu.json, from the Python version), and its clicks.
+namespace app.hello_tests
+
+@derive(std.Json) struct Start { cfg: str, login: i64, map: str, log: bool, open: bool, shown: bool, runs: str, keys: Vec<Vec<str>>, there: bool, state: str, sure: bool }
+@derive(std.Json) struct Cases { starts: Vec<Start> }
+
+test "it says what the Python version said" {
+    provide { std.sys.Host } {
+        let all = std.json.decode_bytes<Cases>(std.sys.Fs.read("app/cases/menu.json")?)?
+        assert all.starts.len() == 7
+        for c in all.starts {
+            let set = app.settings.Settings.from_json(c.cfg)
+            let small: Option<bool> = match c.map { "on" => .Some(true), "off" => .Some(false), _ => .None }
+            let now = app.hello.runs(set, app.hello.Around { small_map: small, log: c.log, login: c.login })
+            if now.1 != c.runs { std.sys.Stdio.eprintln("${now.1}\n${c.runs}") }
+            assert now == (c.shown, c.runs.clone())
+            let keys: Vec<Vec<str>> = [[x.0.clone(), x.1.clone()] for x in app.hello.keys(set)]
+            assert keys == c.keys
+            assert app.hello.game_words(c.open) == c.state
+            assert app.hello.runs_sure(set, c.login) == c.sure
+        }
+    }
+}
+
+test "the clock of the player counts" {
+    let set = app.settings.Settings { crystals: .Some((6, 60)), crystals_at: 1767225600 }
+    assert app.hello.runs(set, app.hello.Around { zone: 7200 }).1.contains("on 01 January, 02:00, none counted")
+    assert app.hello.runs(set, app.hello.Around { zone: -3600 }).1.contains("on 31 December, 23:00, none counted")
+}
+
+test "a note about another version, and none about the same" {
+    assert app.hello.other_version("1.6.0", "1.6.0").is_empty()
+    assert app.hello.other_version("1.5.0", "1.6.0").starts_with("You started version 1.5.0, but version 1.6.0 was running already.")
+}
+
+// ---------- with the mouse ----------
+struct Bed { h: app.hello.Hello, wishes: Vec<app.hello.Wish> = [] }
+struct Live { s: ui.Session<app.Msg>, sh: ui.FakeShell = ui.FakeShell {}, ns: u64 = 1_000_000_000 }
+
+fn draw(b: Bed, mut v: ui.View<app.Msg>) { app.hello.draw(b.h, mut v) }
+fn on(mut b: Bed, move m: app.Msg, move c: ui.Cmds<app.Msg>) -> ui.Cmds<app.Msg> {
+    if m is .Hello { m: x } { b.wishes.push(b.h.on(x)) }
+    move c
+}
+fn rest(mut l: Live, mut b: Bed) {
+    for _ in 0..40u64 {
+        l.ns += 16_000_000
+        l.s.scene.input_with(mut b, .Tick { now_ns: l.ns }, draw, on)
+        l.s.scene.invalidate()
+        let _ = l.s.scene.step_with(b, mut l.sh, ui.OutlineText {}, draw)
+    }
+}
+fn bed(note: str = "") -> Bed {
+    let b = Bed { h: app.hello.Hello {} }
+    let set = app.settings.Settings {}
+    b.h.show(note, set, "1.6.0")
+    let _ = b.h.tell(true, app.hello.runs(set, app.hello.Around {}))
+    b
+}
+fn live(mut b: Bed) -> Live {
+    let l = Live { s: ui.Session.open<app.Msg>(20_000, app.hello.WIDE, app.hello.TALL) }
+    rest(mut l, mut b)
+    l
+}
+fn click_on(mut l: Live, mut b: Bed, id: ui.Id, across: f32 = 0.5) -> bool {
+    let .Some(r) = l.s.scene.rect_of(id) else { return false }
+    let (x, y) = (r.x + r.w * across, r.y + r.h / 2.0)
+    l.s.scene.input_with(mut b, .Move { x, y }, draw, on)
+    l.s.scene.input_with(mut b, .Down { x, y }, draw, on)
+    rest(mut l, mut b)
+    l.s.scene.input_with(mut b, .Up { x, y }, draw, on)
+    rest(mut l, mut b)
+    true
+}
+fn part(name: str) -> ui.Id { app.hello.body_id().child(name) }
+
+test "the two ticks answer on the box and on the words, and the window stays" {
+    let b = bed()
+    let l = live(mut b)
+    for across in [0.02f32, 0.5, 0.95] {
+        b.wishes = []
+        let was = b.h.count
+        assert click_on(mut l, mut b, part("count"), across)
+        assert b.wishes == [app.hello.Wish.Count { on: !was }] && b.h.count != was && b.h.open
+        b.wishes = []
+        assert click_on(mut l, mut b, part("stream"), across)
+        assert b.wishes == [app.hello.Wish.Stream { on: b.h.streams }] && b.h.open
+    }
+}
+
+test "a click anywhere else does nothing, OK and Esc close it" {
+    let b = bed("You started version 1.5.0")
+    let l = live(mut b)
+    for name in ["title", "game", "note", "keys", "known", "share", "mode", "icon", "version"] { assert click_on(mut l, mut b, part(name)) && b.h.open && b.wishes.is_empty() }
+    assert click_on(mut l, mut b, part("end").child("ok")) && !b.h.open
+    b = bed()
+    rest(mut l, mut b)
+    l.s.scene.input_with(mut b, .Key { key: .Escape, mods: ui.Mods {} }, draw, on)
+    rest(mut l, mut b)
+    assert !b.h.open
+}

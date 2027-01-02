@@ -22,8 +22,14 @@ pub enum Event {
     MessagePressed
     /// Somebody rang the bell: another thread has something for the main one.
     Rang
+    /// The program was started once more, in this version: show yourself.
+    Knocked { version: str }
     /// The screens or the taskbar changed.
     Screens
+    /// Files were dropped onto a window that takes them, see `take_files`.
+    Dropped { files: Vec<str> }
+    /// Somebody wants the program to end: `taskkill`, or an installer that needs its files.
+    Leave
     /// Only between the window and `Desk.next`: open the menu here.
     MenuWanted { x: i32, y: i32 }
     /// Only between the window and `Desk.next`: the menu is closed.
@@ -148,7 +154,10 @@ pub struct Bell { priv hwnd: u64 }
 
 pub fn Desk.bell(d: Desk) -> Bell { Bell { hwnd: d.hwnd } }
 
-pub fn Bell.ring(b: Bell) needs { Os } { let _ = Os.post(b.hwnd, MSG_BELL, 0, 0) }
+/// One that wakes nobody, for tests.
+pub fn Bell.silent() -> Bell { Bell { hwnd: 0 } }
+
+pub fn Bell.ring(b: Bell) needs { Os } { if b.hwnd != 0 { let _ = Os.post(b.hwnd, MSG_BELL, 0, 0) } }
 
 // ---------- the window's procedure ----------
 @c_fn("win_desk_proc")
@@ -160,8 +169,10 @@ pub fn on_desk_message(hwnd: u64, msg: u32, w: u64, l: i64) -> i64 needs { Os } 
         if empty { let _ = Os.kill_timer(hwnd, w) }
         return 0
     }
+    let files: Vec<str> = if msg == MSG_FILES { files_of(w) } else { [] }
     let known = std.hot.try_with_box_mut<Inbox, Option<bool>>(inbox) { mut i =>
-        if event_of(msg, w, l, i.taskbar) is .Some(e) {
+        let what: Option<Event> = if msg == MSG_FILES { .Some(.Dropped { files: files.clone() }) } else { event_of(msg, w, l, i.taskbar) }
+        if what is .Some(e) {
             // one notice is enough for what is only looked up afterwards
             let twice = (e is .Copied | .Rang | .Screens) && i.events.back() is .Some(last) && last == e
             if !twice { i.events.push_back(e.clone()) }
@@ -170,7 +181,7 @@ pub fn on_desk_message(hwnd: u64, msg: u32, w: u64, l: i64) -> i64 needs { Os } 
     }
     if known is .Some(.Some(fresh)) {
         if fresh { nudge(hwnd) }
-        return 0
+        return if msg == MSG_KNOCK { 1 } else { 0 }
     }
     Os.usual_answer(hwnd, msg, w, l)
 }
@@ -185,8 +196,10 @@ priv fn event_of(msg: u32, w: u64, l: i64, taskbar: u32) -> Option<Event> {
         0x0312 => if HotKeys.what(w) is .Some(what) { .Some(.Hit { what: what.clone() }) } else { .None }
         0x031D => .Some(.Copied)
         0x007E => .Some(.Screens)
+        0x0010 => .Some(.Leave)                                         // not to Windows: it would take the window away and leave us deaf
         0x001A => if w == 0x2F { .Some(.Screens) } else { .None }       // the taskbar took or gave room
         MSG_BELL => .Some(.Rang)
+        MSG_KNOCK => .Some(.Knocked { version: unpacked(w) })
         MSG_MENU => .Some(.MenuGone { id: w.to_u32() })
         MSG_TRAY => match l.to_u64() & 0xFFFF {
             0x007B => .Some(.MenuWanted { x: signed(w), y: signed(w >> 16) })

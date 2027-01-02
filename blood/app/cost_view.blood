@@ -1,7 +1,13 @@
-/// How the window for prices looks.
+/// How the window for prices looks. Its parts stand where the numbers say: it must not change under the mouse while
+/// offers come and go.
 namespace app.cost
 
 priv const PAD: f32 = 14.0
+/// The room between the sides.
+priv const IN: f32 = 472.0
+/// The head above, the words below.
+priv const HEAD: f32 = 52.0
+priv const FOOT: f32 = 66.0
 
 priv fn say(m: Msg) -> app.Msg { .Cost { m: m.clone() } }
 
@@ -24,7 +30,8 @@ pub fn Cost.pictures(c: Cost, shop: app.shop.Shop) -> Vec<str> {
     let out: Vec<str> = []
     if !c.open { return out }
     if c.list {
-        for r in entries(c, shop) { out.push(r.name.clone()) }
+        let all = entries(c, shop)
+        for i in c.first..std.num.min<u64>(c.first + ROWS, all.len()) { out.push(all[i].name.clone()) }
         return out
     }
     if c.check is .Some(k) && k.kind == "exchange" { out.push(k.name.clone()) }
@@ -32,46 +39,78 @@ pub fn Cost.pictures(c: Cost, shop: app.shop.Shop) -> Vec<str> {
     out
 }
 
+/// The wheel stops where the list ends. Call it before every drawing.
+pub fn Cost.settle(mut c: Cost, shop: app.shop.Shop) {
+    if !c.open || !c.list || c.first == 0 { return }
+    let many = entries(c, shop).len()
+    c.first = std.num.min<u64>(c.first, if many > ROWS { many - ROWS } else { 0 })
+}
+
+/// How tall it wants to be, in its own units. `.None` before the first drawing.
+pub fn Cost.measure(c: Cost, s: ui.Scene<app.Msg>) -> Option<f32> {
+    match s.rect_of(body()) { .Some(r) => .Some(std.num.max<f32>(LOW, std.f32.round_ties_even(r.h / c.fit.rest + FOOT))), .None => .None }
+}
+
+priv fn body() -> ui.Id { ui.key("root").child("page").child("body") }
+/// The field of the search, for the main program: a click into it gives the window the keyboard.
+pub fn field_id() -> ui.Id { body().child("search").child("find") }
+
 pub fn draw(c: Cost, shop: app.shop.Shop, pics: app.icons.Shown, mut v: ui.View<app.Msg>) {
-    let tip = if c.say.is_empty() { "" } else { "${c.say}" }
-    let root = app.look.window(mut v)
-    v.col("root", ui.Box { h: .Fill, style: root }) { mut v =>
-        app.look.loading(mut v, c.loading(), WIDE)
-        head(c, mut v, mut tip)
-        app.look.rule(mut v, "under")
-        v.col("body", ui.Box { h: .Fill, pad: ui.Insets.xy(PAD, 10.0), gap: 8.0 }) { mut v =>
-            if c.list { list(c, shop, pics, mut v, mut tip) }
-            else if c.check is .Some(k) { if k.kind == "exchange" { exchange(c, k, shop, pics, mut v, mut tip) } else { gear(c, k, shop, pics, mut v, mut tip) } }
-            else { app.look.say_wide(mut v, "none", "Point at an item in the game and press Ctrl+C", 15.0, app.look.soft(), false, .Center) }
+    let tip = ""
+    let root = app.board.root(c.fit, mut v)
+    v.stack("root", root) { mut v =>
+        v.key(.Escape, ui.Mods {}, say(.Close))
+        v.key(.Char { ch: 'p' }, ui.Mods { cmd: true, opt: true }, say(.Close))          // its shortcut, also without the game
+        v.col("page", ui.Box { h: .Fill }) { mut v =>
+            v.col("body", ui.Box {}) { mut v =>
+                head(c, mut v, mut tip)
+                if c.list { list(c, shop, pics, mut v, mut tip) }
+                else if c.check is .Some(k) { if k.kind == "exchange" { exchange(k, shop, pics, mut v, mut tip) } else { gear(c, k, shop, pics, mut v, mut tip) } }
+                else {
+                    v.spacer("s", .Fill, .Fixed(14.0))
+                    app.sheet.line(mut v, "none", "Point at an item in the game and press Ctrl+C", 15.0, app.look.soft(), .Fill, 30.0, false, .Center)
+                    v.spacer("e", .Fill, .Fixed(10.0))
+                }
+            }
         }
-        app.look.rule(mut v, "over")
-        let words = if tip.is_empty() { "It stays open until you close it with ✕ or Ctrl+Alt+P." } else { tip }
-        v.col("foot", ui.Box { h: .Fixed(46.0), pad: ui.Insets.xy(PAD, 6.0), justify: .Center }) { mut v =>
-            app.look.say_wide(mut v, "tip", words, 12.5, if tip.is_empty() { app.look.dim() } else { app.look.soft() }, false, .Center)
-        }
+        app.board.foot(c.fit, mut v, tip, c.say, c.bad, "It stays open until you close it with ✕ or Ctrl+Alt+P.") { m => .Board { win: .Cost, m } }
+        if c.loading() { app.look.loading(mut v, true, WIDE) }
     }
-    v.on_drag { e => .Some(.Drag { win: .Cost, phase: app.phase(e.kind) }) }
+    v.on_input_masked(ui.InputMask.of(.Wheel)) { move ev => match ev.kind {
+        .Wheel { dy, precise, .. } => .Send(if ev.mods.cmd { .Board { win: .Cost, m: .Notch { up: dy < 0.0 } } } else { .Cost { m: .Wheel { down: dy > 0.0, by: if precise { .Some(dy) } else { .None } } } })
+        _ => .Pass
+    } }
+    v.on_drag { e => .Some(.Drag { win: .Cost, phase: app.phase(e) }) }
 }
 
 priv fn head(c: Cost, mut v: ui.View<app.Msg>, mut tip: str) {
-    v.row("head", ui.Box { h: .Fixed(40.0), align: .Center, pad: ui.Insets.xy(8.0, 0.0), gap: 4.0 }) { mut v =>
-        if !c.list && !c.past.is_empty() {
-            app.look.mark(mut v, "back", "‹", 20.0, 28.0, app.look.soft(), say(.Back))
-            if v.is_hovered(v.last_id()) { tip = "Back to ${c.past[c.past.len() - 1].name}" }
+    let back = !c.list && !c.past.is_empty()
+    v.row("head", ui.Box { h: .Fixed(41.0), pad: ui.Insets { left: if back { 10.0 } else { 12.0 }, top: 8.0, right: 9.0 } }) { mut v =>
+        if back {
+            app.sheet.letter(mut v, "back", "‹", 22.0, 26.0, 32.0, app.look.soft(), say(.Back))
+            let _ = app.sheet.hint(mut v, mut tip, "Back to ${c.past[c.past.len() - 1].name}")
         }
         tab(mut v, "one", "This item", !c.list, say(.Tab { list: false }))
         tab(mut v, "mine", "My items", c.list, say(.Tab { list: true }))
         v.space()
-        app.look.mark(mut v, "close", "✕", 15.0, 32.0, app.look.soft(), say(.Close))
+        app.sheet.letter(mut v, "close", "✕", 16.0, 32.0, 32.0, app.look.soft(), say(.Close))
+        let _ = app.sheet.hint(mut v, mut tip, "Close")
     }
+    rule(mut v, "edge", 12.0)
+    v.spacer("gap", .Fill, .Fixed(if c.list { 8.0 } else { 10.0 }))
 }
 
+priv fn rule(mut v: ui.View<app.Msg>, key: str, side: f32 = PAD) { v.col(key, ui.Box { h: .Fixed(1.0), pad: ui.Insets.xy(side, 0.0) }) { mut v => app.look.rule(mut v, "r") } }
+
 priv fn tab(mut v: ui.View<app.Msg>, key: str, words: str, on: bool, move msg: app.Msg) {
-    let under = v.style(ui.Style { bg: .Some(if on { app.look.live() } else { ui.Color.clear() }) })
-    let st = v.style(ui.Style { font: app.look.face(14.5, true, .Center), color: .Some(if on { app.look.bright() } else { app.look.dim() }), hover_color: .Some(app.look.bright()), bg: .Some(ui.Color.clear()), pad: ui.Insets.xy(11.0, 8.0) })
-    v.col(key, ui.Box { w: .Hug }) { mut v =>
-        v.button_box("word", words, .Hug, .Hug, st, move msg)
-        v.rect("line", ui.Box { h: .Fixed(2.0), style: under })
+    let wide = app.sheet.long(mut v, words, 14.5, true) + 22.0
+    let st = v.style(ui.Style { font: app.look.face(14.5, true, .Center), color: .Some(if on { app.look.bright() } else { app.look.dim() }), hover_color: .Some(if on { app.look.bright() } else { app.look.text() }), bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.clear()), pressed_bg: .Some(ui.Color.clear()), text_trim: .Cap, pad: ui.Insets.all(0.0) })
+    v.stack(key, ui.Box { w: .Fixed(wide), h: .Fixed(33.0) }) { mut v =>
+        v.button_box("word", words, .Fixed(wide), .Fixed(32.0), st, move msg)
+        if on {
+            let under = v.style(ui.Style { bg: .Some(app.look.live()) })
+            v.col("under", ui.Box { pad: ui.Insets { left: 10.0, top: 31.0, right: 10.0 } }) { mut v => v.rect("line", ui.Box { h: .Fixed(2.0), style: under }) }
+        }
     }
 }
 
@@ -82,116 +121,181 @@ pub fn picture(mut v: ui.View<app.Msg>, key: str, name: str, size: f32, pics: ap
         .None => {
             let short = ""
             for w in name.split(" ") { if short.len() < 3 && w.len() > 0 && w.byte(0) < 128u8 { short.push(w[0..1]) } }
-            let st = v.style(ui.Style { font: app.look.face(size * 0.4, true, .Center), color: .Some(app.look.dim()) })
-            v.text_box(key, short, .Fixed(size), .Fixed(size), st)
+            app.sheet.line(mut v, key, short, size * 0.34, app.look.soft(), .Fixed(size), size, true, .Center)
         }
     }
 }
 
-priv fn star(mut v: ui.View<app.Msg>, on: bool, move msg: app.Msg, mut tip: str) {
-    app.look.mark(mut v, "star", if on { "★" } else { "☆" }, 18.0, 30.0, if on { app.look.live() } else { app.look.dim() }, move msg)
-    if v.is_hovered(v.last_id()) { tip = if on { "On your list. Click to take it off." } else { "Put it on your list" } }
+priv fn star(mut v: ui.View<app.Msg>, on: bool, wide: f32, high: f32, move msg: app.Msg, mut tip: str) {
+    let st = v.style(ui.Style { font: app.look.face(19.0, false, .Center), color: .Some(if on { app.look.live() } else { app.look.dim() }), hover_color: .Some(app.look.live()), bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.clear()), pressed_bg: .Some(ui.Color.clear()), text_trim: .Cap, pad: ui.Insets.all(0.0) })
+    v.button_box("star", if on { "★" } else { "☆" }, .Fixed(wide), .Fixed(high), st, move msg)
+    let _ = app.sheet.hint(mut v, mut tip, if on { "On your list. Click to take it off." } else { "Put it on your list" })
 }
 
 priv fn kept(shop: app.shop.Shop, key: str) -> bool { match shop.shelf.find(key) { .Some(r) => r.star, .None => false } }
 
-priv fn exchange(c: Cost, k: trade.Check, shop: app.shop.Shop, pics: app.icons.Shown, mut v: ui.View<app.Msg>, mut tip: str) {
+/// A sign as wide as its words.
+priv fn chip(mut v: ui.View<app.Msg>, key: str, words: str, ink: ui.Color, move msg: app.Msg, px: f32 = 14.0) {
+    let wide = app.sheet.long(mut v, words, px) + 20.0
+    app.sheet.chip(mut v, key, words, px, ink, .None, wide, .Some(move msg))
+}
+
+/// "Stack Size: 12/20" -> 12
+pub fn stack_of(text: str) -> i64 {
+    let at = text.find("Stack Size: ") catch { std.NotFound { .. } => return 1 }
+    let many = ""
+    for c in text[at + 12..].chars() {
+        if c == '/' { return std.num.parse_i64(many) ?? 1 }
+        if c >= '0' && c <= '9' { many.push_char(c) } else if c != ',' && c != '.' { return 1 }
+    }
+    1
+}
+
+priv fn exchange(k: trade.Check, shop: app.shop.Shop, pics: app.icons.Shown, mut v: ui.View<app.Msg>, mut tip: str) {
     let (price, change) = shop.quote(k.name)
     let (says, color) = app.shop.moved(change)
-    v.row("top", ui.Box { gap: 14.0 }) { mut v =>
-        let f = app.look.frame(mut v, false)
-        v.stack("tile", ui.Box { w: .Fixed(76.0), h: .Fixed(76.0), pad: ui.Insets.all(6.0), style: f }) { mut v => picture(mut v, "pic", k.name, 64.0, pics) }
-        v.col("words", ui.Box { gap: 3.0 }) { mut v =>
-            v.row("name", ui.Box { align: .Center }) { mut v =>
-                app.look.say_wide(mut v, "word", k.name, 17.0, app.look.text(), true)
-                star(mut v, kept(shop, k.key()), say(.Star), mut tip)
+    v.row("top", ui.Box { h: .Fixed(88.0), gap: 14.0, pad: ui.Insets.xy(PAD, 0.0) }) { mut v =>
+        let f = v.style(ui.Style { bg: .Some(app.look.tile()), border: .Some(app.look.tile_edge()), border_w: 1.0, radius: 7.0 })
+        v.stack("tile", ui.Box { w: .Fixed(76.0), h: .Fixed(76.0), pad: ui.Insets.all(5.0), style: f }) { mut v =>
+            picture(mut v, "pic", k.name, 66.0, pics)
+            let rank = app.sheet.rank(k.name)
+            if !rank.is_empty() { app.sheet.badge(mut v, "rank", rank, app.look.bright(), 15.2) }
+        }
+        v.col("words", ui.Box {}) { mut v =>
+            v.row("name", ui.Box { h: .Fixed(26.0) }) { mut v =>
+                app.sheet.line(mut v, "word", k.name, 17.0, app.look.text(), .Fill, 26.0, true)
+                star(mut v, kept(shop, k.key()), 34.0, 26.0, say(.Star), mut tip)
             }
-            v.row("price", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
-                match price {
-                    .Some(p) => app.look.say(mut v, "is", shop.said(k.name, p), 25.0, app.look.bright(), true)
-                    .None => app.look.say(mut v, "is", "No price right now", 15.0, app.look.dim())
-                }
-                if !says.is_empty() { app.look.say(mut v, "move", "$says  in 7 days", 14.0, color, true) }
+            v.row("price", ui.Box { h: .Fixed(32.0), gap: 14.0 }) { mut v =>
+                let words = match price { .Some(p) => shop.said(k.name, p), .None => "No price right now" }
+                let (px, ink): (f32, ui.Color) = if price.is_some() { (25.0, app.look.bright()) } else { (15.0, app.look.dim()) }
+                app.sheet.line(mut v, "is", words, px, ink, .Hug, 34.0, true)
+                if !says.is_empty() { app.sheet.line(mut v, "move", "$says  in 7 days", 14.0, color, .Hug, 36.0, true) }
             }
-            if shop.volume(k.name) is .Some(many) { app.look.say(mut v, "many", "${shop.total(many)} traded yesterday", 12.5, app.look.dim()) }
+            let below: Vec<str> = []
+            let many = stack_of(k.text)
+            if price is .Some(p) && many > 1 { below.push("your $many: ${shop.total(p * many.to_f64())}") }
+            if shop.volume(k.name) is .Some(traded) && traded > 0.0 { below.push("${shop.total(traded)} traded yesterday") }
+            app.sheet.line(mut v, "many", std.text.join(below, "  ·  "), 12.5, app.look.dim(), .Fill, 20.0)
         }
     }
-    app.look.rule(mut v, "line")
-    v.col("chart", ui.Box { h: .Fixed(170.0), justify: .Center }) { mut v =>
+    v.col("days", ui.Box { h: .Fixed(140.0), pad: ui.Insets.xy(PAD, 0.0) }) { mut v =>
         if !k.history.is_empty() { chart(k, mut v, mut tip) }
-        else { app.look.say_wide(mut v, "wait", if k.busy { "Loading the days before …" } else if k.note.is_empty() { "No history for this one." } else { k.note }, 14.0, app.look.dim(), false, .Center) }
+        else { app.sheet.line(mut v, "wait", if k.busy { "Loading the days before …" } else if k.note.is_empty() { "No history for this one." } else { k.note }, 14.0, app.look.dim(), .Fill, 120.0, false, .Center) }
     }
-    app.look.rule(mut v, "line2")
-    v.row("foot", ui.Box { gap: 7.0 }) { mut v =>
-        app.look.chip(mut v, "site", "Trade site ↗", .Main, 14.0, say(.Browser))
-        if v.is_hovered(v.last_id()) { tip = "What people offer for it on the official trade site, in your browser" }
+    v.row("under", ui.Box { h: .Fixed(34.0), pad: ui.Insets.xy(PAD, 0.0) }) { mut v =>
+        chip(mut v, "site", "Trade site ↗", app.look.bright(), say(.Browser))
+        let _ = app.sheet.hint(mut v, mut tip, "What people offer for it on the official trade site, in your browser")
     }
 }
 
+/// Two digits that count: 0.036
+priv fn two(x: f64) -> str {
+    if x <= 0.0 { return "0" }
+    let part = std.f64.pow(10.0, 1.0 - std.f64.floor(std.f64.log10(x)))
+    items.fmt_g(std.f64.round_ties_even(x * part) / part)
+}
+
+priv fn letters(text: str) -> u64 {
+    let n: u64 = 0
+    for _ in text.chars() { n += 1 }
+    n
+}
+
 /// A price in the unit of the chart.
-priv fn unit_price(x: f64, unit: str) -> str {
-    let n = if x >= 100.0 { app.shop.grouped(app.shop.whole(x)) } else if x >= 1.0 { std.text.show(std.f64.round_ties_even(x * 10.0) / 10.0) } else { std.text.show(std.f64.round_ties_even(x * 1000.0) / 1000.0) }
+pub fn unit_price(x: f64, unit: str) -> str {
+    let n = if x >= 100.0 { app.shop.grouped(app.shop.whole(x)) } else if x >= 1.0 { std.text.fmt_f64_fixed_ties_even(x, 1) } else { two(x) }
     "$n ${app.shop.short(unit)}"
 }
 
 /// "2026-12-15" -> "15 Dec"
-priv fn day(date: str) -> str {
+pub fn day(date: str) -> str {
     let names = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
     if date.len() < 10 { return date.clone() }
     let m = std.num.parse_u64(date[5..7]) ?? 1
     "${date[8..10]} ${names[std.num.clamp<u64>(m, 1, 12) - 1]}"
 }
 
+priv const TALL: f32 = 132.0
+/// The line stands so far from the sides of its box, and from above and below.
+priv const SIDE: f32 = 4.0
+priv const EDGE: f32 = 20.0
+/// The edges that triangles share are drawn hard, or a light line would stand between them.
+priv const SHARP: u32 = 56
+
 /// A line over the days; the mouse reads off each of them.
 priv fn chart(k: trade.Check, mut v: ui.View<app.Msg>, mut tip: str) {
     let from_ = if k.history.len() > 30 { k.history.len() - 30 } else { 0u64 }
     let days = k.history.view_of()[from_..k.history.len()]
-    let low = days[0].1
-    let high = days[0].1
-    for d in days {
-        if d.1 < low { low = d.1 }
-        if d.1 > high { high = d.1 }
+    let count = days.len()
+    let (top, bottom): (u64, u64) = (0, 0)
+    for i in 1..count {
+        if days[i].1 > days[top].1 { top = i }
+        if days[i].1 < days[bottom].1 { bottom = i }
     }
-    let room = if high > low { high - low } else { std.f64.max(high, 1.0) }
-    let wide = WIDE - 2.0 * PAD
-    let tall: f32 = 132.0
-    let step = wide / days.len().to_f32()
-    let color = if days[days.len() - 1].1 >= days[0].1 { app.look.good() } else { app.look.warn() }
+    let (low, high) = (days[bottom].1, days[top].1)
+    let room = if high > low { high - low } else if high > 0.0 { high } else { 1.0 }
+    let step = (IN - 2.0 * SIDE) / std.num.max<u64>(1, count - 1).to_f32()
+    let points: Vec<ui.canvas.Pt> = [ui.canvas.Pt.new(SIDE + i.to_f32() * step, TALL - EDGE - ((days[i].1 - low) / room).to_f32() * (TALL - 2.0 * EDGE)) for i in 0..count]
+    let good = days[count - 1].1 >= days[0].1
+    let color = if good { app.look.good() } else { app.look.warn() }
     let hot: Option<u64> = .None
-    v.row("ends", ui.Box {}) { mut v =>
-        app.look.say_wide(mut v, "high", "highest ${unit_price(high, k.unit)}", 12.0, app.look.soft())
-        app.look.say_wide(mut v, "low", "lowest ${unit_price(low, k.unit)}", 12.0, app.look.soft(), false, .Right)
-    }
-    v.stack("plot", ui.Box { h: .Fixed(tall) }) { mut v =>
-        v.row("days", ui.Box { h: .Fill }) { mut v =>
-            for i in 0..days.len() {
-                v.col_ix(i, ui.Box { w: .Fixed(step), h: .Fill }) { mut v => v.on_click(.Cost { m: .Hush }) }
-                if v.is_hovered(v.scope_id().index(i)) { hot = .Some(i) }
+    v.stack("chart", ui.Box { h: .Fixed(TALL) }) { mut v =>
+        for i in 0..count {                                             // what the mouse reads off: each day has a strip of its own
+            v.stack_at("day", i, ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: std.num.max<f32>(0.0, points[i].x - step / 2.0) } }) { mut v =>
+                v.stack("strip", ui.Box { w: .Fixed(if i == 0 || i + 1 == count { step / 2.0 + SIDE } else { step }), h: .Fixed(TALL) }) { mut _v => () }
+                if v.is_hovered(v.last_id()) { hot = .Some(i) }
+                v.on_input_masked(ui.InputMask.of(.Move)) { move _ev => .Pass }
             }
         }
-        v.canvas("line", ui.Size.new(wide, tall)) { mut p, _t =>
+        v.canvas("line", ui.Size.new(IN, TALL)) { mut p, _t =>
+            let floor = TALL - EDGE
+            for i in 1..count {
+                let (a, b) = (points[i - 1], points[i])
+                let (x, y) = (ui.canvas.Pt.new(a.x, floor), ui.canvas.Pt.new(b.x, floor))
+                let (at_a, at_b, at_low) = (shade(good, a.y), shade(good, b.y), shade(good, floor))
+                p.tri(a, b, x, at_a, at_b, at_low, SHARP)
+                p.tri(b, y, x, at_b, at_low, at_low, SHARP)
+            }
             for part in 0..3u64 {
-                let y = 8.0 + part.to_f32() * (tall - 16.0) / 2.0
-                p.line(ui.canvas.Pt.new(0.0, y), ui.canvas.Pt.new(wide, y), ui.canvas.StrokeStyle { width: 1.0, ink: app.look.faint() })
+                let y = EDGE + part.to_f32() * (TALL - 2.0 * EDGE) / 2.0
+                p.line(ui.canvas.Pt.new(SIDE, y), ui.canvas.Pt.new(IN - SIDE, y), ui.canvas.StrokeStyle { width: 1.0, ink: app.look.faint() })
             }
             let st = ui.canvas.StrokeStyle { width: 2.2, ink: color, caps: ui.CAP_ROUND }
-            for i in 1..days.len() { p.line(spot(i - 1, days[i - 1].1, low, room, step, tall), spot(i, days[i].1, low, room, step, tall), st) }
+            for i in 1..count { p.line(points[i - 1], points[i], st) }
             if hot is .Some(i) {
-                let at = spot(i, days[i].1, low, room, step, tall)
-                p.line(ui.canvas.Pt.new(at.x, 0.0), ui.canvas.Pt.new(at.x, tall), ui.canvas.StrokeStyle { width: 1.0, ink: app.look.live() })
-                p.arc(at, 2.4, 0.0, 6.28, ui.canvas.StrokeStyle { width: 4.8, ink: app.look.bright() })
+                p.line(ui.canvas.Pt.new(points[i].x, EDGE), ui.canvas.Pt.new(points[i].x, floor), ui.canvas.StrokeStyle { width: 1.0, ink: app.look.dim() })
+                p.arc(points[i], 2.0, 0.0, 6.2831855, ui.canvas.StrokeStyle { width: 4.0, ink: app.look.text() })
             }
         }
+        for n in 0..(if high > low { 2u64 } else { 1u64 }) {            // the highest and the lowest stand at the line itself
+            let (i, up) = if n == 0 { (top, true) } else { (bottom, false) }
+            let words = unit_price(days[i].1, k.unit)
+            let wide = app.sheet.long(mut v, words, 12.0) + 8.0
+            let x = std.num.min<f32>(std.num.max<f32>(points[i].x - wide / 2.0, 0.0), IN - wide)
+            let edge = !up && std.num.min<u64>(i, count - 1 - i).to_f32() * step < 90.0        // the dates stand there
+            if edge { x += if i * 2 < count { 14.0 } else { -14.0 } }
+            let y = if up || edge { points[i].y - 19.0 } else { points[i].y + 2.0 }
+            v.stack_at("end", n, ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: std.num.max<f32>(0.0, x), top: std.num.max<f32>(0.0, y) } }) { mut v => app.sheet.line(mut v, "t", words, 12.0, app.look.soft(), .Fixed(wide), 17.0, false, .Center) }
+        }
+        v.row("dates", ui.Box { pad: ui.Insets { top: TALL - 16.0 } }) { mut v =>
+            app.sheet.line(mut v, "first", day(days[0].0), 11.5, app.look.dim(), .Fill, 16.0)
+            app.sheet.line(mut v, "last", day(days[count - 1].0), 11.5, app.look.dim(), .Fill, 16.0, false, .Right)
+        }
     }
-    v.row("dates", ui.Box {}) { mut v =>
-        app.look.say_wide(mut v, "first", day(days[0].0), 11.5, app.look.dim())
-        app.look.say_wide(mut v, "last", day(days[days.len() - 1].0), 11.5, app.look.dim(), false, .Right)
-    }
-    if hot is .Some(i) { tip = "${day(days[i].0)}: ${unit_price(days[i].1, k.unit)}" }
+    if hot is .Some(i) { tip = says_day(days[i].0, days[i].1, if i > 0 { .Some(days[i - 1].1) } else { .None }, k.unit) }
 }
 
-priv fn spot(i: u64, value: f64, low: f64, room: f64, step: f32, tall: f32) -> ui.canvas.Pt {
-    ui.canvas.Pt.new((i.to_f32() + 0.5) * step, tall - 8.0 - ((value - low) / room).to_f32() * (tall - 16.0))
+/// The colour under the line: strong above, nearly gone at the floor.
+priv fn shade(good: bool, y: f32) -> ui.Color {
+    let part = std.num.clamp<f32>((y - EDGE) / (TALL - 2.0 * EDGE), 0.0, 1.0)
+    app.look.on_black(if good { (143.0, 201.0, 138.0) } else { (255.0, 133.0, 141.0) }, (90.0 - 82.0 * part) / 255.0)
+}
+
+/// "15 Dec: 12.0 ex  (▲ 3% from the day before)"
+pub fn says_day(date: str, value: f64, before: Option<f64>, unit: str) -> str {
+    let (says, _) = app.shop.moved(match before { .Some(b) if b != 0.0 => .Some((value / b - 1.0) * 100.0), _ => .None })
+    "${day(date)}: ${unit_price(value, unit)}${if says.is_empty() { "" } else { "  ($says from the day before)" }}"
 }
 
 priv fn seen_or(c: Cost, k: trade.Check) -> view trade.Check {
@@ -201,88 +305,149 @@ priv fn seen_or(c: Cost, k: trade.Check) -> view trade.Check {
 
 priv fn gear(c: Cost, k: trade.Check, shop: app.shop.Shop, pics: app.icons.Shown, mut v: ui.View<app.Msg>, mut tip: str) {
     let seen = seen_or(c, k)
-    let pale = c.soon || (seen.offers.len() > 0 && k.offers.is_empty())
-    v.row("name", ui.Box { align: .Center }) { mut v =>
-        v.col("words", ui.Box { gap: 1.0 }) { mut v =>
-            app.look.say_wide(mut v, "word", k.name, 17.0, app.look.bright(), true)
-            let below = if k.kind == "unique" { match shop.quote(k.name).0 { .Some(p) => "usually ${shop.total(p)}", .None => k.base.clone() } }
-                else if k.base == k.name { "" } else { match k.item { .Some(it) if it.level > 0 => "${k.base}, item level ${it.level}", _ => k.base.clone() } }
-            if !below.is_empty() { app.look.say_wide(mut v, "base", below, 13.0, app.look.dim()) }
+    let pale = c.soon || (!seen.offers.is_empty() && k.offers.is_empty())
+    v.row("name", ui.Box { h: .Fixed(50.0), pad: ui.Insets { left: PAD, right: PAD } }) { mut v =>
+        v.col("words", ui.Box {}) { mut v =>
+            app.sheet.line(mut v, "word", k.name, 17.0, if k.kind == "unique" { app.look.bright() } else { app.look.text() }, .Fill, 26.0, true)
+            v.row("base", ui.Box { h: .Fixed(18.0), gap: 10.0 }) { mut v =>
+                if k.kind == "unique" {
+                    let (price, change) = shop.quote(k.name)
+                    let (says, color) = app.shop.moved(change)
+                    app.sheet.line(mut v, "usual", match price { .Some(p) => "usually ${shop.total(p)}", .None => k.base.clone() }, 13.0, app.look.dim(), .Hug, 18.0)
+                    if !says.is_empty() { app.sheet.line(mut v, "move", "$says in 7 days", 13.0, color, .Hug, 18.0) }
+                } else if k.base != k.name {
+                    app.sheet.line(mut v, "usual", match k.item { .Some(it) if it.level > 0 => "${k.base}, item level ${it.level}", _ => k.base.clone() }, 13.0, app.look.dim(), .Fill, 18.0)
+                }
+            }
         }
-        star(mut v, kept(shop, k.key()), say(.Star), mut tip)
+        star(mut v, kept(shop, k.key()), 34.0, 26.0, say(.Star), mut tip)
     }
     // the answer first
     let fade = v.style(ui.Style { opacity: if pale { 0.45 } else { 1.0 } })
-    v.row("price", ui.Box { align: .Center, style: fade, h: .Fixed(38.0) }) { mut v =>
+    v.row("price", ui.Box { h: .Fixed(41.0), pad: ui.Insets.xy(PAD, 0.0), style: fade }) { mut v =>
         match seen.worth() {
             .Some(worth) => {
-                app.look.say_wide(mut v, "about", "about ${shop.total(worth)}", 27.0, app.look.bright(), true)
+                app.sheet.line(mut v, "about", "about ${shop.total(worth)}", 27.0, app.look.bright(), .Fill, 36.0, true)
                 let low = worth
                 for o in seen.offers { if o.exalted is .Some(x) && x < low { low = x } }
-                v.col("many", ui.Box { w: .Fixed(170.0) }) { mut v =>
+                v.col("many", ui.Box { w: .Fixed(190.0) }) { mut v =>
                     let many = if seen.total >= 100000 { "100,000+" } else { app.shop.grouped(seen.total) }
-                    app.look.say_wide(mut v, "sale", "$many for sale", 13.0, app.look.soft(), false, .Right)
-                    app.look.say_wide(mut v, "low", "cheapest ${shop.total(low)}", 13.0, app.look.dim(), false, .Right)
+                    app.sheet.line(mut v, "sale", "$many for sale", 13.0, app.look.soft(), .Fill, 18.0, false, .Right)
+                    app.sheet.line(mut v, "low", "cheapest ${shop.total(low)}", 13.0, app.look.dim(), .Fill, 18.0, false, .Right)
                 }
             }
-            .None => app.look.say_wide(mut v, "about", if c.loading() { "Asking the trade site …" } else if k.total == 0 { "Nobody sells one like this" } else { "No price yet" }, 19.0, app.look.soft(), true)
+            .None => app.sheet.line(mut v, "about", if k.busy || c.soon { "Asking the trade site …" } else if k.total == 0 { "Nobody sells one like this" } else { "No price yet" }, 19.0, app.look.soft(), .Fill, 36.0, true)
         }
     }
-    app.look.rule(mut v, "line")
-    if !k.filters.is_empty() { filters(k, mut v, mut tip) }
-    app.look.rule(mut v, "line2")
-    offers(c, k, seen, pale, shop, pics, mut v)
-    v.row("foot", ui.Box { gap: 7.0, align: .Center }) { mut v =>
-        app.look.chip(mut v, "site", "Trade site ↗", .Main, 14.0, say(.Browser))
-        if v.is_hovered(v.last_id()) { tip = "The same search on the official trade site, in your browser: to buy, or to refine it" }
-        app.look.chip(mut v, "again", "Ask again", .Plain, 14.0, say(.Again))
-        if v.is_hovered(v.last_id()) { tip = "Look for new offers" }
-        v.space()
+    rule(mut v, "line")
+    v.spacer("s1", .Fill, .Fixed(6.0))
+    let rolls = k.filters.any { f => f.value is .Some(x) && x != 0.0 }
+    if !k.filters.is_empty() { filters(c, k, mut v, mut tip) }
+    if rolls { near(k, mut v, mut tip) }
+    rule(mut v, "line2")
+    v.spacer("s2", .Fill, .Fixed(6.0))
+    v.col("room", ui.Box { h: .Fixed(ROOM + 8.0), pad: ui.Insets { left: PAD, right: PAD, bottom: 8.0 } }) { mut v => offers(c, k, seen, pale, shop, pics, mut v, mut tip) }
+    v.row("under", ui.Box { h: .Fixed(36.0), gap: 7.0, pad: ui.Insets.xy(PAD, 0.0) }) { mut v =>
+        chip(mut v, "site", "Trade site ↗", app.look.bright(), say(.Browser))
+        let _ = app.sheet.hint(mut v, mut tip, "The same search on the official trade site, in your browser: to buy, or to refine it")
+        chip(mut v, "again", "Ask again", app.look.soft(), say(.Again))
+        let _ = app.sheet.hint(mut v, mut tip, "Look for new offers")
+        let last = c.last(seen)
+        if !seen.offers.is_empty() && (last < seen.offers.len() || more(seen) || c.top > 0) {
+            let of = if seen.total > 0 { std.num.min<i64>(seen.total, 100) } else { seen.offers.len().to_i64() }
+            app.sheet.line(mut v, "where", "${c.top + 1}–$last of $of · wheel for more", 12.0, app.look.dim(), .Fill, 27.0, false, .Right)
+        }
     }
 }
+
+/// At most so many letters of a modifier stand on its sign; the mouse shows the rest.
+priv const LETTERS: u64 = 46
 
 /// What an offer has to have.
-priv fn filters(k: trade.Check, mut v: ui.View<app.Msg>, mut tip: str) {
-    app.look.say_wide(mut v, "what", "Compared by what is green. Click a sign to switch it:", 12.5, app.look.dim())
+priv fn filters(c: Cost, k: trade.Check, mut v: ui.View<app.Msg>, mut tip: str) {
+    let _ = c
+    v.col("what", ui.Box { h: .Fixed(23.0), pad: ui.Insets.xy(PAD, 0.0) }) { mut v => app.sheet.line(mut v, "t", "Compared by what is green. Click a sign to switch it:", 12.5, app.look.dim(), .Fill, 20.0) }
     let words: Vec<str> = []
     let wide: Vec<f32> = []
-    let room = WIDE - 2.0 * PAD
     for f in k.filters {
-        let label = "${if f.on { "✓ " } else if f.label.starts_with("+") { "" } else { "+ " }}${f.label}"
-        wide.push(std.num.min<f32>(v.measure_text(label, app.look.face(12.5)) + 26.0, room))
+        let long = letters(f.label) >= LETTERS
+        let label = "${if f.on { "✓ " } else if f.label.starts_with("+") { "" } else { "+ " }}${if long { "${cut(f.label, LETTERS - 2).trim_end()}…" } else { f.label }}"
+        wide.push(std.num.min<f32>(app.sheet.long(mut v, label, 12.5) + 18.0, IN))
         words.push(label)
     }
-    let starts = rows_of(wide, room, 6.0)
-    v.col("signs", ui.Box { gap: 5.0 }) { mut v =>
+    let starts = rows_of(wide, IN, 6.0)
+    v.col("signs", ui.Box { h: .Fixed(starts.len().to_f32() * 29.0 + 1.0), gap: 4.0, pad: ui.Insets.xy(PAD, 0.0) }) { mut v =>
         for r in 0..starts.len() {
             let end = if r + 1 < starts.len() { starts[r + 1] } else { words.len() }
-            v.row_ix(r, ui.Box { gap: 6.0 }) { mut v =>
+            v.row_ix(r, ui.Box { h: .Fixed(25.0), gap: 6.0 }) { mut v =>
                 for i in starts[r]..end {
-                    app.look.chip(mut v, "f$i", words[i], if k.filters[i].on { .Good } else { .Quiet }, 12.5, say(.Filter { at: i }))
-                    if v.is_hovered(v.last_id()) { tip = if k.filters[i].on { "Offers must have this. Click to leave it out." } else { "Does not count. Click to ask for it." } }
+                    let f = k.filters[i]
+                    let st = v.style(ui.Style {
+                        font: app.look.face(12.5, false, .Center), color: .Some(if f.on { app.look.good() } else { app.look.dim() }), hover_color: .Some(if f.on { app.look.good() } else { app.look.text() }), text_trim: .Cap, radius: 6.0, pad: ui.Insets.all(0.0)
+                        bg: .Some(if f.on { app.look.green_back() } else { app.look.tile() }), hover_bg: .Some(if f.on { app.look.green_back() } else { app.look.tile() }), pressed_bg: .Some(app.look.pressed())
+                        border: .Some(if f.on { app.look.good() } else { app.look.tile_edge() }), hover_border: .Some(app.look.live()), border_w: 1.0
+                    })
+                    v.button_box("f$i", words[i], .Fixed(wide[i]), .Fixed(25.0), st, say(.Filter { at: i }))
+                    let _ = app.sheet.hint(mut v, mut tip, if letters(f.label) >= LETTERS { f.label } else if f.on { "Offers must have this. Click to leave it out." } else { "Does not count. Click to ask for it." })
                 }
-            }
-        }
-    }
-    if (k.filters.any { f => f.value.is_some() }) {
-        v.row("rolls", ui.Box { gap: 4.0, align: .Center }) { mut v =>
-            app.look.say(mut v, "word", "Rolls:", 12.5, app.look.dim())
-            for i in 0..CLOSE.len() {
-                let near = CLOSE[i]
-                let says = if near == 0.0 { "any" } else if near == 1.0 { "same or better" } else { "${app.shop.whole(near * 100.0)}% or more" }
-                app.look.chip(mut v, "n$i", says, if near == k.close { .Lit } else { .Quiet }, 12.5, say(.Near { at: i }))
-                if v.is_hovered(v.last_id()) { tip = "How near an offer has to come to the numbers on your item" }
             }
         }
     }
 }
 
+priv fn cut(text: str, most: u64) -> str {
+    let out = ""
+    let n: u64 = 0
+    for c in text.chars() {
+        if n >= most { break }
+        out.push_char(c)
+        n += 1
+    }
+    out
+}
+
+/// How near an offer has to come to the numbers of the item.
+priv fn near(k: trade.Check, mut v: ui.View<app.Msg>, mut tip: str) {
+    v.row("rolls", ui.Box { h: .Fixed(33.0), gap: 4.0, pad: ui.Insets { left: PAD, top: 2.0, right: PAD } }) { mut v =>
+        let wide = app.sheet.long(mut v, "Rolls:", 12.5) + 4.0
+        app.sheet.line(mut v, "word", "Rolls:", 12.5, app.look.dim(), .Fixed(wide), 24.0)
+        for i in 0..CLOSE.len() {
+            let is_near = CLOSE[i]
+            let on = is_near == k.close
+            let says = if is_near == 0.0 { "any" } else if is_near == 1.0 { "same or better" } else { "${app.shop.whole(is_near * 100.0)}% or more" }
+            let st = v.style(ui.Style {
+                font: app.look.face(12.5, false, .Center), color: .Some(if on { app.look.bright() } else { app.look.dim() }), hover_color: .Some(if on { app.look.bright() } else { app.look.text() }), text_trim: .Cap, radius: 5.0, pad: ui.Insets.all(0.0)
+                bg: .Some(if on { app.look.pressed() } else { app.look.tile() }), hover_bg: .Some(if on { app.look.pressed() } else { app.look.hot() }), pressed_bg: .Some(app.look.pressed())
+            })
+            let size = app.sheet.long(mut v, says, 12.5) + 16.0
+            v.button_box("n$i", says, .Fixed(size), .Fixed(24.0), st, say(.Near { at: i }))
+            let _ = app.sheet.hint(mut v, mut tip, "How near an offer has to come to the numbers on your item")
+        }
+    }
+}
+
+/// White so strong, in parts of 255.
+priv fn white(part: f32) -> ui.Color { app.look.on_black((255.0, 255.0, 255.0), part / 255.0) }
+
 /// The offers, always in the same room.
-priv fn offers(c: Cost, k: trade.Check, seen: trade.Check, pale: bool, shop: app.shop.Shop, pics: app.icons.Shown, mut v: ui.View<app.Msg>) {
+priv fn offers(c: Cost, k: trade.Check, seen: trade.Check, pale: bool, shop: app.shop.Shop, pics: app.icons.Shown, mut v: ui.View<app.Msg>, mut tip: str) {
+    if !k.note.is_empty() && !k.busy && k.offers.is_empty() {
+        v.col("note", ui.Box { pad: ui.Insets { top: 10.0 }, gap: 14.0 }) { mut v =>
+            app.sheet.words(mut v, "t", k.note, 14.0, app.look.warn(), IN)
+            chip(mut v, "again", "Ask again", app.look.bright(), say(.Again))
+        }
+        return
+    }
     if seen.offers.is_empty() {
-        v.col("empty", ui.Box { h: .Fill, gap: 10.0 }) { mut v =>
-            if !k.note.is_empty() && !k.busy { app.look.say_wide(mut v, "note", k.note, 14.0, app.look.warn()) }
-            else if k.total == 0 && !c.loading() { app.look.say_wide(mut v, "note", "Click a green sign to leave it out, or allow other rolls.", 14.0, app.look.soft()) }
+        if k.total == 0 && !c.loading() {
+            v.col("note", ui.Box { pad: ui.Insets { top: 10.0 } }) { mut v => app.sheet.words(mut v, "t", "Click a green sign to leave it out, or allow other rolls.", 14.0, app.look.soft(), IN) }
+            return
+        }
+        v.col("empty", ui.Box { gap: 4.0 }) { mut v =>                   // empty lines, so that the place is known
+            for i in 0..8u64 {
+                let st = v.style(ui.Style { bg: .Some(white(14.0 - i.to_f32())), radius: 5.0 })
+                v.rect("e$i", ui.Box { w: .Fixed(IN * (1.0 - (i % 3).to_f32() * 0.09)), h: .Fixed(24.0), style: st })
+            }
         }
         return
     }
@@ -291,41 +456,47 @@ priv fn offers(c: Cost, k: trade.Check, seen: trade.Check, pale: bool, shop: app
         for a in it.affixes { for l in a.text.split("\n") { mine.push(items.key(l)) } }
         for l in it.others { mine.push(items.key(l)) }
     }
-    let fade = v.style(ui.Style { opacity: if pale { 0.45 } else { 1.0 } })
-    v.scroll("offers", ui.Box { h: .Fill, gap: 1.0, style: fade }) { mut v =>
-        for i in 0..seen.offers.len() { offer(i, seen.offers[i], c.offer == .Some(i), mine, shop, pics, mut v) }
-        if more(seen) { app.look.chip(mut v, "more", if k.busy { "Loading …" } else { "Show more offers" }, .Quiet, 12.5, say(.More), true) }
+    let fade = v.style(ui.Style { opacity: if pale { 0.45 } else { 1.0 }, clip_children: true })
+    v.col("offers", ui.Box { h: .Fixed(ROOM), style: fade }) { mut v =>
+        for i in c.top..c.last(seen) { offer(i, seen.offers[i], c.offer == .Some(i), mine, shop, pics, mut v, mut tip) }
     }
 }
 
-priv fn offer(i: u64, o: trade.Offer, opened: bool, mine: Vec<str>, shop: app.shop.Shop, pics: app.icons.Shown, mut v: ui.View<app.Msg>) {
-    let row = v.style(ui.Style { bg: .Some(if opened || i % 2 == 0 { app.look.tile() } else { ui.Color.clear() }), hover_bg: .Some(app.look.hot()), pressed_bg: .Some(app.look.pressed()), radius: 5.0, border: .Some(app.look.live()), border_w: if opened { 1.0 } else { 0.0 } })
-    v.col_ix(i, ui.Box { style: row }) { mut v =>
-        v.on_click(.Cost { m: .Offer { at: i } })
-        v.row("line", ui.Box { h: .Fixed(27.0), align: .Center, gap: 7.0, pad: ui.Insets.xy(7.0, 0.0) }) { mut v =>
-            picture(mut v, "money", o.money, 23.0, pics)
-            v.row("asks", ui.Box { w: .Fixed(168.0), align: .Center, gap: 8.0 }) { mut v =>
-                app.look.say(mut v, "amount", app.shop.amount(o.amount), 15.0, app.look.text(), true)
+priv fn offer(i: u64, o: trade.Offer, opened: bool, mine: Vec<str>, shop: app.shop.Shop, pics: app.icons.Shown, mut v: ui.View<app.Msg>, mut tip: str) {
+    let plain = if opened || i % 2 == 0 { app.look.tile() } else { white(6.0) }
+    let ground = v.style(ui.Style { bg: .Some(plain), radius: 5.0, border: .Some(app.look.live()), border_w: if opened { 1.0 } else { 0.0 } })
+    v.col_ix(i, ui.Box { h: .Fixed(tall_of(o, opened)), pad: ui.Insets { bottom: 1.0 } }) { mut v => v.col("box", ui.Box { h: .Fill, style: ground }) { mut v =>
+        let row = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(app.look.hot()), pressed_bg: .Some(app.look.pressed()), radius: 5.0 })
+        v.row("line", ui.Box { h: .Fixed(27.0), pad: ui.Insets { left: 6.0, right: 9.0 }, style: row }) { mut v =>
+            v.on_click(say(.Offer { at: i }))
+            let hot = v.is_hovered(v.scope_id())
+            if hot { tip = if opened { "Click to close it" } else { "Click to see all it has" } }
+            v.col("money", ui.Box { w: .Fixed(29.0), h: .Fixed(27.0), pad: ui.Insets { top: 2.0 } }) { mut v => picture(mut v, "pic", o.money, 23.0, pics) }
+            v.row("asks", ui.Box { w: .Fixed(165.0), gap: 10.0 }) { mut v =>
+                app.sheet.line(mut v, "amount", app.shop.amount(o.amount), 15.0, app.look.text(), .Hug, 27.0, true)
                 let other = if o.money == "Exalted Orb" { "" } else { match o.exalted { .Some(x) => "= ${shop.total(x)}", .None => "" } }
-                app.look.say_wide(mut v, "same", other, 12.0, app.look.dim())
+                app.sheet.line(mut v, "same", other, 12.0, app.look.dim(), .Fill, 27.0)
             }
             let level = "${if o.level > 0 { "level ${o.level}" } else { "" }}${if o.corrupted { "  ·  corrupted" } else { "" }}"
-            app.look.say_wide(mut v, "level", level, 12.5, if o.corrupted { app.look.warn() } else { app.look.dim() })
-            app.look.say(mut v, "when", if o.when > 0.0 { shop.ago(o.when) } else { "" }, 12.5, app.look.soft())
-            app.look.say(mut v, "arrow", if opened { "▴" } else { "▾" }, 11.0, app.look.dim())
+            app.sheet.line(mut v, "level", level, 12.5, if o.corrupted { app.look.warn() } else { app.look.dim() }, .Fixed(150.0), 27.0)
+            app.sheet.line(mut v, "when", if o.when > 0.0 { shop.ago(o.when) } else { "" }, 12.5, app.look.soft(), .Fill, 27.0, false, .Right)
+            app.sheet.line(mut v, "arrow", if opened { "▴" } else { "▾" }, 11.0, if hot { app.look.bright() } else { app.look.dim() }, .Fixed(17.0), 27.0, false, .Right)
         }
         if opened {
-            v.col("has", ui.Box { pad: ui.Insets { left: 12.0, top: 2.0, right: 12.0, bottom: 8.0 }, gap: 2.0 }) { mut v =>
-                for l in 0..o.lines.len() {
+            v.col("has", ui.Box { pad: ui.Insets { left: 12.0, top: 3.0, right: 12.0 } }) { mut v =>
+                for l in 0..std.num.min<u64>(o.lines.len(), 9) {
                     let same = mine.contains(items.key(o.lines[l]))
-                    app.look.say_wide(mut v, "l$l", "${if same { "✓ " } else { "    " }}${o.lines[l].replace("\n", " / ")}", 12.5, if same { app.look.good() } else { app.look.soft() })
+                    app.sheet.line(mut v, "l$l", "${if same { "✓ " } else { "    " }}${o.lines[l].replace("\n", " / ")}", 12.5, if same { app.look.good() } else { app.look.soft() }, .Fill, 18.0)
                 }
-                if o.lines.is_empty() { app.look.say_wide(mut v, "none", "No modifiers", 12.5, app.look.soft()) }
-                if !o.message.is_empty() { app.look.chip(mut v, "write", "Copy message", .Main, 12.5, say(.Write { at: i })) }
-                else if !o.seller.is_empty() { app.look.say_wide(mut v, "by", "Sold by ${o.seller}", 12.5, app.look.dim()) }
+                if o.lines.is_empty() { app.sheet.line(mut v, "none", "    No modifiers", 12.5, app.look.soft(), .Fill, 18.0) }
+                v.spacer("s", .Fill, .Fixed(5.0))
+                if !o.message.is_empty() {
+                    chip(mut v, "write", "Copy message", app.look.bright(), say(.Write { at: i }), 12.5)
+                    let _ = app.sheet.hint(mut v, mut tip, "The message to ${if o.seller.is_empty() { "the seller" } else { o.seller }}: paste it in the game's chat with Enter, Ctrl+V")
+                } else if !o.seller.is_empty() { app.sheet.line(mut v, "by", "Sold by ${o.seller}", 12.5, app.look.dim(), .Fill, 27.0) }
             }
         }
-    }
+    } }
 }
 
 /// One line of the list, or of what was searched.
@@ -375,39 +546,51 @@ priv fn changed(log: [(f64, f64)], now: f64) -> Option<f64> {
     .Some((new[new.len() - 1] / new[0] - 1.0) * 100.0)
 }
 
-/// The field of the search, for the main program: a click into it gives the window the keyboard.
-pub fn field_id() -> ui.Id { ui.key("root").child("body").child("find") }
-
 priv fn list(c: Cost, shop: app.shop.Shop, pics: app.icons.Shown, mut v: ui.View<app.Msg>, mut tip: str) {
-    let st = v.style(ui.Style { bg: .Some(app.look.tile()), border: .Some(app.look.tile_edge()), border_w: 1.0, radius: 6.0, font: app.look.face(15.0), color: .Some(app.look.text()), pad: ui.Insets.xy(10.0, 0.0) })
-    v.field("find", "Search any item: chaos, omen of light, headhunter …", c.find, ui.FieldSpec { h: .Fixed(34.0), style: st }) { move text => .Cost { m: .Find { text } } }
-    v.on_key(.Enter, ui.Mods {}, say(.Enter))
-    v.on_key(.Escape, ui.Mods {}, say(.Empty))
-    v.on_input_masked(ui.InputMask.of(.Focus)) { move _ev => .Send(say(.Type)) }
+    let st = v.style(ui.Style {
+        bg: .Some(app.look.tile()), hover_bg: .Some(app.look.tile()), pressed_bg: .Some(app.look.tile()), border: .Some(app.look.tile_edge()), hover_border: .Some(app.look.tile_edge()), pressed_border: .Some(app.look.live()), border_w: 1.0
+        radius: 6.0, font: app.look.face(16.0), color: .Some(if c.find.is_empty() { app.look.dim() } else { app.look.text() }), caret_ink: .Some(app.look.bright()), pad: ui.Insets.xy(10.0, 0.0)
+    })
+    v.col("search", ui.Box { pad: ui.Insets.xy(PAD, 0.0) }) { mut v =>
+        v.field("find", "Search any item: chaos, omen of light, headhunter …", c.find, ui.FieldSpec { h: .Fixed(34.0), style: st }) { move text => .Cost { m: .Find { text } } }
+        v.on_key(.Enter, ui.Mods {}, say(.Enter))
+        v.on_key(.Escape, ui.Mods {}, say(.Close))
+        v.on_input_masked(ui.InputMask.of(.Focus)) { move _ev => .Send(say(.Type)) }
+    }
+    v.spacer("gap2", .Fill, .Fixed(10.0))
     let all = entries(c, shop)
     if all.is_empty() {
-        app.look.say_wide(mut v, "none", if c.find.trim().is_empty() { "Items you look up with Ctrl+C appear here. Star the ones you want to keep, or search above." } else { "Nothing is called that." }, 14.5, app.look.dim())
+        v.col("none", ui.Box { pad: ui.Insets { left: PAD + 10.0, top: 10.0, bottom: 20.0 } }) { mut v =>
+            app.sheet.words(mut v, "t", if c.find.trim().is_empty() { "Items you look up with Ctrl+C appear here. Star the ones you want to keep, or search above." } else { "Nothing is called that." }, 14.5, app.look.dim(), IN - 20.0)
+        }
         return
     }
-    v.scroll("rows", ui.Box { h: .Fill, gap: 3.0 }) { mut v =>
-        for i in 0..all.len() {
+    let first = std.num.min<u64>(c.first, if all.len() > ROWS { all.len() - ROWS } else { 0 })
+    let last = std.num.min<u64>(first + ROWS, all.len())
+    v.col("rows", ui.Box { pad: ui.Insets.xy(PAD, 0.0), gap: 3.0 }) { mut v =>
+        for i in first..last {
             let e = all[i]
             let row = v.style(ui.Style { bg: .Some(app.look.tile()), hover_bg: .Some(app.look.hot()), pressed_bg: .Some(app.look.pressed()), radius: 6.0 })
             let (says, color) = app.shop.moved(e.change)
-            v.row_ix(i, ui.Box { h: .Fixed(36.0), align: .Center, gap: 7.0, pad: ui.Insets.xy(4.0, 0.0), style: row }) { mut v =>
+            v.row_ix(i, ui.Box { h: .Fixed(35.0), pad: ui.Insets { left: 2.0, right: 2.0 }, style: row }) { mut v =>
                 v.on_click(.Cost { m: .Row { key: e.key.clone() } })
-                app.look.mark(mut v, "star", if e.star { "★" } else { "☆" }, 17.0, 28.0, if e.star { app.look.live() } else { app.look.dim() }, say(.Mark { key: e.key.clone() }))
-                if v.is_hovered(v.last_id()) { tip = if e.star { "On your list. Click to take it off." } else { "Put it on your list" } }
-                picture(mut v, "pic", e.name, 29.0, pics)
-                v.col("words", ui.Box {}) { mut v =>
-                    app.look.say_wide(mut v, "name", e.name, 14.0, app.look.text())
-                    if !e.below.is_empty() { app.look.say_wide(mut v, "below", e.below, 11.0, app.look.dim()) }
+                if v.is_hovered(v.scope_id()) { tip = "${e.name}: click for ${if e.kind == "exchange" { "the days before" } else { "what people ask now" }}" }
+                star(mut v, e.star, 28.0, 35.0, say(.Mark { key: e.key.clone() }), mut tip)
+                v.col("icon", ui.Box { w: .Fixed(40.0), pad: ui.Insets { left: 2.0, top: 3.0 } }) { mut v => picture(mut v, "pic", e.name, 29.0, pics) }
+                v.col("words", ui.Box { w: .Fixed(188.0) }) { mut v =>
+                    app.sheet.line(mut v, "name", e.name, 14.0, app.look.text(), .Fill, if e.below.is_empty() { 35.0 } else { 20.0 })
+                    if !e.below.is_empty() { app.sheet.line(mut v, "below", e.below, 11.0, app.look.dim(), .Fill, 13.0) }
                 }
-                app.look.say(mut v, "price", match e.price { .Some(p) => shop.said(e.name, p), .None => "–" }, 14.5, app.look.bright(), true)
-                v.col("move", ui.Box { w: .Fixed(64.0) }) { mut v => app.look.say_wide(mut v, "by", says, 13.0, color, false, .Right) }
-                app.look.mark(mut v, "site", "↗", 14.0, 26.0, app.look.dim(), say(.Site { key: e.key.clone() }))
-                if v.is_hovered(v.last_id()) { tip = "Open it on the official trade site" }
+                app.sheet.line(mut v, "price", match e.price { .Some(p) => shop.said(e.name, p), .None => "–" }, 14.5, app.look.bright(), .Fixed(100.0), 35.0, true, .Right)
+                app.sheet.line(mut v, "by", says, 13.0, color, .Fixed(82.0), 35.0, false, .Right)
+                v.spacer("s", .Fixed(4.0), .Fixed(1.0))
+                let to = v.style(ui.Style { font: app.look.face(15.0, false, .Center), color: .Some(app.look.dim()), hover_color: .Some(app.look.bright()), bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.clear()), pressed_bg: .Some(ui.Color.clear()), text_trim: .Cap, pad: ui.Insets.all(0.0) })
+                v.button_box("site", "↗", .Fixed(26.0), .Fixed(35.0), to, say(.Site { key: e.key.clone() }))
+                let _ = app.sheet.hint(mut v, mut tip, "Open it on the official trade site")
             }
         }
+        v.spacer("s", .Fill, .Fixed(0.0))
     }
+    if all.len() > ROWS { app.sheet.line(mut v, "where", "${first + 1}–$last of ${all.len()}: the wheel shows more", 12.0, app.look.dim(), .Fill, 20.0, false, .Center) }
+    v.spacer("low", .Fill, .Fixed(4.0))
 }

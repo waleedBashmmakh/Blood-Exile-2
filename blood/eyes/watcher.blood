@@ -365,34 +365,39 @@ pub fn Watcher.look(
         emit(.ConsoleOpen { on: is_open })
         _anew(mut w)
     }
-    if is_open && w.want_console {
+    if is_open && (w.want_console || began - w.counted > 0.4) {
         // only the board and the cards matter; skip the globes and the skill bar
         if grab(r.x, r.y, r.w, r.h) is .Some(shot) {
             let rgb = shot.picture()
-            if began - w.counted > 0.7 {
+            if began - w.counted > 0.4 {
                 w.counted = began
                 if w.counter.look(e.read_counter(rgb), paid(rgb)) is .Some(stock) { emit(.Crystals { stock }) }
             }
-            let high = r.h.to_f64()
-            let small = luma_dots(rgb.part(0, (high * 0.06).to_i64(), rgb.width.to_i64(), (high * 0.80).to_i64()), 8)
-            if w.peek.look(small, began, false) {
-                let name = vault(luma(rgb.part(0, (high * 0.04).to_i64(), rgb.width.to_i64(), (high * 0.86).to_i64())), rgb.height)
-                if name is .Some(n) { emit(.Vault { name: n.clone() }) }
-            }
-            if w.fresh {
-                w.fresh = false
-                w.glance = ConsoleSight {}
-            }
-            if w.glance.look(small, began, w.again) {
-                w.again = false
-                emit(.Console { picture: shot, rect: r })
+            if w.want_console {         // the planner can be switched off; the crystals count all the same
+                let high = r.h.to_f64()
+                let small = luma_dots(rgb.part(0, (high * 0.06).to_i64(), rgb.width.to_i64(), (high * 0.80).to_i64()), 8)
+                if w.peek.look(small, began, false) {
+                    let name = vault(luma(rgb.part(0, (high * 0.04).to_i64(), rgb.width.to_i64(), (high * 0.86).to_i64())), rgb.height)
+                    if name is .Some(n) { emit(.Vault { name: n.clone() }) }
+                }
+                if w.fresh {
+                    w.fresh = false
+                    w.glance = ConsoleSight {}
+                }
+                if w.glance.look(small, began, w.again) {
+                    w.again = false
+                    emit(.Console { picture: shot, rect: r })
+                }
             }
         }
     }
+    // a crystal may be taken any moment: no time for anything slow
+    let soon = if w.beacons is .Some(b) { b.busy(began) } else { false }
     let hides = is_open || plaque
-    // a picture of the whole game costs most: only while a panel that can be the map fills the screen
+    // a picture of the whole game costs the game time as well: only while a panel that can be the map fills the screen
     if !hides || is_open || !w.want_map {
         if _map_gone(mut w) { emit(.Campaign { found: .None }) }
+    } else if soon {
     } else if grab(r.x, r.y, r.w, r.h) is .Some(shot) {
         match w.sight.look(luma_dots(shot.picture(), 12), began) {
             .Some(.Gone) => emit(.Campaign { found: .None }),
@@ -414,8 +419,8 @@ pub fn Watcher.look(
             w.beacons = .Some(move b)
         }
     }
-    // a calm pace: about 4 looks a second with a panel open, 2 otherwise
-    if there || is_open { 0.22 } else { 0.45 }
+    // a calm pace: about 4 looks a second with a panel open or beside a beacon, 2 otherwise
+    if there || is_open || soon { 0.22 } else { 0.45 }
 }
 
 priv fn _anew(mut w: Watcher) {

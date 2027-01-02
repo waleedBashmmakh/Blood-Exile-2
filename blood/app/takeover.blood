@@ -1,0 +1,64 @@
+/// The move from the Python version: once, all it knew comes along into our own folder. Its folder is only read, and
+/// what stood in ours before is kept in a folder beside it.
+///
+/// A PC that goes off in the middle does no harm: the file `taken-over` says how far it came, and the next start goes on
+/// there. It stays, so that settings that get lost do not bring the old data back over newer ones.
+namespace app.takeover
+
+/// What belongs to a running program and not to the player.
+priv const LEFT: [str; 3] = ["running.lock", "log.txt", "temple-cache"]
+priv const FLAG: str = "taken-over"
+
+/// Takes over what has to be taken over, and gives the settings. ours, old: the two folders.
+pub fn once(ours: str, old: str) -> app.settings.Settings needs { std.sys.Fs } {
+    std.sys.Fs.make_dir_all(ours) catch { _ => () }
+    let mine = text_of("$ours/settings.json")
+    let own = app.settings.Settings.from_json(mine ?? "{}")
+    let step = text_of("$ours/$FLAG") ?? ""
+    if own.taken || step == "done" { return own }
+    let .Some(theirs) = text_of("$old/settings.json") else { return own }          // no Python version here
+    if step != "copy" {
+        // what is here already goes into a folder beside ours: `ask` keeps its name until it is done
+        let beside = if step.starts_with("aside ") { step[6..].clone() } else { free_name("$ours-before") }
+        if !write("$ours/$FLAG", "aside $beside") { return own }
+        for e in std.sys.Fs.list(ours) catch { _ => [] } {
+            if e.name == FLAG || e.name == LEFT[0] || e.name == "program" { continue }          // the last: built from source, for Start.cmd
+            std.sys.Fs.make_dir_all(beside) catch { _ => return own }
+            std.sys.Fs.rename("$ours/${e.name}", "$beside/${e.name}") catch { _ => () }         // a program that runs stays where it is
+        }
+        if !write("$ours/$FLAG", "copy") { return own }
+    }
+    bring(old, ours, true)
+    let s = app.settings.Settings.from_json(theirs)
+    s.taken = true
+    if write("$ours/settings.json", s.to_json()) { let _ = write("$ours/$FLAG", "done") }
+    s
+}
+
+priv fn bring(from: str, to: str, top: bool) needs { std.sys.Fs } {
+    for e in std.sys.Fs.list(from) catch { _ => [] } {
+        if top && (e.name == "settings.json" || LEFT.any { n => n == e.name }) { continue }
+        let (a, b) = ("$from/${e.name}", "$to/${e.name}")
+        if e.kind is .Dir {
+            std.sys.Fs.make_dir_all(b) catch { _ => continue }
+            bring(a, b, false)
+            continue
+        }
+        let bytes = std.sys.Fs.read(a) catch { _ => continue }             // such as the lock of a browser's folder
+        std.sys.Fs.write_atomic(b, bytes) catch { _ => () }
+    }
+}
+
+priv fn free_name(name: str) -> str needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(name) ?? true) { return "$name" }
+    let n: u64 = 2
+    while std.sys.Fs.exists("$name-$n") ?? false { n += 1 }
+    "$name-$n"
+}
+
+priv fn text_of(path: str) -> Option<str> needs { std.sys.Fs } { .Some(try { std.sys.Fs.read_text(path)? } catch { _ => return .None }) }
+
+priv fn write(path: str, text: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(text)) catch { _ => return false }
+    true
+}

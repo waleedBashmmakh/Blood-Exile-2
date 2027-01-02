@@ -1,7 +1,8 @@
-/// The windows with made-up contents, to look at: blood build app.sample.main -o s.exe && ./s.exe DATA cost --headless-render s.png --frames 4
+/// The windows with made-up contents, to look at: blood build app.sample.main -o s.exe && ./s.exe DATA cost [PER MILLE] --headless-render s.png --frames 9
+/// The adviser: ./s.exe DATA bench-goal 1000 1080 --headless-render s.png --frames 9 (1080: the height of the screen)
 namespace app.sample
 
-pub struct State { bench: app.bench.Bench = app.bench.Bench {}, cost: app.cost.Cost, shop: app.shop.Shop, pics: app.icons.Shown, icons: app.icons.Icons }
+pub struct State { bench: app.bench.Bench = app.bench.Bench {}, cost: app.cost.Cost, shop: app.shop.Shop, pics: app.icons.Shown, icons: app.icons.Icons, hello: app.hello.Hello = app.hello.Hello {}, scale: f64 = 1.0 }
 
 fn offers() -> Vec<trade.Offer> {
     let out: Vec<trade.Offer> = []
@@ -40,30 +41,82 @@ const RING: str = "Item Class: Rings\nRarity: Rare\nDoom Loop\nSapphire Ring\n--
 const MISSED: str = "{ Prefix Modifier \"Beryl\" (Tier: 12) — Mana }\n+12(10-14) to maximum Mana\n"
 const HIT: str = "{ Suffix Modifier \"of the Yeti\" (Tier: 4) — Elemental, Cold, Resistance }\n+28(26-30)% to Cold Resistance\n"
 
-/// The crafting window after so much of the way.
-fn bench(folder: str, what: str) -> app.bench.Bench needs { std.sys.Fs } {
-    let b = app.bench.Bench {}
-    if what == "bench" { b.open = true; return b }
+/// What everything costs in the samples, in Exalted Orbs: the prices that the tests use, a Divine Orb at 380.
+pub fn prices(folder: str) -> Map<str, f64> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read("$folder/../blood/fixtures/craft_prices.json") catch { _ => return craft.usual() }
+    let text = std.text.from_utf8(bytes) catch { _ => return craft.usual() }
+    std.json.decode<Map<str, f64>>(text) catch { _ => craft.usual() }
+}
+
+/// The crafting window in one of its states.
+pub fn bench(folder: str, what: str) -> app.bench.Bench needs { std.sys.Fs } {
+    let b = app.bench.Bench { open: true }
     let facts = items.load_facts(folder) catch { _ => return b }
-    let prices = craft.usual()
+    let worth = prices(folder)
+    b.bases = [n.clone() for n in facts.affixes.bases.keys_view()]
+    if what == "typed" { b.find = "sapphire r" }
+    if what == "empty" || what == "typed" { return b }
     let a = craft.Adviser.new()
-    let texts = [RING.clone(), "$RING$MISSED", "$RING$HIT"]
-    let steps: Vec<u64> = match what { "bench2" => [0u64], "bench3" => [0u64], "bench4" => [0u64, 1], _ => [0u64, 2] }
-    for i in 0..steps.len() {
-        let .Some(it) = items.parse(texts[steps[i]], facts) else { return b }
-        let _ = b.take(it, facts, [], prices)
-        if what == "bench2" { b.jobs[0].busy = false; return b }
-        if i == 0 {
-            let _ = b.on(.Find { text: "life t2, fire res t3, cold res t5" })
-            let _ = b.on(.Enter)
+    if what == "several" || what == "all" {
+        b.several = true
+        for x in [("Laced Boots", "ms t3, life t4, 2 res t4"), ("Wooden Club", "% phys t4, flat phys t3"), ("Sapphire Ring", "life t3, fire res t3, cold res t3")] {
+            let cls = match facts.class_of(x.0) { .Some(c) => c.to_owned(), .None => "" }
+            let _ = b.take(items.Item { cls, rarity: "Normal", name: x.0.clone(), base: x.0.clone(), level: 82 }, facts, [], worth)
+            think(mut b, mut a, facts, worth, x.1)
         }
-        let plan = a.plan(facts, it, b.jobs[0].goals, prices, 1.0, 5.0, { => false }, { _p => () }) catch { _ => return b }
-        let turn = b.jobs[0].turn
-        b.answer(0, turn, move plan, true)
+        let _ = b.take(items.Item { cls: "Belts", rarity: "Normal", name: "Heavy Belt", base: "Heavy Belt", level: 82 }, facts, [], worth)
+        if what == "all" { b.all = true } else { b.at = 1 }
+        return b
     }
-    b.more = what == "bench4"
+    let staff = what == "staff" || what == "staffmore" || what == "tight" || what == "least" || what == "looking"
+    let text = if what == "done" || what == "stale" { "$RING$HIT" } else if what == "missed" { "$RING$MISSED" } else { RING.clone() }
+    let first = if staff { items.Item { cls: "Quarterstaves", rarity: "Normal", name: "Wrapped Quarterstaff", base: "Wrapped Quarterstaff", level: 82 } } else { items.parse(RING, facts) ?? return b }
+    let _ = b.take(first, facts, [], worth)
+    if what == "plain" { return b }
+    if what == "offers" { b.find = "life t2, res"; return b }
+    b.budget = match what { "budget" => 25.0, "fits" => 100.0, "poor" => 5.0, "odd" => 2.5, "tight" | "looking" => 25.0, "least" => 0.5, _ => 0.0 }
+    let easy = what == "done" || what == "hit" || what == "missed" || what == "stale"
+    think(mut b, mut a, facts, worth, if staff { "% phys t2, flat phys t3, crit chance t3, attack speed t3" } else if easy { "life t2, fire res t3, cold res t5" } else { "life t1, fire res t2, chaos res t4" })
+    if text != RING {
+        let _ = b.take(items.parse(text, facts) ?? return b, facts, [], worth)
+        if what == "stale" { return b }
+        think(mut b, mut a, facts, worth, "")
+    }
+    b.more = what == "more" || what == "staffmore"
+    if what == "near" || what == "half" || what == "failed" {
+        let p = b.jobs[0].plan.clone() ?? return b
+        let kept = b.jobs[0].goals.slice(0, 2)
+        let none: Vec<craft.Risk> = []
+        let o = craft.Odds { own: 0.01, state: what.clone(), now: 50.0, full: 900.0, half: 0.3, share: 0.5, without: ["Chaos Res"], near: .Some(craft.Near { chance: 0.4, share: 0.3, without: ["Chaos Res"], goals: kept }), risks: none }
+        if what == "failed" { o.near = .None } else if p.odds is .Some(old) { o.risks = old.risks.clone() }
+        p.odds = .Some(move o)
+        b.jobs[0].plan = .Some(move p)
+    }
+    if what == "waits" { b.jobs[0].busy = true }
+    if what == "looking" {
+        let p = b.jobs[0].plan.clone() ?? return b
+        p.within = []
+        p.looked = false
+        b.jobs[0].plan = .Some(move p)
+    }
     b
 }
+
+/// What the adviser says about the open item, with these wishes if there are any.
+fn think(mut b: app.bench.Bench, mut a: craft.Adviser, facts: items.Facts, worth: Map<str, f64>, wishes: str) {
+    if !wishes.is_empty() {
+        let _ = b.on(.Find { text: wishes.clone() })
+        let _ = b.on(.Enter)
+    }
+    let .Some(i) = b.ask() else { return }
+    let j = b.jobs[i]
+    let .Some(it) = j.item else { return }
+    let (id, turn) = (j.id, j.turn)
+    let plan = a.plan(facts, it, j.goals, worth, 1.0, 5.0, { => false }, { _p => () }, b.budget * 380.0) catch { _ => return }
+    b.answer(id, turn, move plan, true)
+}
+
+fn sized(f: app.board.Fit) -> ui.Size { ui.Size.new(f.wide * f.rest, f.tall * f.rest) }
 
 pub fn main() -> u8 {
     provide { std.sys.Host, ui.WindowHost } {
@@ -79,7 +132,7 @@ pub fn main() -> u8 {
         book.more.insert("Greater Exalted Orb", ("Currency", "x", 800.0))
         shelf.rows.push(trade.Row { key: "Greater Exalted Orb", kind: "exchange", name: "Greater Exalted Orb", star: true })
         shelf.rows.push(trade.Row { key: "Doom Loop", kind: "gear", name: "Doom Loop", base: "Sapphire Ring", seen: 999000.0, log: [(998000.0, 13.0)] })
-        let s = State { cost: app.cost.Cost {}, shop: app.shop.Shop { shelf, book: .Some(book), now: 1000000.0 }, pics: app.icons.Shown {}, icons: app.icons.Icons.open(args[0]) }
+        let s = State { cost: app.cost.Cost {}, shop: app.shop.Shop { shelf, book: .Some(book), now: 1000000.0 }, pics: app.icons.Shown {}, icons: app.icons.Icons.open(args[0]), scale: (std.num.parse_u64(if args.len() > 2 { args[2] } else { "1000" }) ?? 1000).to_f64() / 1000.0 }
         let _ = s.cost.show(orb())
         if what != "orb" { let _ = s.cost.show(ring()) }
         if what == "open" { let _ = s.cost.on(.Offer { at: 2 }) }
@@ -87,17 +140,61 @@ pub fn main() -> u8 {
             let _ = s.cost.on(.Filter { at: 1 })
             let _ = s.cost.on(.Again)
         }
+        if what == "search" {
+            for i in 0..25u64 { s.shop.book = match std.mem.take(mut s.shop.book) { .Some(b) => { b.divine.insert("Some Orb $i", 0.1); .Some(move b) }, .None => .None } }
+            let _ = s.cost.on(.Tab { list: true })
+            let _ = s.cost.on(.Find { text: "orb" })
+        }
+        if what == "none" { s.cost.check = .None; s.cost.past = [] }
+        if what == "note" || what == "ask" || what == "nobody" {
+            let c = ring()
+            c.offers = []
+            c.total = if what == "nobody" { 0 } else { -1 }
+            s.cost.past = []
+            s.cost.check = .None
+            let _ = s.cost.show(move c)
+            if s.cost.check is .Some(k) { let n = k.clone(); n.busy = what == "ask"; if what == "note" { n.note = "The trade site wants a pause: again in 23 s." }; s.cost.check = .Some(move n) }
+        }
         if what == "list" { let _ = s.cost.on(.Tab { list: true }) }
+        let hello = what.starts_with("hello")
+        if hello {
+            let set = app.settings.Settings { crystals: .Some((14, 60)), crystals_at: if what == "hello2" { 1767225600 } else { 0 }, greeted: true }
+            s.hello.show(if what == "hello2" { app.hello.other_version("1.5.2", "1.6.0") } else { "" }, set, "1.6.0")
+            let _ = s.hello.tell(what == "hello2", app.hello.runs(if what == "hello2" { set } else { app.settings.Settings {} }, app.hello.Around { login: if what == "hello2" { 1767225700 } else { 0 } }))
+        }
         let crafting = what.starts_with("bench")
-        if crafting { s.bench = bench(args[0], what) }
+        if crafting {
+            s.bench = bench(args[0], if what.len() > 6 { what[6..what.len()].clone() } else { "empty" })
+            let all = prices(args[0])
+            let b = trade.Book { league: "Test", when: 0.0 }
+            for n in all.keys_view() { b.divine.insert(n.clone(), (all.get_cloned(n) ?? 0.0) / 380.0) }
+            b.rates.insert("divine", 1.0)
+            b.rates.insert("exalted", 380.0)
+            b.rates.insert("chaos", 15.0)
+            s.shop.book = .Some(move b)
+        }
+        let high = if args.len() > 3 { std.num.parse_f64(args[3]) catch { _ => 1600.0 } } else { 1600.0 }
         let r = ui.app.Runner.open<app.Win, app.Msg>()
         defer r.close()
         let turns: u64 = 0
-        while r.next(mut s, { _s, mut sh =>
-            if crafting { sh.window_with(.Bench, "Crafting", ui.app.WindowSpec { kind: .FloatingPanel { size: ui.Size.new(app.bench.WIDE, app.bench.TALL) } }) }
-            else { sh.window_with(.Cost, "Prices", ui.app.WindowSpec { kind: .FloatingPanel { size: ui.Size.new(app.cost.WIDE, app.cost.TALL) } }) }
-        }, { w, s, mut v => if w is .Bench { app.bench.draw(s.bench, s.shop, s.pics, mut v) } else { app.cost.draw(s.cost, s.shop, s.pics, mut v) } }, { mut _s, move _m, mut _c => () }) {
+        let _ = s.cost.fit.to(s.scale, 1.0)
+        let _ = s.bench.fit.to(s.scale, 1.0)
+        while r.next(mut s, { s, mut sh =>
+            if hello { sh.window_with(.Hello, app.hello.TITLE, ui.app.WindowSpec { kind: .Standard { initial_size: ui.Size.new(app.hello.WIDE, app.hello.MOST) } }) }
+            else if crafting { sh.window_with(.Bench, "Crafting", ui.app.WindowSpec { kind: .FloatingPanel { size: sized(s.bench.fit) } }) }
+            else { sh.window_with(.Cost, "Prices", ui.app.WindowSpec { kind: .FloatingPanel { size: sized(s.cost.fit) } }) }
+        }, { w, s, mut v => if w is .Hello { app.hello.draw(s.hello, mut v) } else if w is .Bench { app.bench.draw(s.bench, s.shop, s.pics, mut v) } else { app.cost.draw(s.cost, s.shop, s.pics, mut v) } }, { mut _s, move _m, mut _c => () }) {
             if crafting { app.icons.give(mut r, .Bench, s.bench.pictures(), s.icons, mut s.pics) } else { app.icons.give(mut r, .Cost, s.cost.pictures(s.shop), s.icons, mut s.pics) }
+            let (at, fit) = if crafting { (app.Win.Bench, s.bench.fit) } else { (app.Win.Cost, s.cost.fit) }
+            if !hello {
+                let _ = r.with_window(at) { mut w => let _ = w.set_ui_scale(fit.milli) }
+                if r.find_slot(at) is .Some(n) { if r.take_slot(n) is .Some(w) {
+                    if crafting { let _ = s.bench.measure(w.session.scene, high) } else if s.cost.measure(w.session.scene) is .Some(tall) { s.cost.fit.tall = tall }
+                    r.restore_slot(n, move w)
+                } }
+                if crafting { let _ = s.bench.fit.to(app.board.whole(s.scale, s.bench.fit.tall.to_f64(), high), 1.0) }
+                r.invalidate_all()
+            }
             turns += 1
             if turns > 12 { r.request_quit() }
         }
