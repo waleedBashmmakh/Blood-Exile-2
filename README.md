@@ -148,7 +148,7 @@ To check and test, in Git Bash:
 
 Some tests read pictures of a real stash, which are not in this repository. Without them they say what they leave out (`blood test --show-output`). `blood/AGENTS.md` says how the parts fit together and how to work on them.
 
-Older versions are the tags up to `v1.6.0`. The one before the cheat sheet, 1.2.0, is also in `archive/1.2.0` on this PC.
+Older versions are the tags up to `v1.6.0`. Until then, and in a few commits after it, the program was written in Python; its last state is the commit before "Remove the Python version".
 
 ## Ask the game's files
 
