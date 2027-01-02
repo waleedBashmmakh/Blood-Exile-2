@@ -1,4 +1,4 @@
-"""Hosts the Temple Solver page (folder temple/, MPL-2.0, unmodified) in a sealed web view.
+"""Hosts the Temple Solver page (folder temple/, MPL-2.0; its README lists what was changed) in a sealed web view.
 
 The page is served from disk through a private scheme. Every network request is refused,
 so nothing it sees can leave the PC.

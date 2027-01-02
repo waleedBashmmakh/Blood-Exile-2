@@ -124,3 +124,34 @@ test "beacons in pictures of every size" {
         }
     }
 }
+
+/// A dark field with the two ends of the golden plaque, as on the world map.
+const PLAQUE: str = "[[\"fill\",0,0,1280,720,40,44,38],[\"stamp\",\"plaque\",\"left\",38,28,\"bicubic\",548,4],[\"stamp\",\"plaque\",\"right\",38,28,\"bicubic\",695,4]]"
+
+/// What is asked of the screen in six looks at a scene, as "wide x high".
+priv fn asked(mut e: Eyes, scene: str) -> Vec<str> needs { std.sys.Fs } fails { BadScene, BadData, std.sys.IoError, std.json.Bad } {
+    let page = e.scene(1280, 720, std.json.Value.parse(scene)?, "../tests", .None)?
+    let p = page.picture()
+    let w = Watcher.new()
+    let out: Vec<str> = []
+    for k in 0u64..6 {
+        let _ = w.look(mut e, .Some(Area { x: 0, y: 0, w: 1280, h: 720 }), (5, 5), 10.0 + 0.5 * k.to_f64(),
+            { (x: i64, y: i64, a: i64, b: i64) -> Option<Shot> =>
+                out.push("${a}x$b")
+                .Some(_cut(p, x, y, a, b)) },
+            { (_g: Luma, _h: u64) -> Option<str> => .None }, { () -> bool => true }, { _ => {} })
+    }
+    out
+}
+
+@timeout(ms: 180000)
+test "the whole game is looked at only under a panel, and two small looks do otherwise" {
+    provide { std.sys.Host } {
+        let e = Eyes.load("../data")?
+        let quiet = asked(mut e, "[[\"fill\",0,0,1280,720,40,44,38]]")?
+        assert quiet.len() == 12 && !quiet.contains("1280x720")
+        // the two ends of the plaque, as on the world map
+        let under = asked(mut e, PLAQUE)?
+        assert under.contains("1280x720")
+    }
+}

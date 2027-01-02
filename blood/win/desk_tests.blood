@@ -19,8 +19,8 @@ test "messages of Windows become events, in their order" {
         let _ = Os.post(d.hwnd, 0x031D, 0, 0)                   // the clipboard, three times
         let _ = Os.post(d.hwnd, 0x031D, 0, 0)
         let _ = Os.post(d.hwnd, 0x031D, 0, 0)
-        let _ = Os.post(d.hwnd, 0x0312, 12, 0)
-        let _ = Os.post(d.hwnd, 0x0312, 12, 0)                  // pressed twice is twice
+        let _ = Os.post(d.hwnd, 0x0312, 13, 0)
+        let _ = Os.post(d.hwnd, 0x0312, 13, 0)                  // pressed twice is twice
         let _ = Os.post(d.hwnd, MSG_TRAY, 0, 0x10000 | 0x0400)
         let _ = Os.post(d.hwnd, MSG_TRAY, 0, 0x10000 | 0x0405)
         let _ = Os.post(d.hwnd, MSG_TRAY, 0, 0x10000 | 0x0200)  // the mouse only passes over the icon
@@ -31,7 +31,7 @@ test "messages of Windows become events, in their order" {
         d.bell().ring()
         let got: Vec<Event> = []
         while d.next() is .Some(e) { got.push(e.clone()) }
-        let want: Vec<Event> = [.Hit { what: "sheet" }, .Copied, .Hit { what: "ask" }, .Hit { what: "ask" }, .IconPressed, .MessagePressed,
+        let want: Vec<Event> = [.Hit { what: "sheet" }, .Copied, .Hit { what: "craft" }, .Hit { what: "craft" }, .IconPressed, .MessagePressed,
             .Picked { id: 31 }, .Screens, .Rang]
         assert got == want
         d.close()

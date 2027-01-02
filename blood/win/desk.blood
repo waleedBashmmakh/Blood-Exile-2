@@ -10,7 +10,7 @@ namespace win
 @derive(Eq, Show)
 pub enum Event {
     /// A shortcut, by its word: "unit", "labels", "planner", "tracker", "missing", "refresh", "sheet", "find", "adviser",
-    /// "prices", "ask" (Alt+E) or "craft" (Alt+C).
+    /// "prices" or "craft" (Alt+C).
     Hit { what: str }
     /// Something new is in the clipboard, also when it came from us.
     Copied

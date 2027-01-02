@@ -10,7 +10,6 @@ pub struct HotKeys {
     pub on: bool = false
     /// The single key for the sheet, "F1" to "F11", if the player picked one.
     pub single: Option<str> = .None
-    pub asking: bool = false
     pub crafting: bool = false
     /// Whether there is a cheat sheet.
     pub sheet: bool = false
@@ -31,8 +30,6 @@ pub const HotKeys.SHEET: [i32; 2] = [7, 8]
 pub const HotKeys.PRICES: i32 = 11
 /// The number of the single key for the sheet, if the player picked one.
 pub const HotKeys.ONE: i32 = 9
-/// The number of Alt+E, which asks what the item under the mouse costs.
-pub const HotKeys.ASK: i32 = 12
 /// The number of Alt+C, which opens the crafting adviser for it.
 pub const HotKeys.CRAFT: i32 = 13
 
@@ -64,14 +61,6 @@ pub fn HotKeys.pick(mut k: HotKeys, move key: Option<str>) needs { Desktop } {
     k.claim(was)
 }
 
-/// Alt+E is taken from the game only while it can mean an item: E is a skill as well.
-pub fn HotKeys.ask(mut k: HotKeys, on: bool) needs { Desktop } {
-    let now = on && k.on && k.prices
-    if now == k.asking { return }
-    k.asking = now
-    if now { Desktop.claim_key(k.hwnd, HotKeys.ASK, ALT | ONCE, 'E') } else { Desktop.free_key(k.hwnd, HotKeys.ASK) }
-}
-
 /// Alt+C: only where the adviser works, in friendly places.
 pub fn HotKeys.craft(mut k: HotKeys, on: bool) needs { Desktop } {
     let now = on && k.on
@@ -84,7 +73,6 @@ pub fn HotKeys.craft(mut k: HotKeys, on: bool) needs { Desktop } {
 pub fn HotKeys.claim(mut k: HotKeys, on: bool) needs { Desktop } {
     if on == k.on { return }
     if !on {
-        k.ask(false)
         k.craft(false)
         Desktop.free_key(k.hwnd, HotKeys.ONE)
     } else if k.sheet && function_key(k.single) is .Some(key) {
@@ -101,7 +89,6 @@ pub fn HotKeys.claim(mut k: HotKeys, on: bool) needs { Desktop } {
 /// The word for the shortcut with this number, as `App.hotkey` knows it.
 pub fn HotKeys.what(id: u64) -> Option<str> {
     if id == HotKeys.ONE.to_u64() { return .Some("sheet") }
-    if id == HotKeys.ASK.to_u64() { return .Some("ask") }
     if id == HotKeys.CRAFT.to_u64() { return .Some("craft") }
     for s in HotKeys.KEYS {
         if s.id.to_u64() == id { return .Some(s.what.clone()) }

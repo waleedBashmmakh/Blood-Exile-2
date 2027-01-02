@@ -146,7 +146,7 @@ class PriceWindow(Board):
         if self.tab == "list":
             return self._list(p, 14 * s, 94 * s, w) + 66 * s
         if not self.check:
-            self._text(p, QRectF(0, y + 14 * s, w, 30 * s), "Point at an item in the game and press Alt+E", 15, SOFT, CENTER)
+            self._text(p, QRectF(0, y + 14 * s, w, 30 * s), "Point at an item in the game and press Ctrl+C", 15, SOFT, CENTER)
             return y + 120 * s
         return (self._exchange if self.check.kind == "exchange" else self._gear)(p, 14 * s, y, w) + 66 * s
 
@@ -397,7 +397,7 @@ class PriceWindow(Board):
     def _list(self, p, left, y, w):
         s, rows = self.s, self.entries()
         if not rows:
-            text = "Nothing is called that." if self.field.text().strip() else "Items you look up with Alt+E appear here. Star the ones you want to keep, or search above."
+            text = "Nothing is called that." if self.field.text().strip() else "Items you look up with Ctrl+C appear here. Star the ones you want to keep, or search above."
             box = Words(text, font(14.5 * s), DIM, w - 2 * left - 20 * s)
             box.draw(p, left + 10 * s, y + 10 * s)
             return y + box.height + 30 * s

@@ -8,6 +8,9 @@ import {
   linked,
   reachable,
   pathAnchor,
+  pairedRoom,
+  needsAnchor,
+  carries,
   needsConnection,
 } from './connections.mjs'
 import { chooseLayout, forgeOpening } from './layouts.mjs'
@@ -541,29 +544,33 @@ function commanderInChain(b, i) {
   }
   return false
 }
-const alternatingLimits = { smithy: 'golem', golem: 'smithy', garrison: 'armoury', armoury: 'garrison' }
+const conversions = { garrison: ['spymaster', 'synth'], spymaster: ['garrison'], synth: ['garrison', 'legion'] }
+const upgradeSlots = { alchemy: 2 }
 
-function extendsAlternatingChain(board, from, id) {
+function gainsNothing(board, from, id) {
   const source = board[from].id
-  if (alternatingLimits[id] !== source) return false
-  return adj[from].some(
-    (middle) =>
-      board[middle]?.id === id && adj[middle].some((end) => end !== from && board[end]?.id === source),
-  )
+  if (source === 'path' || rooms[id].upgrades.includes(source) || conversions[id]?.includes(source)) return false
+  if (!rooms[source].upgrades.includes(id)) return true
+  return linked(board, from).filter((j) => board[j].id === id).length >= (upgradeSlots[source] ?? 1)
 }
 
-// Added for PoE2 Stash Overlay: these rooms take one upgrade of each of these kinds. Once
-// it is there, the game refuses another one that touches nothing else.
-const oneOfEach = { armoury: ['smithy'] }
-const slotTaken = (b, j, id) => !!oneOfEach[b[j].id]?.includes(id) && has(b, j, id)
+function canConvert(b, i, near) {
+  const besidePath = near.some((j) => b[j].id === 'path')
+  return adj[i].every((j) => {
+    if (b[j]?.id === 'garrison') return b[j].t === minimum('garrison')
+    return b[j]?.id !== 'legion' || besidePath || !has(b, j, 'spymaster')
+  })
+}
 
+const crowds = (b, i, id, partner) =>
+  !!partner &&
+  (adj[i].filter((j) => b[j]?.id === partner).length > 1 ||
+    adj[i].some((j) => b[j]?.id === partner && has(b, j, id)))
 export function eligible(b, i, card, near, active) {
   const { id, mask } = card
   if (b[i] || !offered.includes(id)) return false
   if (id === 'sacrifice' && b.some((c) => c?.id === 'sacrifice')) return false
-  if (id === 'path')
-    return (i === 76 && !!(mask & 4)) || near.some((j) => pathAnchor(b[j]) && mask & direction(i, j))
-  if (id === 'generator') return near.some((j) => pathAnchor(b[j]) && connects(card, b[j], i, j))
+  if (needsAnchor(id)) return (i === 76 && id === 'path' && !!(mask & 4)) || near.some((j) => carries(b, i, card, j))
   if (
     id === 'spymaster' &&
     adj[i].some((j) => b[j]?.id === 'garrison' && (has(b, j, 'commander') || commanderInChain(b, j)))
@@ -571,25 +578,11 @@ export function eligible(b, i, card, near, active) {
     return false
   if (id === 'garrison' && has(b, i, 'spymaster') && (has(b, i, 'synth') || has(b, i, 'commander')))
     return false
-  if (id === 'synth' && adj[i].some((j) => b[j]?.id === 'legion' && has(b, j, 'spymaster'))) return false
-  if (['alchemy', 'thaumaturge', 'corruption', 'armoury'].includes(id)) {
-    const blocked = {
-      alchemy: 'armoury',
-      armoury: 'alchemy',
-      thaumaturge: 'corruption',
-      corruption: 'thaumaturge',
-    }[id]
-    if (
-      adj[i].filter((j) => b[j]?.id === blocked).length > 1 ||
-      adj[i].some((j) => b[j]?.id === blocked && has(b, j, id))
-    )
-      return false
-  }
+  if (id === 'synth' && !canConvert(b, i, near)) return false
+  if (crowds(b, i, id, pairedRoom[id])) return false
   const supported = near.some((j) => {
     const source = b[j]
-    if (!canExtendFrom(source) || extendsAlternatingChain(b, j, id) || slotTaken(b, j, id)) return false
-    if (id === 'spymaster' && source.id === 'legion') return false
-    return connects(card, source, i, j)
+    return canExtendFrom(source) && connects(card, source, i, j) && !gainsNothing(b, j, id)
   })
   if (!supported) return false
   const converted = barracksConversion(b, i, card)
@@ -599,6 +592,10 @@ export function eligible(b, i, card, near, active) {
   for (const j of active ?? reachable(b)) if (!connected.has(j)) return false
   return true
 }
+
+const besideForges = { alchemy: 'armoury', armoury: 'alchemy' }
+const isWanted = (b, i, card, near, active, rules) =>
+  eligible(b, i, card, near, active) && !(rules.smithies && crowds(b, i, card.id, besideForges[card.id]))
 function power(b) {
   const counts = {}
   b.forEach((c, i) => {
@@ -798,7 +795,7 @@ function moves(state, cards, limit, farm) {
     seen.add(key)
     const choices = []
     for (const [i, near] of frontier) {
-      if (!eligible(b, i, card, near, active)) continue
+      if (!isWanted(b, i, card, near, active, rules)) continue
       const degree = near.filter((j) => connects(card, b[j], i, j)).length
       const onward = adj[i].filter((j) => !b[j]).length
       const end = near.some((j) => connects(card, b[j], i, j) && linked(b, j).length + Number(j === 76) <= 1)

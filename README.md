@@ -12,11 +12,11 @@ Six tabs hold the rest: Now, Endgame, Mechanics, Trials, Craft and Character. Ev
 
 Ctrl+Alt+F opens it ready to type. The search looks through everything at once, about 5,700 entries: items, bosses, modifiers, mechanics, gems and every term of the game. What you typed stays until you clear it. You can click and scroll in the sheet while the game keeps the keyboard; only a click into the search field takes it. "Use the cheat sheet" in the tray menu, under "Cheat sheet", turns it off, and its shortcuts with it.
 
-**Prices.** Point at an item and press Alt+E, or Ctrl+C. Gear and uniques show what people ask for one like it on the official trade site: the green signs are what an offer must have, and a click switches each on or off. Currency and everything else from the Currency Exchange shows its price, a chart of the days before, the change in 7 days and how much was traded. A click on an offer opens it where it stands, with all its modifiers; the ones your item has too are ticked. The wheel goes on to dearer offers. "Trade site ↗" opens the same search on the official trade website in your browser. The window stays until you close it, with ✕ or Ctrl+Alt+P; it never goes by itself. Only while another program covers the game does it step aside. ‹ leads back to the item before.
+**Prices.** Point at an item and press Ctrl+C. Gear and uniques show what people ask for one like it on the official trade site: the green signs are what an offer must have, and a click switches each on or off. Currency and everything else from the Currency Exchange shows its price, a chart of the days before, the change in 7 days and how much was traded. A click on an offer opens it where it stands, with all its modifiers; the ones your item has too are ticked. The wheel goes on to dearer offers. "Trade site ↗" opens the same search on the official trade website in your browser. The window stays until you close it, with ✕ or Ctrl+Alt+P; it never goes by itself. Only while another program covers the game does it step aside. ‹ leads back to the item before.
 
-"My items" (Ctrl+Alt+P) is your own list: what you starred and what you looked up lately, with today's price and how it moved, and a search over all exchange items and uniques. "Item prices" in the tray menu has a switch for each of the two keys. In maps Alt+E is taken only while your bag is open, because E is a skill as well. Ctrl+E, the key of PoE Overlay II, counts as the same question: both windows open, and ours stays. To see only ours, take the key away there.
+"My items" (Ctrl+Alt+P) is your own list: what you starred and what you looked up lately, with today's price and how it moved, and a search over all exchange items and uniques. "Item prices" in the tray menu has a switch for it. Alt+E and Ctrl+E, the keys of other price apps such as PoE Overlay II, are left to them: our window does not open then.
 
-Do you use another app for prices? Turn off "Show item prices" in the tray menu, under "Item prices". The window goes, Alt+E, Ctrl+Alt+P and what you copy are left to the other app, and nothing is asked of the trade site. The crafting adviser stays and opens with Alt+C only, because other price apps copy items with Ctrl+Alt+C as well. The numbers on the stash slots have their own switch, Ctrl+Alt+H.
+Do you use another app for prices? Turn off "Show item prices" in the tray menu, under "Item prices". The window goes, Ctrl+Alt+P and what you copy are left to the other app, and nothing is asked of the trade site. The crafting adviser stays and opens with Alt+C only, because other price apps copy items with Ctrl+Alt+C as well. The numbers on the stash slots have their own switch, Ctrl+Alt+H.
 
 **Crafting adviser.** Point at an item and press Alt+C (or Ctrl+Alt+C). A line at the top always says what to do next. Say what you want on it: write it ("life, 2 res, 35% movement speed"), click it, or show a picture of an item you like (the camera button, Ctrl+V, or drop a file). What the picture shows appears as small signs: take away what you don't need with ×, make it weaker or stronger with a click on the tier; weak modifiers are read too, but left out until you click them.
 
@@ -54,7 +54,7 @@ The tracker updates a tab when you open it. It leaves out the guild stash, items
 
 **What am I missing.** Ctrl+Alt+M lists the missing bonuses of all acts at once, for the character you played last. Passive points come from the log file the game writes (`logs/Client.txt`). That file does not mention buffs, so for those it uses the areas you never entered and what your campaign maps showed.
 
-**Temple.** Open the Temple Console and the whole proposed path appears on the board as small circles, with the icon of each room and its number. Red circles are the cards to place now. Smaller white ones come later and depend on the cards you draw. The proposal stays the same while you place its cards. It is worked out again after a map changed the temple, or if you place something else. "Open planner" opens the full planner over the game, where you pick the strategy and enter your Atlas points once.
+**Temple.** Open the Temple Console and the whole proposed path appears on the board as small circles, with the icon of each room and its number. Red circles are the cards to place now. Smaller white ones come later and depend on the cards you draw. The proposal stays the same while you place its cards. It is worked out again after a map changed the temple, or if you place something else. A run can rebuild Paths, and the game takes no new Path beside those: pick up a Path card once, and the proposal follows the tiles that light up. "Open planner" opens the full planner over the game, where you pick the strategy and enter your Atlas points once.
 
 ## Install and run
 
@@ -73,7 +73,7 @@ It needs 64-bit Windows 10 (version 2004) or 11, and the game in windowed or bor
 |---|---|
 | Ctrl+Alt+G | cheat sheet: what helps right here |
 | Ctrl+Alt+F | cheat sheet, ready to type |
-| Alt+E or Ctrl+C on an item | what it costs |
+| Ctrl+C on an item | what it costs |
 | Ctrl+Alt+P | prices: your own list and the search |
 | Alt+C or Ctrl+Alt+C on an item | crafting adviser for that item; again after every step |
 | Ctrl+Alt+A | show or hide the crafting adviser |
@@ -102,10 +102,10 @@ It needs 64-bit Windows 10 (version 2004) or 11, and the game in windowed or bor
 ## Safety
 
 - It takes a picture of the screen while the game is in front. Pictures stay in memory and are never saved or sent.
-- It reads the game's log. It looks only at the lines about the game's version, areas, levels, passive points and when a character was picked, skips chat, and sends nothing of it anywhere. It finds the log by asking Windows where the running game was started from. In the game's options file it looks up one thing: whether the small map is on.
+- It reads the game's log. It looks only at the lines about the game's version, areas, levels, passive points and when a character was picked, skips chat, and sends nothing of it anywhere. `guide.py`, which only runs when you start it, also looks at the lines about the scene, the window's focus and who was slain. It finds the log by asking Windows where the running game was started from. In the game's options file it looks up one thing: whether the small map is on.
 - The overlay is left out of screen shares and recordings. "Show the overlay to my viewers" in the tray menu, under "Streaming", changes that.
 - It looks at what you copy only while the game is in front, and only keeps the text of an item. (Ctrl+C and Ctrl+Alt+C are the game's own keys for copying the item under the mouse.) With "Prices of what I copy" turned off it looks only while Ctrl and Alt are held down. Pictures you give the adviser are read on your PC by Windows' own text reader and not kept.
-- It does not read the game's memory, open the game process, change game files, or click in the game. It presses a key in two cases only, and always the game's own key for copying the item under the mouse. When you press Alt+E or Alt+C, it presses Ctrl+C once; "Price of the item under the mouse" in the tray menu turns that off for prices. And after you clicked on the item you are crafting, with the crafting adviser open, it presses Ctrl+Alt+C, up to three times, to see what your orb brought; "Look at it again by itself after I click on it" turns that off. It never uses an orb, moves an item or clicks.
+- It does not read the game's memory, open the game process, change game files, or click in the game. It presses a key in two cases only, and always the game's own key for copying the item under the mouse. When you press Alt+C, it presses Ctrl+C once. And after you clicked on the item you are crafting, with the crafting adviser open, it presses Ctrl+Alt+C, up to three times, to see what your orb brought; "Look at it again by itself after I click on it" turns that off. It never uses an orb, moves an item or clicks.
 - It needs no login and no administrator rights, and opens no port.
 - There is no telemetry: nothing about you, your stash or your use of the app is collected or sent.
 - It contacts three places only: `poe.ninja` for prices and the pictures of items, the public trade search of `pathofexile.com` when you ask what an item costs (the item's modifiers are in the question, nothing about you; no login, and never faster than the site allows), and this GitHub repository to see if there is a newer version. The trade search is not an official interface for programs: Grinding Gear Games may change or close it. The temple planner has no internet access.
@@ -131,6 +131,18 @@ Python 3.11 or newer on Windows. A copy run this way does not look for updates.
 
 The version before the cheat sheet, 1.2.0, is kept in `archive/1.2.0` on this PC and as the tag `v1.2.0`. Start it with its own `Start.cmd`, but quit the newer one first: they share their settings, and only one runs at a time.
 
+## Ask the game's files
+
+`guide.py` answers on the command line. It opens no window and looks at no picture: where you are comes from the log the game writes, everything else from the game's own tables.
+
+    python guide.py                      where you are, what the game says to do there, and the Ritual chain with the Head of the King
+    python guide.py G1_1 G2_town         the way from one area to another
+    python guide.py find head of the king
+    python guide.py atlas ritual         what the Atlas holds under a word
+    python guide.py maps forest          the maps of the Atlas, all or those with a word
+
+The log does not say which quests are done, so what comes next is a guess from the areas you entered, and it says so.
+
 ## After a patch
 
 Start the game once so that its log names the new version, then:
@@ -138,6 +150,7 @@ Start the game once so that its log names the new version, then:
     cd tools
     npm install --prefix . --ignore-scripts pathofexile-dat
     node update_sheet.mjs "D:/SteamLibrary/steamapps/common/Path of Exile 2"
+    node update_guide.mjs "D:/SteamLibrary/steamapps/common/Path of Exile 2"
 
 It needs Node.js 22 or newer and takes about a minute. It reads the game's files, the public item lists of pathofexile.com and the measured odds on poe2db.tw, and writes `data/sheet.json.gz`. The advice is plain text in `data/guide.txt`; the first lines there explain how it is written. Run the tests afterwards: they notice pages that lost their data.
 
@@ -166,6 +179,7 @@ GitHub builds the package from the source, tells it which repository it came fro
 | `spot.py` | Finds the item under the mouse in the bag or stash |
 | `look.py` | Colours, letters and the see-through window all parts share |
 | `hello.py` | The window that says the app is running, and how a second start finds the first |
+| `guide.py` | Direction from the game's own files, on the command line: where you are, what the game says to do there, the way to any area, the Atlas and the Ritual chain |
 | `history.py` | Reads passive points, visited areas and the current area from the game's log |
 | `crystals.py` | Counts the tries at the temple: the console's counter and button, and the beacons on the game's map |
 | `uniques.py` | Reads which unique a Reliquary Vault holds |
@@ -175,13 +189,15 @@ GitHub builds the package from the source, tells it which repository it came fro
 | `tracker.py`, `tracker_view.py` | The stash history and its window |
 | `update.py` | Looks for a newer version in this repository |
 | `temple.py`, `temple_bridge.js`, `temple_skin.css` | Run the temple planner and pass it the screen picture |
-| `temple/` | [a-temple-solver](https://github.com/HonorCodes/a-temple-solver) by HonorCodes, commit `2e22ff1`, with one placement rule added in `engine.mjs`, MPL-2.0 (`temple/LICENSE`) |
+| `temple/` | [a-temple-solver](https://github.com/HonorCodes/a-temple-solver) by HonorCodes, commit `2e22ff1`, with newer placement rules (listed at the top of its `README.md`), MPL-2.0 (`temple/LICENSE`) |
 | `data/core.png` | The picture of the temple runs: the game's own Atziri's Soul Core |
 | `data/guide.txt` | The pages and the advice of the cheat sheet, as plain text |
 | `data/sheet.json.gz` | The facts of the cheat sheet, made from the game's files |
+| `data/direction.json.gz` | What `guide.py` knows, made from the game's files |
 | `data/` | Also slot positions, the list of campaign bonuses, and small pictures of what it has to recognise |
 | `tests/` | `python -m unittest discover tests` (the tests that need screen pictures are skipped without them) |
 | `tools/update_sheet.mjs`, `tools/gamedata.mjs` | Run after every patch: renews the facts of the cheat sheet |
+| `tools/update_guide.mjs` | Run after every patch: renews `data/direction.json.gz` |
 | `tools/update_icons.py`, `tools/update_craft_icons.py` | Run after a new league adds items |
 | `tests/craft_simulator.py` | Rolls items by the adviser's advice to check its promises |
 | `tools/update_layouts.mjs` | Run if a patch moves the stash slots |

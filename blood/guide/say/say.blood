@@ -1,0 +1,33 @@
+/// What `python guide.py` does, with the folder of the data in front:
+///
+///     blood build guide.say.main -o guide.exe
+///     guide.exe DATA                      where you are, what the game says to do there, and the Ritual chain
+///     guide.exe DATA G1_11                the same for another area
+///     guide.exe DATA G1_1 G2_town         the way from one area to another
+///     guide.exe DATA find WORDS           everything the game's files hold under these words
+///     guide.exe DATA atlas [WORD]         the Atlas, or what it holds under a word
+///     guide.exe DATA maps [WORDS]         every map of the Atlas
+namespace guide.say
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, book.Registry, book.SteamInRegistry } {
+        let args = std.os.args()
+        if args.is_empty() {
+            let _ = try std.sys.Stdio.write_out("guide.exe DATA [area [area] | find WORDS | atlas [WORD] | maps [WORDS]]\n")
+            return 2
+        }
+        let g = guide.Guide.new(args[0]) catch {
+            book.Unreadable { file, why } => {
+                let _ = try std.sys.Stdio.write_out("$file can't be understood: $why\n")
+                return 2
+            }
+            std.sys.IoError { .. } => {
+                let _ = try std.sys.Stdio.write_out("there is no direction.json.gz in ${args[0]}\n")
+                return 2
+            }
+        }
+        let (said, code) = guide.answer(g, args.view_of()[1..args.len()], guide.log_path())
+        let _ = try std.sys.Stdio.write_out(said)
+        code
+    }
+}

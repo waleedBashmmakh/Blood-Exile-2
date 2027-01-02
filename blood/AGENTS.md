@@ -26,6 +26,7 @@ your final report. You may edit your own `package.blood` (deps, ffi, caps).
 | `craft` | `crafting.py` | The crafting adviser's odds, costs and words |
 | `trade` | `market.py`, `prices.py`, `uniques.py`, `update.py` | Offers, exchange prices, the player's list |
 | `book` | `sheet.py`, `history.py`, `tracker.py` | Cheat sheet data and search, the game log, the stash tracker |
+| `guide` | `guide.py` | Direction from the game's files: areas, objectives, ways, the Atlas and the Ritual chain; `guide/say` is its command line |
 | `eyes` | `reader.py`, `spot.py`, `crystals.py`, `mapreader.py`, the logic of `watcher.py` | Reading pictures of the game |
 | `win` | `screen.py`, the Windows parts of `overlay.py`, `mapreader.py`, `craft` picture reading | Capture, shortcuts, clipboard, tray, OCR, log-on-top questions to Windows |
 | `app` | `overlay.py`, `board.py`, `price_view.py`, `craft_view.py`, `sheet_view.py`, `tracker_view.py` | The windows and what ties it together |

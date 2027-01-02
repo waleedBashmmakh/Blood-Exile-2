@@ -340,11 +340,22 @@ pub fn Watcher.look(
         emit(.StashOpen { on: seen })
     }
 
-    let is_open = false
+    // Each look waits for the next picture of the screen and costs the game time as well, however small it is. The title
+    // of the temple lies in the place where the plaque of a panel is: one look for both.
+    let (is_open, plaque) = (false, false)
     if !there {
         let b = title_box("temple", gw, s)
-        if grab(r.x + b.x, r.y + b.y, b.w, b.h) is .Some(a) {
-            is_open = e.title_score(luma(a.picture()), "Temple Console", s) >= (if w.was_open { 0.2 } else { 0.35 })
+        let q = panel_box(gw, s)
+        let (left, top) = (b.x - q.x, b.y - q.y)
+        let inside = left >= 0 && top >= 0 && left + b.w <= q.w && top + b.h <= q.h
+        let least = if w.was_open { 0.2 } else { 0.35 }
+        let both = grab(r.x + q.x, r.y + q.y, q.w, q.h)
+        if both is .Some(a) {
+            if inside { is_open = e.title_score(luma(a.picture().part(left, top, left + b.w, top + b.h)), "Temple Console", s) >= least }
+            if !is_open { plaque = e.panel_open(luma(a.picture()), s) }
+        }
+        if (both is .None || !inside) && grab(r.x + b.x, r.y + b.y, b.w, b.h) is .Some(a) {
+            is_open = e.title_score(luma(a.picture()), "Temple Console", s) >= least
         }
     }
     if is_open != w.was_open {
@@ -378,7 +389,9 @@ pub fn Watcher.look(
             }
         }
     }
-    if there || is_open || !w.want_map {
+    let hides = is_open || plaque
+    // a picture of the whole game costs most: only while a panel that can be the map fills the screen
+    if !hides || is_open || !w.want_map {
         if _map_gone(mut w) { emit(.Campaign { found: .None }) }
     } else if grab(r.x, r.y, r.w, r.h) is .Some(shot) {
         match w.sight.look(luma_dots(shot.picture(), 12), began) {
@@ -390,11 +403,6 @@ pub fn Watcher.look(
             }
             .None => {}
         }
-    }
-    let hides = is_open
-    if !is_open && !there {
-        let b = panel_box(gw, s)
-        if grab(r.x + b.x, r.y + b.y, b.w, b.h) is .Some(a) { hides = e.panel_open(luma(a.picture()), s) }
     }
     if hides != w.covered {
         w.covered = hides

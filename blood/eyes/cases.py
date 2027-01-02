@@ -649,8 +649,8 @@ def watch():
     console2 = at(["counter", "3/60", 0.0], ["fill", 300, 200, 420, 330, 150, 90, 60])
     console3 = at(["counter", "3/60", 0.0], ["fill", 700, 300, 900, 380, 90, 120, 60])
     world = p.add(w, h, *plaque, base=moved)
-    act = p.add(w, h, *map_strokes(CROWD + ["BossUpgrade", "Act1_UnaLute"], h))
-    act2 = p.add(w, h, *map_strokes(CROWD + ["QuestionMarkUpgradeDone", "Act3_SnakePotionRed"], h))
+    act = p.add(w, h, *map_strokes(CROWD + ["BossUpgrade", "Act1_UnaLute"], h), *plaque)      # the map is a panel, with its plaque
+    act2 = p.add(w, h, *map_strokes(CROWD + ["QuestionMarkUpgradeDone", "Act3_SnakePotionRed"], h), *plaque)
     full = p.add(w, h, *map_marks(h, [(False, True, 20, 0)]), base=field)
     grey = p.add(w, h, *map_marks(h, [(False, False, 22, 0)]), base=field)
     # (picture, or None when the game is not in front; how often; what is set from outside)
@@ -720,7 +720,9 @@ def watch():
         watching.vault.emit(f"box{zlib.adler32(part.tobytes())}")
     begin()
     with mock.patch.object(watcher, "time", Clock), mock.patch.object(watching, "_read_vault", vault), \
+            mock.patch.object(crystals.Beacons, "busy", lambda *_: False), \
             mock.patch.multiple(watcher.screen, game_rect=rect, grab=grab, cursor=lambda: now["cursor"]):
+        # busy: looking more often beside a beacon belongs to the way Python follows them since 1.6.0, which is not in Blood yet
         reader._nudge.clear()
         watching._watch()
     return {"scenes": p.rows, "steps": steps}

@@ -1,0 +1,96 @@
+/// What the log says about the player.
+namespace guide
+
+/// The area, the scene drawn over it, whether the game is in front, and the bosses killed.
+pub struct Place {
+    pub path: Option<str>
+    /// Only so much of the past is worth reading, in bytes.
+    pub tail: u64 = 4_000_000
+    pub at: u64 = 0
+    pub code: Option<str> = .None
+    pub level: i64 = 0
+    pub seed: i64 = 0
+    pub scene: Option<str> = .None
+    pub focus: bool = true
+    pub slain: Set<str> = Set.new()
+    /// The areas in the order they were entered.
+    pub seen: Vec<str> = []
+}
+
+pub fn Place.new(path: Option<str>) -> Place { Place { path: path.clone() } }
+
+/// Takes what is new in the log. True when the area, the scene, the focus or the list of kills changed.
+pub fn Place.read(mut p: Place) -> bool needs { std.sys.Fs } {
+    let .Some(path) = p.path.clone() else { return false }
+    let .Some(size) = book.file_size(path) else { return false }
+    if size < p.at {                                    // the file was emptied: another session began
+        p.at = 0
+        p.code = .None
+        p.scene = .None
+        p.focus = true
+        p.slain = Set.new()
+        p.seen = []
+    }
+    if p.at == 0 && size > p.tail { p.at = size - p.tail }
+    let got = std.bytes.Bytes.new()
+    let _ = book.read_from(path, p.at, mut got) catch { _ => { return false } }
+    let all = got.view_of()
+    let new = all[0..book.after_last_line(all)]         // a line still being written stays for the next time
+    if new.is_empty() { return false }
+    p.at += new.len()
+    let was = (p.code.clone(), p.scene.clone(), p.focus, p.slain.len())
+    let from: u64 = 0
+    while from < new.len() {
+        let end = std.bytes.find_byte(new, from, new.len(), '\n')
+        p.hear(new[from..end])
+        from = end + 1
+    }
+    if p.scene is .Some(s) && (s == "" || s == "(null)" || s == "(unknown)") { p.scene = .None }
+    was.0 != p.code || was.1 != p.scene || was.2 != p.focus || was.3 != p.slain.len()
+}
+
+const SCENE: str = "[SCENE] Set Source ["
+const SAID: str = "] : "
+const SLAIN: str = " has been slain."
+
+priv fn Place.hear(mut p: Place, line: [u8]) {
+    if book.next_area(line, 0) is .Some(w) {
+        p.level = w.level
+        let code = book.ascii(line[w.from..w.to])
+        let seed = " with seed "
+        p.seed = if line[w.end..line.len()].starts_with(seed) { book.whole(line[w.end + seed.len()..book.digits(line, w.end + seed.len())]) } else { 0 }
+        if p.seen.is_empty() || p.seen[p.seen.len() - 1] != code { p.seen.push(code.clone()) }
+        p.code = .Some(move code)
+        return
+    }
+    let end = line.len()
+    while end > 0 && book.is_space(line[end - 1]) { end -= 1 }
+    let said = line[0..end]
+    if scene_of(said) is .Some(s) { p.scene = .Some(items.re.strip(s).to_owned()) }
+    else if said.ends_with("[WINDOW] Lost focus") { p.focus = false }
+    else if said.ends_with("[WINDOW] Gained focus") { p.focus = true }
+    else if said.ends_with(SLAIN) {
+        // chat has a # or a name where the game itself has only the colon
+        let at = std.bytes.find(said, 0, said.len(), SAID)
+        let (name, stop) = (at + SAID.len(), said.len() - SLAIN.len())
+        if at < said.len() && name < stop { let _ = p.slain.insert(std.text.from_utf8_lossy(said[name..stop])) }
+    }
+}
+
+/// The scene a line names, when it ends with it.
+priv fn scene_of(line: [u8]) -> Option<str> {
+    let at = std.bytes.find(line, 0, line.len(), SCENE)
+    while at < line.len() {
+        let name = at + SCENE.len()
+        if name < line.len() && std.bytes.find_byte(line, name, line.len(), ']') == line.len() - 1 { return .Some(std.text.from_utf8_lossy(line[name..line.len() - 1])) }
+        at = std.bytes.find(line, at + 1, line.len(), SCENE)
+    }
+    .None
+}
+
+/// The log of the game that runs, or of the last one that did; None when there is none.
+pub fn log_path() -> Option<str> needs { std.sys.Fs, book.Steam } {
+    let .Some(whole) = book.log_file() else { return .None }
+    let new = book.beside(whole, "LatestClient.txt")
+    if book.is_file(new) { .Some(move new) } else { .Some(move whole) }
+}

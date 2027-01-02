@@ -81,6 +81,7 @@ function cleanTile(c) {
   return recordedRoom({
     ...tile(c.id, c.t, c.mask),
     ...(c.id === 'path' && typeof c.converted === 'boolean' ? { converted: c.converted } : {}),
+    ...(c.id === 'path' && c.seen === true ? { seen: true } : {}),
     locked: c.locked === true,
     ...(typeof c.upgraded === 'boolean' ? { upgraded: c.upgraded } : {}),
     ...(restricted.includes(c.id) && c.wanted === true ? { wanted: true } : {}),

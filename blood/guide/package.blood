@@ -1,0 +1,9 @@
+/// Direction from the game's own files (guide.py). No windows, no internet, and nothing here looks at the screen.
+Package {
+    name: "guide"
+    test_caps: [.Env, .Stdio, .Fs, .Clock]
+    deps: [
+        Dep { name: "items" }
+        Dep { name: "book", allow_ffi: true }
+    ]
+}

@@ -75,10 +75,10 @@ class TheStart(unittest.TestCase):
 
     def test_only_keys_that_work(self):
         self.app.greet()
-        self.assertTrue({"Ctrl+Alt+G", "Alt+E", "Alt+C"} <= set(self.words()))
+        self.assertTrue({"Ctrl+Alt+G", "Ctrl+C", "Alt+C"} <= set(self.words()))
         self.app.cfg.update(prices=False, sheet=False)
         self.app.greet()
-        self.assertFalse({"Ctrl+Alt+G", "Alt+E"} & set(self.words()))
+        self.assertFalse({"Ctrl+Alt+G", "Ctrl+C"} & set(self.words()))
         self.assertFalse(self.app.hello.grab().isNull())
 
     def test_the_blood_core(self):

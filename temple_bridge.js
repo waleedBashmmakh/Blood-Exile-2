@@ -1,4 +1,4 @@
-// Runs next to the Temple Solver page (one placement rule added in temple/engine.mjs). It hands the page a picture of the
+// Runs next to the Temple Solver page (what was changed in it is listed in temple/README.md). It hands the page a picture of the
 // Temple Console, presses the page's own buttons, and reports the plan as one line of JSON.
 (() => {
   const $ = (s) => document.querySelector(s)
@@ -78,7 +78,7 @@
 
   // ---- the turn being played. A proposal holds until the temple itself changes, so placing
   // its cards, hovering or reopening the console never swaps it for another one.
-  const KEY = 'poe2overlay.turn.2' // a new number drops plans made with older rules
+  const KEY = 'poe2overlay.turn.3' // a new number drops plans made with older rules
   let held = null
   try {
     held = JSON.parse(localStorage.getItem(KEY))
@@ -113,6 +113,15 @@
       if (hand.length > held.hand.length - placed.length + held.extra) return null
     }
     return placed
+  }
+
+  // While a Path card is held the game lights up where it fits. That shows which Paths a run has rebuilt; no new Path
+  // or Generator fits beside those. A plan that still leans on one of them must not stay on the screen.
+  const rebuilt = () => Object.entries(shot.board).flatMap(([i, c]) => (c?.converted === true ? [Number(i)] : []))
+  const beside = (i, j) => (Math.abs(i - j) === 9 || (Math.abs(i - j) === 1 && Math.floor(i / 9) === Math.floor(j / 9)))
+  const refused = (placed) => {
+    const news = rebuilt().filter((j) => !held.rebuilt?.includes(j))
+    return held.plan.steps.some((s) => (!s.icon || s.name === 'Generator') && !placed.includes(s.i) && news.some((j) => beside(s.i, j)))
   }
 
   // ---- the player's own changes in the planner (another strategy, an edited card, Atlas
@@ -196,6 +205,7 @@
       // planned without a covered medallion, and now all can be read: plan once more
       if (placed && !placed.length && held.bag && !bag && shot.inventory && !shot.inventory.partial && !edit) held = null
     }
+    if (held && edit !== 'screen' && placed && refused(placed)) held = null
     if (held && edit !== 'screen') {
       // cards already placed and then a new strategy: plan the rest from the board as it is
       if (placed && !(edit === 'plan' && placed.length)) return show(placed)
@@ -243,6 +253,7 @@
       hand: shotHand() ?? [],
       bag,
       rolls: seenRolls,
+      rebuilt: rebuilt(),
       extra: (shot.inventory?.items ?? []).filter((m) => m?.startsWith('add:')).length,
     }
     keep()

@@ -135,7 +135,6 @@ fn run() needs { win.Windows, ui.WindowHost } fails { win.Failed } {
         if front != s.in_front {
             s.in_front = front
             desk.keys.claim(front)
-            desk.keys.ask(front)
         }
         let news = false
         while desk.next() is .Some(e) {

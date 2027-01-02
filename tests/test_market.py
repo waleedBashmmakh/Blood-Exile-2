@@ -90,6 +90,18 @@ class Questions(unittest.TestCase):
         local = next(f for f in c.filters if "Physical Damage" in f.label and not f.own)
         self.assertTrue(local.ids[0].startswith("explicit."))
 
+    def test_attack_speed_of_gloves_is_not_that_of_a_weapon(self):
+        def ids(cls, base, line):
+            c = self.check(f"Item Class: {cls}\nRarity: Rare\nDoom Loop\n{base}\n--------\nItem Level: 80\n--------\n{line}\n")
+            return next(f.ids for f in c.filters if f.label == line)
+        speed, aim = "12% increased Attack Speed", "+120 to Accuracy Rating"
+        for cls, base in (("Gloves", "Massive Mitts"), ("Quivers", "Visceral Quiver")):
+            self.assertEqual(ids(cls, base, speed), ("explicit.stat_681332047",))
+            self.assertEqual(ids(cls, base, aim), ("explicit.stat_803737631",))
+        self.assertEqual(ids("Bows", "Gemini Bow", speed), ("explicit.stat_210067635",))
+        self.assertEqual(ids("Bows", "Gemini Bow", aim), ("explicit.stat_691932474",))
+        self.assertEqual(ids("Gloves", "Massive Mitts", "40% increased Armour"), ("explicit.stat_1062208444",))
+
     def test_others(self):
         self.assertEqual(self.check(ORB, {"Chaos Orb"}).kind, "exchange")
         u = self.check(UNIQUE)
@@ -191,18 +203,16 @@ class Shortcuts(unittest.TestCase):
             keys = lambda call: {chr(c.args[3]) if len(c.args) > 3 else c.args[1] for c in call.call_args_list}
             k = overlay.HotKeys()
             k.claim(True)
-            k.ask(True)
-            self.assertTrue({"P", "E"} <= keys(user.RegisterHotKey))
+            self.assertIn("P", keys(user.RegisterHotKey))
+            self.assertNotIn("E", keys(user.RegisterHotKey))    # the key of other price apps
             user.reset_mock()
-            k.with_prices(False)                                # Ctrl+Alt+P and Alt+E are free for others
-            k.ask(True)
-            self.assertTrue({11, 12} <= keys(user.UnregisterHotKey))
-            self.assertFalse(keys(user.RegisterHotKey) & {"P", "E"})
+            k.with_prices(False)                                # Ctrl+Alt+P is free for others
+            self.assertIn(11, keys(user.UnregisterHotKey))
+            self.assertNotIn("P", keys(user.RegisterHotKey))
             self.assertTrue({"A", "S", "U"} <= keys(user.RegisterHotKey))
             user.reset_mock()
             k.with_prices(True)
-            k.ask(True)
-            self.assertTrue({"P", "E"} <= keys(user.RegisterHotKey))
+            self.assertIn("P", keys(user.RegisterHotKey))
 
 
 class TheWindow(unittest.TestCase):
@@ -363,7 +373,7 @@ class TheWindow(unittest.TestCase):
         w = self.copy(PLAIN)
         self.held, self.mouse = (1,), (5, 5)                    # clicks beside it, in the game
         for _ in range(5):
-            self.app.mind_alt_e()
+            self.app.mind_bag()
             self.qt.processEvents()
         self.assertTrue(w.isVisible())
         self.held = ()
@@ -377,15 +387,17 @@ class TheWindow(unittest.TestCase):
         self.assertFalse(w.isVisible())
 
     def press(self, text):
-        """Alt+E; what the game copies then."""
-        with mock.patch.object(self.overlay.screen, "copy_item", side_effect=lambda: text and self.qt.clipboard().setText(text)):
-            self.app.hotkey("ask")
+        """Alt+C; what the game copies then."""
+        with mock.patch.object(self.overlay.screen, "copy_item", side_effect=lambda: text and self.qt.clipboard().setText(text)), mock.patch.object(self.app, "craft_item") as craft:
+            self.app.hotkey("craft")
             end = time.time() + .8
             while time.time() < end:
                 self.qt.processEvents()
                 time.sleep(.01)
+        self.app.craft_asked = self.app.keys_down = 0.0         # the next test is not about crafting
+        return craft
 
-    def test_alt_e_after_typing(self):
+    def test_alt_c_after_typing(self):
         """A click into the search gives our window the keyboard. The shortcuts go on, and the game gets the keyboard back before it is asked."""
         scr, app = self.overlay.screen, self.app
         app.toggle_prices()
@@ -396,8 +408,8 @@ class TheWindow(unittest.TestCase):
             self.assertEqual([c.args for c in keys.claim.call_args_list], [(True,), (True,)])
             front = []
             with mock.patch.object(scr, "to_game", side_effect=lambda: front.append(1) or True), mock.patch.object(scr, "game_rect", lambda: front and (0, 0, 1920, 1080) or None):
-                self.press(PLAIN)
-            self.assertEqual((app.price_window.check is not None, app.rect), (True, (0, 0, 1920, 1080)))
+                craft = self.press(PLAIN)
+            self.assertEqual((craft.call_count, app.rect), (1, (0, 0, 1920, 1080)))
         with mock.patch.object(app, "keys") as keys, mock.patch.object(scr, "ours_in_front", lambda: False), mock.patch.object(scr, "game_seen", lambda: True):
             keys.on = True
             app.on_game(None)                                   # another program: its keys are its own
@@ -405,21 +417,6 @@ class TheWindow(unittest.TestCase):
             with mock.patch.object(scr, "to_game", lambda: True), mock.patch.object(scr, "game_rect", lambda: None), mock.patch.object(scr, "copy_item") as pressed:
                 app.copy_now()                                  # the game did not come: nothing is pressed for others
                 pressed.assert_not_called()
-
-    def test_alt_e_never_closes_it(self):
-        self.press(PLAIN)
-        w = self.app.price_window
-        self.assertTrue(w.isVisible())
-        self.press(PLAIN)                                       # the same item again
-        self.assertTrue(w.isVisible())
-        self.press("")                                          # nothing under the mouse
-        self.assertTrue(w.isVisible() and "No item" in w.say)
-        self.press("something that is no item")
-        self.assertTrue(w.isVisible() and "can't find a price" in w.say)
-        self.press(PLAIN)
-        w.close()
-        self.copy(PLAIN)                                        # closed and asked for again at once
-        self.assertTrue(w.isVisible())
 
     def test_back_to_the_item_before(self):
         w = self.copy(PLAIN)
@@ -431,32 +428,30 @@ class TheWindow(unittest.TestCase):
         self.assertEqual((w.check.kind, w.past), ("gear", []))
 
     def test_in_maps_it_stays_when_the_bag_cannot_be_seen(self):
-        """An item's own box, our window or a closed bag: none of them closes it, and Alt+E stays ours while the bag is only covered."""
+        """An item's own box, our window or a closed bag: none of them closes it, and the bag counts as open while it is only covered."""
         w = self.copy(ORB)
         seen = [True]
-        with mock.patch.object(self.overlay.spot, "bag_open", lambda *a: seen[0]), mock.patch.object(self.app.place, "code", "MapMausoleum"), mock.patch.object(self.app.keys, "ask") as ask:
+        with mock.patch.object(self.overlay.spot, "bag_open", lambda *a: seen[0]), mock.patch.object(self.app.place, "code", "MapMausoleum"):
             w.move(0, 0)
-            self.app.mind_alt_e()
+            self.app.mind_bag()
             seen[0] = False
             left, top, cols, rows, c = self.overlay.spot.grids(1920, 1080)[0]
             self.mouse = (round(left + 2 * c), round(top + 2 * c))       # on an item: its box covers the bag
-            self.app.mind_alt_e()
-            self.assertTrue(w.isVisible() and self.app.bag and ask.call_args[0][0])
+            self.app.mind_bag()
+            self.assertTrue(w.isVisible() and self.app.bag)
             self.mouse = (600, 500)
             w.move(round(left), round(top))                              # our own window covers it
-            self.app.mind_alt_e()
+            self.app.mind_bag()
             self.assertTrue(w.isVisible() and self.app.bag)
             w.move(0, 0)                                                 # it is really closed
-            self.app.mind_alt_e()
+            self.app.mind_bag()
             self.assertFalse(self.app.bag)
             self.assertTrue(w.isVisible())
 
     def test_another_overlay_does_not_hide_it(self):
-        """Ctrl+E opens PoE Overlay II, which takes the keyboard: the game is not in front any more, but it is there."""
-        self.held = (0x11, 0x45)
-        w = self.copy(RING)                                              # it copies the item with its tiers
+        """One that takes the keyboard: the game is not in front any more, but it is there."""
+        w = self.copy(PLAIN)
         self.assertTrue(w.isVisible())
-        self.assertIsNone(self.app.craft_window)                         # a question about the price, not about crafting
         with mock.patch.object(w.__class__, "isActiveWindow", lambda s: False):
             with mock.patch.object(self.overlay.screen, "game_seen", lambda: True):
                 self.app.on_game(None)
@@ -506,28 +501,24 @@ class TheWindow(unittest.TestCase):
         app, screen = self.app, self.overlay.screen
         w = self.copy(PLAIN)
         self.assertTrue(w.isVisible())
-        self.assertEqual(len(self.entries()), 4)
+        self.assertEqual(len(self.entries()), 3)
         for p in (mock.patch.object(self.overlay.spot, "bag_open", lambda *a: True), mock.patch.object(screen, "to_game", lambda: False), mock.patch.object(app.place, "code", "HideoutDivine")):
             p.start()
             self.addCleanup(p.stop)
-        with mock.patch.object(app.keys, "ask") as key, mock.patch.object(app, "ask_offers") as asked, mock.patch.object(app, "craft_item") as craft:
-            app.mind_alt_e()
-            self.assertTrue(key.call_args[0][0])
+        with mock.patch.object(app, "ask_offers") as asked, mock.patch.object(app, "craft_item") as craft:
             app.use_prices()
             try:
                 self.assertFalse(w.isVisible())
                 self.assertEqual(len(self.entries()), 1)
                 self.assertFalse(app.keys.prices)
-                self.assertFalse(key.call_args[0][0])
                 for held in ((), (0x12, 0x45), (0x11, 0x45), (0x11, 0x12)):         # Ctrl+C, and what other price apps press
                     self.held = held
                     app.look_at_keys()
                     self.copy(RING)
                     self.copy(ORB)
-                for key in ("ask", "prices"):
-                    with mock.patch.object(app, "copy_item", return_value=0) as pressed:
-                        app.hotkey(key)
-                    pressed.assert_not_called()
+                with mock.patch.object(app, "copy_item", return_value=0) as pressed:
+                    app.hotkey("prices")
+                pressed.assert_not_called()
                 app.on_game(None)
                 app.on_game((0, 0, 1920, 1080))                 # it does not come back with the game
                 self.assertFalse(w.isVisible())
@@ -539,56 +530,31 @@ class TheWindow(unittest.TestCase):
                     self.qt.processEvents()
                 craft.assert_called_once()
             finally:
-                app.craft_asked = app.keys_down = 0.0           # the next test is not about crafting
+                app.craft_asked = app.keys_down = app.others = 0.0      # the next test is not about crafting
                 app.use_prices()
         self.assertTrue(app.cfg["prices"])
         self.assertTrue(self.copy(PLAIN).isVisible())
 
-    def test_alt_e_asks_for_the_price(self):
-        """The game copies the item with its tiers; that must not open the crafting adviser."""
-        def copy():
-            self.qt.clipboard().setText(RING)
-            return True
-        with mock.patch.object(self.overlay.screen, "copy_item", side_effect=copy) as pressed:
-            self.held = (0x12, 0x45)
-            self.app.hotkey("ask")
-            self.qt.processEvents()
-        self.assertEqual(pressed.call_count, 1)
-        self.assertTrue(self.app.price_window.isVisible())
-        self.assertIsNone(self.app.craft_window)
-        self.assertEqual(self.app.price_window.check.name, "Doom Loop")
-        check = self.app.price_window.check
-        self.qt.clipboard().setText("")
-        self.qt.clipboard().setText(RING)                       # another program copies it as well: nothing new
-        self.qt.processEvents()
-        self.assertIs(self.app.price_window.check, check)
-
-    def test_alt_e_of_another_program(self):
-        self.app.price_asked, self.app.last_copy, self.held = 0.0, (0.0, ""), (0x12, 0x45, 0x11)
-        self.assertTrue(self.copy(RING).isVisible())
-        self.assertIsNone(self.app.craft_window)
-
-    def test_alt_e_is_ours_only_where_it_means_an_item(self):
-        from test_craft import bag
-        keys, open_bag = self.app.keys, bag((1920, 1080), [(1, 1, 2, 2, "blue"), (6, 0, 1, 3, "red")])[0]
-        seen = [open_bag]
-        with mock.patch.object(keys, "ask") as ask, mock.patch.object(self.overlay.screen, "peek", lambda x, y, w, h: seen[0][y:y + h, x:x + w]):
-            for code, picture, ours in (("HideoutDivine", open_bag * 0, True), ("MapMausoleum", open_bag * 0, False), ("MapMausoleum", open_bag, True)):
-                seen[0] = picture
-                with mock.patch.object(self.app.place, "code", code):
-                    self.app.mind_alt_e()
-                    self.assertEqual(ask.call_args[0][0], ours, (code, ours))
-        user = mock.Mock()
-        with mock.patch.object(self.overlay.screen, "user", user):
-            k = self.overlay.HotKeys()
-            k.ask(True)                                         # the game is not in front: nothing is taken
-            user.RegisterHotKey.assert_not_called()
-            k.on = True
-            k.ask(True)
-            k.ask(True)
-            user.RegisterHotKey.assert_called_once_with(None, 12, 0x4001, ord("E"))
-            k.ask(False)
-            user.UnregisterHotKey.assert_called_once_with(None, 12)
+    def test_the_keys_of_other_price_apps_are_not_ours(self):
+        """Alt+E and Ctrl+E: PoE Overlay II copies the item for itself. No window of ours opens, also when the key is up again
+        before the copy comes."""
+        app = self.app
+        for held in ((0x12, 0x45), (0x11, 0x45), (0x11, 0x12, 0x45)):
+            for text in (PLAIN, RING, ORB):
+                self.held = held
+                app.look_at_keys()
+                self.qt.clipboard().setText("")
+                self.qt.clipboard().setText(text)
+                self.qt.processEvents()
+                self.held = ()
+                self.qt.clipboard().setText("")
+                self.qt.clipboard().setText(text)
+                self.qt.processEvents()
+        self.assertFalse(app.price_window and app.price_window.isVisible())
+        self.assertIsNone(app.craft_window)
+        app.others = 0.0
+        self.assertTrue(self.copy(PLAIN).isVisible())           # Ctrl+C still asks for the price
+        self.assertNotIn("alt_e", app.cfg)
 
     def test_what_is_pressed(self):
         import ctypes

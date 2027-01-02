@@ -7,6 +7,7 @@ import gc
 import json
 import os
 import re
+import runpy
 import subprocess
 import sys
 import threading
@@ -791,14 +792,13 @@ class HotKeys(QObject, QAbstractNativeEventFilter):
     PRICES = 11     # this one the prices of single items
     KEYS = {1: ("U", "unit"), 2: ("H", "labels"), 3: ("T", "planner"), 4: ("S", "tracker"), 5: ("M", "missing"), 6: ("R", "refresh"),
             7: ("G", "sheet"), 8: ("F", "find"), 10: ("A", "adviser"), 11: ("P", "prices")}
-    ASK = 12        # the number of Alt+E, which asks what the item under the mouse costs
     CRAFT = 13      # the number of Alt+C, which opens the crafting adviser for it
     ONE = 9         # the number of the single key for the sheet, if the player picked one
 
     def __init__(self):
         QObject.__init__(self)
         QAbstractNativeEventFilter.__init__(self)
-        self.on, self.single, self.asking, self.crafting, self.sheet, self.prices = False, None, False, False, False, True     # sheet, prices: whether there are any
+        self.on, self.single, self.crafting, self.sheet, self.prices = False, None, False, False, True     # sheet, prices: whether there are any
 
     def with_sheet(self, on):
         """Without the cheat sheet its shortcuts are left to others."""
@@ -820,16 +820,6 @@ class HotKeys(QObject, QAbstractNativeEventFilter):
         self.claim(False)
         self.claim(was)
 
-    def ask(self, on):
-        """Alt+E is taken from the game only while it can mean an item: E is a skill as well."""
-        on = on and self.on and self.prices
-        if on != self.asking:
-            self.asking = on
-            if on:
-                screen.user.RegisterHotKey(None, self.ASK, 0x4001, ord("E"))
-            else:
-                screen.user.UnregisterHotKey(None, self.ASK)
-
     def craft(self, on):
         """Alt+C: only where the adviser works, in friendly places."""
         on = on and self.on
@@ -845,7 +835,6 @@ class HotKeys(QObject, QAbstractNativeEventFilter):
             return
         self.on = on
         if not on:
-            self.ask(False)
             self.craft(False)
         if not on:
             screen.user.UnregisterHotKey(None, self.ONE)
@@ -862,8 +851,8 @@ class HotKeys(QObject, QAbstractNativeEventFilter):
     def nativeEventFilter(self, kind, message):
         if kind == b"windows_generic_MSG":
             msg = screen.W.MSG.from_address(int(message))
-            if msg.message == 0x0312 and not msg.hWnd and (msg.wParam in self.KEYS or msg.wParam in (self.ONE, self.ASK, self.CRAFT)):
-                self.hit.emit({self.ONE: "sheet", self.ASK: "ask", self.CRAFT: "craft"}.get(msg.wParam) or self.KEYS[msg.wParam][1])
+            if msg.message == 0x0312 and not msg.hWnd and (msg.wParam in self.KEYS or msg.wParam in (self.ONE, self.CRAFT)):
+                self.hit.emit({self.ONE: "sheet", self.CRAFT: "craft"}.get(msg.wParam) or self.KEYS[msg.wParam][1])
                 return True, 0
         return False, 0
 
@@ -886,11 +875,12 @@ class App(QObject):
         STORE.mkdir(parents=True, exist_ok=True)
         self.cfg = {"unit": "divine", "labels": True, "league": None, "temple": True, "map": True, "crystals": None, "crystals_at": 0, "crystals_won": 0, "run_paid": False, "temple_seed": 0, "show_crystals": True, "share": False, "large": False, "sizes": {}, "updates": True, "track": True, "overall": False, "missing": True,
                     "sheet": True, "sheet_key": None, "sheet_at": None, "marks": {},
-                    "craft_at": None, "wishes": {}, "base_ex": crafting.BASE, "craft_frame": True, "craft_follow": True, "budget": 0.0, "craft_several": False, "craft_more": False, "greeted": False, "prices": True, "ask_prices": True, "alt_e": True, "price_at": None}
+                    "craft_at": None, "wishes": {}, "base_ex": crafting.BASE, "craft_frame": True, "craft_follow": True, "budget": 0.0, "craft_several": False, "craft_more": False, "greeted": False, "prices": True, "ask_prices": True, "price_at": None}
         try:
             self.cfg.update(json.loads((STORE / "settings.json").read_text(encoding="utf-8")))
         except (OSError, ValueError):
             pass
+        self.cfg.pop("alt_e", None)         # a key that older versions had
         if self.cfg["unit"] not in prices.UNITS:
             self.cfg["unit"] = "divine"
         self.book = None
@@ -924,10 +914,9 @@ class App(QObject):
         gc.freeze()                         # its facts never change: looking through them again and again would make everything stutter
         self.sheet_window, self.sheet_back, self.sheet_panel = None, False, None        # the stash tab or console its first page is about
         self.adviser, self.craft_window, self.craft_back = None, None, False
-        self.price_asked = self.e_down = 0.0        # when Alt+E was pressed here; when it was seen held, perhaps for another program
-        self.last_copy = (0.0, "")
-        self.ask_look = QTimer(self, interval=500)
-        self.ask_look.timeout.connect(self.mind_alt_e)
+        self.others = 0.0                   # when the keys of another price app were last seen held: what it copies is not ours
+        self.bag_look = QTimer(self, interval=500)
+        self.bag_look.timeout.connect(self.mind_bag)
         self.craft_book = 0                 # the age of the prices the adviser works with
         self.keys_down = 0.0                # when Ctrl and Alt were last held together: a quick tap is over before the copy arrives
         self.craft_asked = 0.0              # until when a copied item is the answer to Alt+C
@@ -943,7 +932,6 @@ class App(QObject):
         self.craft_turn, self.want_picture, self.helper = 0, 0.0, craft_worker.Helper(self.plan_ready.emit)
         self.apart = QTimer(self, interval=400)     # while something else has the keyboard: whether the game can still be seen
         self.apart.timeout.connect(self.leave_sheet)
-        self.strange = 0.0                          # when something was copied that has no price
         self.plan_ready.connect(self.got_plan)
         self.price_window, self.asker, self.site, self.shelf = None, None, market.Site(), market.Shelf(STORE / "items.json")
         self.icons, self.drawn = board.Icons(), set()
@@ -1058,7 +1046,6 @@ class App(QObject):
         add("Show item prices (turn it off if you use another price app)", self.use_prices, self.cfg["prices"], None, cost)
         if self.cfg["prices"]:
             add("Prices and my items\tCtrl+Alt+P", self.toggle_prices, None, None, cost)
-            add("Price of the item under the mouse\tAlt+E", self.toggle_alt_e, self.cfg["alt_e"], None, cost)
             add("Prices of what I copy with Ctrl+C", self.toggle_ask_prices, self.cfg["ask_prices"], None, cost)
         book = m.addMenu("Cheat sheet")
         add("Use the cheat sheet", self.use_sheet, self.cfg["sheet"], None, book)
@@ -1177,7 +1164,7 @@ class App(QObject):
             self.refresh_temple()
         elif what == "missing":
             self.show_missing()
-        elif what in ("sheet", "find") and not self.cfg["sheet"] or what in ("prices", "ask") and not self.cfg["prices"]:
+        elif what in ("sheet", "find") and not self.cfg["sheet"] or what == "prices" and not self.cfg["prices"]:
             pass
         elif what == "sheet":
             self.toggle_sheet()
@@ -1187,12 +1174,8 @@ class App(QObject):
             self.toggle_adviser()
         elif what == "prices":
             self.toggle_prices()
-        elif what == "ask":
-            self.price_asked = asked = time.monotonic()
-            wait = self.copy_item()     # the game copies the item, and on_clipboard asks for its price
-            QTimer.singleShot(600 + wait, lambda: self.nothing_there(asked))
         elif what == "craft":
-            self.price_asked, self.keys_down, self.craft_asked = 0.0, time.monotonic() + .7, time.monotonic() + 1.4
+            self.keys_down, self.craft_asked = time.monotonic() + .7, time.monotonic() + 1.4
             self.keys_down += self.copy_item() / 1000       # with Alt held the game names every modifier, and on_clipboard opens the adviser
         else:
             self.open_planner()
@@ -1274,7 +1257,7 @@ class App(QObject):
 
     def main_keys(self):
         return [k for k, on in ((("Ctrl+Alt+G", "Cheat sheet: what helps where you are"), self.cfg["sheet"]),
-                                (("Alt+E", "On an item: what it costs"), self.cfg["prices"] and self.cfg["alt_e"]),
+                                (("Ctrl+C", "On an item: what it costs"), self.cfg["prices"] and self.cfg["ask_prices"]),
                                 (("Alt+C", "On an item: how to craft it, in your hideout and in towns"), True),
                                 (("Ctrl+Alt+S", "What your stash is worth. Open a currency tab first"), True)) if on]
 
@@ -1421,7 +1404,7 @@ class App(QObject):
         self.rect = rect
         self.keys.claim(rect is not None or self.keys.on and screen.ours_in_front())       # after typing a wish Alt+C goes on
         if rect is None:
-            self.ask_look.stop()
+            self.bag_look.stop()
             self.steps.stop()
             self.crystal_look.stop()
             for w in (self.labels, self.bar, self.view, self.view_bar, self.map_view, self.vault_view, self.crystal_view, self.stashes_view, self.stashes_button, self.item_view):
@@ -1434,8 +1417,8 @@ class App(QObject):
         else:
             self.steps.start()
             self.follow_player()
-            self.mind_alt_e()
-            self.ask_look.start()
+            self.mind_bag()
+            self.bag_look.start()
             if self.may_craft():
                 self.keys_look.start()
             self.want_picture = min(self.want_picture, time.monotonic() + 3)        # back from the cutting tool
@@ -1974,7 +1957,7 @@ class App(QObject):
         self.price_back = False
         if not self.cfg["prices"] and self.price_window:
             self.price_window.close()
-        self.mind_alt_e()
+        self.mind_bag()
 
     def set_sheet_key(self, key):
         self.cfg["sheet_key"] = key
@@ -2257,11 +2240,16 @@ class App(QObject):
         return None if worth is None else self.in_unit(worth * times * self.book.rates["exalted"])
 
     def look_at_keys(self):
-        if screen.held(0x12, 0x45) or screen.held(0x11, 0x45):      # Ctrl+E is PoE Overlay II's key for the same question
-            self.e_down = time.monotonic()
+        if self.others_ask():
+            self.others = time.monotonic()
         elif screen.held(0x11, 0x12):
             self.keys_down = time.monotonic()
         self.mind_clicks()
+
+    @staticmethod
+    def others_ask():
+        """Whether the keys are down that other price apps listen to (E with Ctrl or Alt). None of them is ours."""
+        return screen.held(0x45) and (screen.held(0x11) or screen.held(0x12))
 
     def under_mouse(self):
         """The item on the bench that the mouse is on, or None."""
@@ -2304,7 +2292,7 @@ class App(QObject):
         look = lambda i: (i.rarity, i.locked, i.quality, sorted((a.text, a.kind) for a in i.affixes))
         if look(item) == look(job.item):
             return
-        self.changed, self.last_copy = None, (time.monotonic(), text)
+        self.changed = None
         w.job, w.all = job, False
         self.craft_item(item, job.frame_at)
 
@@ -2322,25 +2310,19 @@ class App(QObject):
         if now < self.follow_until and self.changed:
             self.followed(clip.text())
             return
+        if now >= self.craft_asked and (now - self.others < .7 or self.others_ask()):
+            return                          # another price app copied it, for its own window
         if self.cfg["prices"]:
-            # Alt+E asks for a price, also when another program with the same key did the copying
-            cost = now - self.price_asked < 1.2 or self.cfg["alt_e"] and (now - self.e_down < .7 or screen.held(0x12, 0x45) or screen.held(0x11, 0x45))
-            advice = not cost and (now - self.keys_down < .5 or screen.held(0x11, 0x12))
+            advice = now - self.keys_down < .5 or screen.held(0x11, 0x12)
         else:                               # another app does the prices and may copy with Ctrl+Alt+C itself: only our own Alt+C counts
-            cost, advice = False, now < self.craft_asked
-        if not (cost or advice and self.may_craft() or self.cfg["prices"] and self.cfg["ask_prices"]):
+            advice = now < self.craft_asked
+        if not (advice and self.may_craft() or self.cfg["prices"] and self.cfg["ask_prices"]):
             return
         text = clip.text()
-        if cost and text and text == self.last_copy[1] and now - self.last_copy[0] < 1.5 and self.price_window and self.price_window.isVisible():
-            self.last_copy = (now, text)
-            return                      # both programs copied it
         item = itemtext.parse(text, self.sheet.facts)
         if not item:
-            if cost and text.strip():
-                self.no_price()
             return
-        self.last_copy = (now, text)
-        if not cost and self.may_craft() and (advice or "\n{ " in text):     # only Ctrl+Alt+C names the modifiers
+        if self.may_craft() and (advice or "\n{ " in text):     # only Ctrl+Alt+C names the modifiers
             self.craft_item(item, self.place_of(item, screen.cursor()))
         else:
             self.ask_price(item, text)
@@ -2639,12 +2621,6 @@ class App(QObject):
             w.raise_()
         return w
 
-    def nothing_there(self, asked):
-        """Alt+E, but no item came: the window says so. It never goes by itself."""
-        w = self.price_window
-        if w and w.isVisible() and self.price_asked == asked and self.last_copy[0] < asked and self.strange < asked:
-            w.tell("No item under the mouse. Point at one and press Alt+E again.")
-
     def toggle_prices(self):
         w = self.price_window
         if w and w.isVisible():
@@ -2652,8 +2628,8 @@ class App(QObject):
         else:
             self.open_prices().show_list()
 
-    def mind_alt_e(self):
-        """In friendly places Alt+E is always ours; where there is fighting only while the bag is open."""
+    def mind_bag(self):
+        """Whether the bag is open, and with it what gives way to it; and whether Alt+C is ours here."""
         bag = False
         if self.rect:
             gx, gy, gw, gh = self.rect
@@ -2661,7 +2637,6 @@ class App(QObject):
         if bag != self.bag:
             self.bag = bag
             self.draw_crystals()
-        self.keys.ask(bool(self.rect) and self.cfg["prices"] and self.cfg["alt_e"] and (bag or self.may_craft()))
         self.keys.craft(bool(self.rect) and self.may_craft())
 
     def bag_hidden(self):
@@ -2671,12 +2646,6 @@ class App(QObject):
         left, top, cols, rows, c = spot.grids(gw, gh)[0]
         bag = QRectF(gx + left, gy + top, cols * c, rows * c)
         return bag.contains(QPointF(*screen.cursor())) or any(w and w.isVisible() and bag.intersects(QRectF(w.geometry())) for w in (self.price_window, self.sheet_window, self.craft_window))
-
-    def toggle_alt_e(self):
-        self.cfg["alt_e"] = not self.cfg["alt_e"]
-        self.save()
-        self.build_menu()
-        self.mind_alt_e()
 
     def toggle_ask_prices(self):
         self.cfg["ask_prices"] = not self.cfg["ask_prices"]
@@ -2709,7 +2678,6 @@ class App(QObject):
             self.no_price()
 
     def no_price(self):
-        self.strange = time.monotonic()
         if self.price_window and self.price_window.isVisible():
             self.price_window.tell("I can't find a price for that one.", True)
 
@@ -2856,6 +2824,15 @@ class App(QObject):
         self.qt.quit()
 
 
+def own_additions(app):
+    """What somebody added for themselves, in a folder beside the app that is not part of it. A mistake there stops nothing."""
+    for own in HERE.glob("*/start.py"):
+        try:
+            runpy.run_path(str(own))["attach"](app, STORE)
+        except Exception as e:
+            print("own additions:", type(e).__name__, e, file=sys.stderr)
+
+
 def main():
     import temple
     temple.register_scheme()
@@ -2871,6 +2848,7 @@ def main():
     if sys.stderr is None:      # started without a console window
         sys.stderr = sys.stdout = open(STORE / "log.txt", "w", encoding="utf-8", buffering=1)
     app = App(qt)
+    own_additions(app)
     door = hello.Door(STORE, app)
     door.knocked.connect(app.knocked)
     if (update.ROOT / "start.py").is_file() and HERE.name == "app":

@@ -31,6 +31,7 @@ CATEGORY = {     # what the trade site calls the class
     "Crossbows": "weapon.crossbow", "Traps": "weapon.trap", "Talismans": "weapon.talisman"}
 MONEY = {"exalted": "Exalted Orb", "divine": "Divine Orb", "chaos": "Chaos Orb", "regal": "Regal Orb", "annul": "Orb of Annulment", "alch": "Orb of Alchemy", "vaal": "Vaal Orb",
          "aug": "Orb of Augmentation", "transmute": "Orb of Transmutation", "mirror": "Mirror of Kalandra", "chance": "Orb of Chance"}
+WHOLE = ("#% increased attack speed", "# to accuracy rating")       # on armour these count for the whole character, not for the piece
 CLOSE = (.9, .8, 1.0, 0)        # how near an offer has to come to the numbers of the item; 0: any number
 
 
@@ -212,7 +213,8 @@ class Asker:
         return out[:8]
 
     def _filters(self, item, text):
-        local = CATEGORY.get(item.cls, "").startswith(("weapon.", "armour."))
+        armour = CATEGORY.get(item.cls, "").startswith("armour.")
+        local = armour or CATEGORY.get(item.cls, "").startswith("weapon.")
         out, taken = [], set()
         sums = self._sums(item)
         for name, pseudo, label in (("life", "# total maximum life", "Life in all"), ("elemental", "#% total elemental resistance", "Elemental resistance in all"), ("chaos", "#% total to chaos resistance", "Chaos resistance in all")):
@@ -228,7 +230,7 @@ class Asker:
                 k = key(line)
                 if "life" in taken and k == "# to maximum life" or re.fullmatch(r"#% to .+ resistances?", k) and ("chaos" in taken if "chaos" in k else "elemental" in taken):
                     continue
-                ids, v = self._find("explicit", line, local), numbers(line)
+                ids, v = self._find("explicit", line, local and not (armour and k in WHOLE)), numbers(line)
                 if ids:
                     # the best few count; the others are there to be switched on
                     strong = bool(a.mod) and a.mod.tier and a.mod.tier <= 4 and sum(f.on for f in out) < 4

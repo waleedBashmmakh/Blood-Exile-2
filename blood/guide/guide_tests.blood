@@ -1,0 +1,116 @@
+/// The answers of guide.py (cases/guide.json, made by cases.py), and what the Python tests check.
+namespace guide
+
+@derive(std.Json)
+struct Answer { args: Vec<str>, log: str, code: u8, lines: u64, sha: str }
+@derive(std.Json)
+struct AheadCase { code: str, seen: Vec<str>, sha: str }
+@derive(std.Json)
+struct Sum { count: u64, sha: str }
+@derive(std.Json)
+struct Step { anew: bool, text: str, changed: bool, at: u64, code: Option<str>, level: i64, seed: i64, scene: Option<str>, focus: bool, slain: Vec<str>, seen: Vec<str>, says: str }
+@derive(std.Json)
+struct Reading { tail: u64, steps: Vec<Step> }
+@derive(std.Json)
+struct Cases { log: str, patch: str, areas: u64, answers: Vec<Answer>, every: Vec<str>, ahead: Vec<AheadCase>, states: Sum, readings: Vec<Reading> }
+
+fn cases() -> Cases needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad } { std.json.decode_bytes<Cases>(std.sys.Fs.read("guide/cases/guide.json")?)? }
+
+fn sha(text: str, long: u64 = 16) -> str { std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(text)))[0..long].clone() }
+
+@timeout(ms: 180000)
+test "every answer on the command line is that of Python" {
+    provide { std.sys.Host } {
+        let (g, c) = (Guide.new("../data")?, cases()?)
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        for (name, text) in [("now.txt", c.log.clone()), ("empty.txt", "nothing\n")] { std.sys.write_text(std.path.join_in(std.path.host_flavor(), folder.path(), name), text)? }
+        let wrong: Vec<str> = []
+        for a in c.answers {
+            let log: Option<str> = if a.log.is_empty() { .None } else { .Some(std.path.join_in(std.path.host_flavor(), folder.path(), a.log)) }
+            let (said, code) = answer(g, a.args, log)
+            if code != a.code || sha(said) != a.sha { wrong.push("${std.text.join(a.args, " ")} (log: ${a.log}): ends with $code, want ${a.code}; ${std.text.count(said, "\n")} lines, want ${a.lines}") }
+        }
+        std.r#test.assert_msg(wrong.is_empty(), std.text.join(wrong, "\n"))
+        assert c.answers.len() > 300
+    }
+}
+
+test "every area reads as in Python, and so does what lies ahead" {
+    provide { std.sys.Host } {
+        let (g, c) = (Guide.new("../data")?, cases()?)
+        assert g.patch == c.patch && g.areas.len() == c.areas && c.every.len() == c.areas
+        let codes = g.areas.keys()
+        for i in 0..codes.len() {
+            let p = Place.new(.None)
+            p.code = .Some(codes[i].clone())
+            std.test.assert_eq("area ${codes[i]}", sha(report(g, p), 8), c.every[i].clone())
+        }
+        for a in c.ahead {
+            let p = Place.new(.None)
+            p.code = .Some(a.code.clone())
+            p.seen = a.seen.clone()
+            std.test.assert_eq("ahead of ${a.code}", sha(report(g, p, 12)), a.sha.clone())
+        }
+        assert c.ahead.len() > 50
+    }
+}
+
+test "nothing of the quests is lost on the way" {
+    provide { std.sys.Host } {
+        let (g, c) = (Guide.new("../data")?, cases()?)
+        let out: Vec<str> = []
+        for id in g.quests.keys_view() {
+            let .Some(q) = g.quests.get_view(id) else { continue }
+            for s in q.states {
+                let lists: Vec<str> = [std.json.encode(s.areas), std.json.encode(s.need), std.json.encode(s.not), std.json.encode(s.item)]
+                out.push("[${std.json.encode(q.name)},${q.act},${s.order},${std.json.encode(s.text)},${std.json.encode(s.msg)},${std.json.encode(s.pin)},${std.text.join(lists, ",")}]")
+            }
+        }
+        assert out.len() == c.states.count && sha(std.text.join(out, "\n")) == c.states.sha
+    }
+}
+
+test "the log is followed as in Python: a line being written waits, and a new session begins again" {
+    provide { std.sys.Host } {
+        let (g, c) = (Guide.new("../data")?, cases()?)
+        for r in c.readings {
+            let folder = std.r#test.TempDir.new()?
+            defer std.r#test.TempDir.close_quiet(move folder)
+            let log = std.path.join_in(std.path.host_flavor(), folder.path(), "log.txt")
+            let p = Place { path: .Some(log.clone()), tail: r.tail }
+            let text = ""
+            for i in 0..r.steps.len() {
+                let s: view Step = r.steps[i]
+                if s.anew { text = "" }
+                text.push(s.text)
+                std.sys.write_text(log, text)?
+                let changed = p.read()
+                let slain = p.slain.items_view().to_vec()
+                slain.sort()
+                std.test.assert_eq("step $i of ${r.tail}: what it says", "$changed ${p.at} ${p.code ?? "-"} ${p.level} ${p.seed} ${p.scene ?? "-"} ${p.focus} ${std.text.join(slain, "|")} ${std.text.join(p.seen, "|")}",
+                    "${s.changed} ${s.at} ${s.code ?? "-"} ${s.level} ${s.seed} ${s.scene ?? "-"} ${s.focus} ${std.text.join(s.slain, "|")} ${std.text.join(s.seen, "|")}")
+                std.test.assert_eq("step $i of ${r.tail}: the report", sha(report(g, p)), s.says.clone())
+            }
+        }
+        let p = Place.new(.Some("no such file"))
+        assert !p.read() && p.code is .None
+    }
+}
+
+test "what the game's files must hold" {
+    provide { std.sys.Host } {
+        let g = Guide.new("../data")?
+        assert g.route("G1_1", "G2_town") == ["G1_1", "G1_town", "G2_1", "G2_town"]
+        assert g.route("HideoutDivine", "G1_1").is_empty() && g.route("G1_1", "nowhere").is_empty() && g.route("G1_1", "G1_1") == ["G1_1"]
+        let steps = g.ritual_steps()
+        assert steps.len() > 40 && steps[steps.len() - 1].text.contains("Quest Complete")
+        for i in 1..steps.len() { assert steps[i - 1].order >= steps[i].order }
+        let h = g.head_of_the_king()
+        assert h.name == "Head of the King" && h.says.contains("Aoife") && g.name(h.picked_up_in) == "Crux of Nothingness" && g.name(h.placed_in) == "Caer Tarth"
+        assert h.door == "Incomplete Effigy" && h.door_says == "Attach the Head of the King"
+        let got = g.find("head of the king")
+        assert got[0].kind == "Ritual item" && got[0].title == "Head of the King" && got[0].rank == 0
+        assert g.atlas_maps().len() > 200 && g.atlas.towers.len() == 8 && g.atlas.nodes.len() > 300
+    }
+}

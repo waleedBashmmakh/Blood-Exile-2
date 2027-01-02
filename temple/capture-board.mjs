@@ -1,4 +1,60 @@
+import { adj, direction, reachable } from './connections.mjs'
+
 const pitch = 6 / 7
+const entranceTile = 76
+
+function diamondFraction({ w, h, pixels }, cx, cy, dx, dy, inner, match) {
+  if (cx < dx || cy < dy || cx + dx >= w || cy + dy >= h) return
+  let hits = 0
+  let samples = 0
+  for (let y = Math.ceil(cy - dy); y <= cy + dy; y++) {
+    const v = Math.abs(y - cy) / dy
+    for (let x = Math.ceil(cx - dx); x <= cx + dx; x++) {
+      const d = v + Math.abs(x - cx) / dx
+      if (d < inner || d > 1) continue
+      const k = 4 * (y * w + x)
+      if (match(pixels[k], pixels[k + 1], pixels[k + 2])) hits++
+      samples++
+    }
+  }
+  return hits / samples
+}
+
+function selectedCard(image, { items, positions }) {
+  const gold = (r, g, b) => r > 135 && g > 90 && b < g * 0.8
+  const frames = positions.map(({ x, y, size }) =>
+    diamondFraction(image, x, y, size * 0.64, size * 0.55, 0.58, gold),
+  )
+  const [brightest, next = 0.075] = [...frames].sort((a, b) => b - a)
+  return brightest > Math.max(0.05, 1.6 * next) ? items[frames.indexOf(brightest)] : null
+}
+
+export function readRebuilt(image, geometry, board, hand) {
+  const card = board && hand && selectedCard(image, hand)
+  if (card?.id !== 'path') return {}
+  const { x, y, dx, dy } = geometry
+  const active = reachable(board)
+  const green = (r, g, b) => g > r + 6 && g > b + 7
+  const rebuilt = new Set()
+  const lit = []
+  for (let i = 0; i < 81; i++) {
+    if (board[i] !== null) continue
+    const cx = x + ((i % 9) - Math.floor(i / 9)) * dx
+    const cy = y + ((i % 9) + Math.floor(i / 9)) * dy
+    const color = diamondFraction(image, cx, cy, dx * 0.94, dy * 0.94, 0, green)
+    const facing = adj[i].filter((j) => card.mask & direction(i, j) && (board[j] === undefined || board[j]?.id === 'path'))
+    if (color > 0.06) lit.push(facing)
+    else if (color < 0.01) for (const j of facing) if (active.has(j)) rebuilt.add(j)
+  }
+  const sources = lit.map((facing) => facing.filter((j) => !rebuilt.has(j)))
+  const plausible = !rebuilt.has(entranceTile) && sources.every((left) => left.length)
+  if (!plausible || (lit.length < 3 && !sources.some((left) => left.includes(entranceTile)))) return {}
+  const facts = Object.fromEntries([...rebuilt].map((j) => [j, { converted: true }]))
+  for (const [j, ...others] of sources)
+    if (!others.length && j !== entranceTile && active.has(j)) facts[j] = { converted: false }
+  return facts
+}
+
 
 function diagonalEdges({ w, h, g }) {
   const span = w + Math.ceil(h / pitch)

@@ -480,7 +480,7 @@
 # keys | - | Keys and tips | What the overlay can do.
 - Ctrl+Alt+G | This cheat sheet, on the page for where you are.
 - Ctrl+Alt+F | The same, ready to type.
-- Alt+E or Ctrl+C on an item | What it costs: offers from the trade site, or the price and its chart for exchange items.
+- Ctrl+C on an item | What it costs: offers from the trade site, or the price and its chart for exchange items.
 - Ctrl+Alt+P | Your own list of prices, with a search over everything
 - Alt+C on an item | Crafting adviser: say what you want on it, and it shows the cheapest way. Again after every step. Only in hideouts, towns and other friendly places.
 - Ctrl+Alt+A | Show or hide the crafting adviser

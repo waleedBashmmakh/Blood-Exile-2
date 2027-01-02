@@ -1,0 +1,262 @@
+/// Direction from the game's own files: where you are, what the game says can be done there, how to walk
+/// anywhere else, and the Ritual chain with the Head of the King.
+///
+/// `guide.blood`    the areas, the objectives, the ways between areas and the Ritual chain
+/// `atlas.blood`    what the nodes, towers and maps of the Atlas carry
+/// `find.blood`     the search over all of it
+/// `place.blood`    where the player is, from the log the game writes
+/// `report.blood`   all of it in words, as `python guide.py` prints them
+/// `say/`           the program for the command line
+///
+/// Nothing here looks at the screen or into the game's memory. Everything but the place of the player is in
+/// data/direction.json.gz, which tools/update_guide.mjs makes from the game's own tables. The log writes no quest
+/// flags, so "what comes next" is a guess from where you went and whom you killed, and says so wherever it is used.
+namespace guide
+
+@derive(std.Json)
+pub struct Area {
+    pub n: str
+    pub act: i64
+    pub level: i64
+    pub town: bool
+    pub hideout: bool
+    pub map: bool
+    pub unique: bool
+    pub waypoint: bool
+    /// The areas it joins.
+    pub to: Vec<str>
+    pub boss: Vec<str>
+    pub about: str
+}
+
+/// One thing the game tells the player to do. `need` and `not`: the quest flags it waits for.
+@derive(std.Json)
+pub struct State {
+    pub order: i64
+    pub text: str
+    pub msg: str
+    pub pin: str
+    pub areas: Vec<str>
+    pub need: Vec<str>
+    pub not: Vec<str>
+    pub item: Vec<str>
+}
+
+@derive(std.Json)
+pub struct Quest { pub name: str, pub act: i64, pub states: Vec<State> }
+
+@derive(std.Json)
+pub struct Thing { pub name: str, pub says: str }
+
+@derive(std.Json)
+pub struct Ritual {
+    pub quest: str
+    pub items: Map<str, Thing>
+    pub words: Map<str, str>
+    pub crux: str
+    pub caer: str
+}
+
+@derive(std.Json)
+priv struct File { patch: str, made: str, areas: Map<str, Area>, quests: Map<str, Quest>, ritual: Ritual, atlas: Atlas }
+
+/// The areas and the objectives of the game, as tools/update_guide.mjs read them.
+pub struct Guide {
+    pub patch: str
+    pub made: str
+    pub areas: Map<str, Area>
+    pub quests: Map<str, Quest>
+    pub ritual: Ritual
+    pub atlas: Atlas
+    /// area -> the areas beside it, in the order of the alphabet; a way is walked both ways
+    pub links: Map<str, Vec<str>> = Map.new()
+    /// area -> (quest, which of its states) that can be done there
+    pub todo: Map<str, Vec<(str, u64)>> = Map.new()
+}
+
+const MOST: u64 = 64_000_000        // more than this never comes out of direction.json.gz
+
+/// `data`: the folder with direction.json.gz.
+pub fn Guide.new(data: str) -> Guide needs { std.sys.Fs } fails { std.sys.IoError, book.Unreadable } {
+    let path = std.path.join(data, "direction.json.gz")
+    let packed = std.sys.Fs.read(path)?
+    let raw = std.compress.gzip.decompress(packed, MOST) catch { e => { fail book.Unreadable { file: path, why: "$e" } } }
+    let f = std.json.decode_bytes<File>(raw) catch { e => { fail book.Unreadable { file: path, why: "$e" } } }
+    let File { patch, made, areas, quests, ritual, atlas } = move f
+    let g = Guide { patch, made, areas, quests, ritual, atlas }
+    let links: Map<str, Vec<str>> = Map.new()
+    for code in g.areas.keys_view() {
+        let .Some(a) = g.areas.get_view(code) else { continue }
+        for to in a.to {
+            join(mut links, code, to)
+            join(mut links, to, code)
+        }
+    }
+    let todo: Map<str, Vec<(str, u64)>> = Map.new()
+    for id in g.quests.keys_view() {
+        let .Some(q) = g.quests.get_view(id) else { continue }
+        for i in 0..q.states.len() {
+            for code in q.states[i].areas {
+                let list = todo.remove(code) ?? []
+                list.push((id.clone(), i))
+                todo.insert(code.clone(), move list)
+            }
+        }
+    }
+    g.links = move links
+    g.todo = move todo
+    g
+}
+
+priv fn join(mut links: Map<str, Vec<str>>, from: str, to: str) {
+    let list = links.remove(from) ?? []
+    if !list.contains(to) {
+        list.push("$to")
+        list.sort()
+    }
+    links.insert("$from", move list)
+}
+
+pub fn Guide.name(g: Guide, code: str) -> str { if g.areas.get_view(code) is .Some(a) { a.n.clone() } else { "$code" } }
+
+/// Their names, with a comma between them.
+pub fn Guide.names(g: Guide, codes: [str]) -> str { std.text.join([g.name(c) for c in codes], ", ") }
+
+/// The areas one can walk to from here at once.
+pub fn Guide.ways(g: Guide, code: str) -> Vec<str> { g.links.get_cloned(code) ?? [] }
+
+/// The areas to walk through from start to goal, both included; [] when there is no way.
+pub fn Guide.route(g: Guide, start: str, goal: str) -> Vec<str> {
+    if !g.areas.contains(start) || !g.areas.contains(goal) { return [] }
+    let came: Map<str, str> = Map.new()             // area -> the one before it; the start: itself
+    came.insert(start.clone(), start.clone())
+    let line: Vec<str> = [start.clone()]
+    let next: u64 = 0
+    while next < line.len() {
+        let at = line[next].clone()
+        next += 1
+        if at == goal {
+            let path: Vec<str> = [at.clone()]
+            while at != start {
+                at = came.get_cloned(at) ?? start.clone()
+                path.push(at.clone())
+            }
+            path.reverse()
+            return path
+        }
+        for to in g.ways(at) {
+            if !came.contains(to) {
+                came.insert(to.clone(), at.clone())
+                line.push(to.clone())
+            }
+        }
+    }
+    []
+}
+
+/// How many areas lie between start and each area that can be walked to from it.
+pub fn Guide.steps(g: Guide, start: str) -> Map<str, u64> {
+    let far: Map<str, u64> = Map.new()
+    far.insert(start.clone(), 0)
+    let line: Vec<str> = [start.clone()]
+    let next: u64 = 0
+    while next < line.len() {
+        let at = line[next].clone()
+        next += 1
+        let n = (far.get_cloned(at) ?? 0) + 1
+        for to in g.ways(at) {
+            if !far.contains(to) {
+                far.insert(to.clone(), n)
+                line.push(to.clone())
+            }
+        }
+    }
+    far
+}
+
+/// Something to do, and the name of its quest.
+pub struct Objective { pub quest: str, pub state: State }
+
+/// What the game's files say can be done in an area, in its own words.
+pub fn Guide.objectives(g: Guide, code: str) -> Vec<Objective> {
+    let out: Vec<Objective> = []
+    let said: Set<str> = Set.new()
+    for (id, i) in g.todo.get_cloned(code) ?? [] {
+        let .Some(q) = g.quests.get_view(id) else { continue }
+        // one piece of advice can wait on several flags
+        if said.insert("$id\n${q.states[i].text}") { out.push(Objective { quest: q.name.clone(), state: q.states[i].clone() }) }
+    }
+    out
+}
+
+/// Something to do in a place the player never entered, `steps` areas away.
+pub struct Ahead { pub steps: u64, pub quest: str, pub area: str, pub text: str, pub msg: str, priv order: i64 }
+
+/// Objectives in places the player never entered, the nearest first; only where there is a way on foot.
+///
+/// A guess, not a reading: the log writes where you went and whom you killed, but no quest flags.
+pub fn Guide.ahead(g: Guide, code: str, seen: Vec<str>, most: u64 = 8) -> Vec<Ahead> {
+    let far = g.steps(code)
+    let out: Vec<Ahead> = []
+    for other in far.keys_view() {
+        if other == code || seen.contains(other) { continue }
+        for o in g.objectives(other) {
+            out.push(Ahead { steps: far.get_cloned(other) ?? 0, quest: o.quest.clone(), area: other.clone(), text: o.state.text.clone(), msg: o.state.msg.clone(), order: o.state.order })
+        }
+    }
+    out.sort_by { a, b =>
+        let first = a.steps.cmp(b.steps)
+        if first != .Equal { return first }
+        let second = a.quest.cmp(b.quest)
+        if second != .Equal { return second }
+        let third = a.area.cmp(b.area)
+        if third != .Equal { return third }
+        b.order.cmp(a.order)
+    }
+    out.truncate(std.num.min(most, out.len()))
+    out
+}
+
+/// The chain of the Ritual pinnacle quest, the first step first.
+pub fn Guide.ritual_steps(g: Guide) -> Vec<State> { if g.quests.get_view(g.ritual.quest) is .Some(q) { q.states.clone() } else { [] } }
+
+/// What the game says about the Head of the King: what it is, where it is picked up, where it goes.
+pub struct Head {
+    pub name: str = ""
+    pub says: str = ""
+    pub picked_up: str = ""
+    pub picked_up_in: str
+    pub placed: str = ""
+    pub placed_in: str
+    pub door: str
+    pub door_says: str
+    pub door_wants: str
+}
+
+pub fn Guide.word(g: Guide, name: str) -> str { g.ritual.words.get_cloned(name) ?? "" }
+
+pub fn Guide.head_of_the_king(g: Guide) -> Head {
+    let h = Head {
+        picked_up_in: g.ritual.crux.clone(), placed_in: g.ritual.caer.clone(),
+        door: g.word("EndGamePinnacleBossRitualDoorTitle"), door_says: g.word("EndGamePinnacleBossRitualDoorDescription"),
+        door_wants: g.word("EndGamePinnacleBossRitualErrorMissingKey"),
+    }
+    for id in g.ritual.items.keys_view() {
+        if id.ends_with("RitualPinnacleKey") && g.ritual.items.get_view(id) is .Some(key) {
+            h.name = key.name.clone()
+            h.says = key.says.clone()
+            break
+        }
+    }
+    let (picked, placed) = (false, false)
+    for s in g.ritual_steps() {
+        if !picked && s.msg == "Pick up the Head of the King" {
+            picked = true
+            h.picked_up = s.text.clone()
+        } else if !placed && s.msg.contains("Head of the King") {
+            placed = true
+            h.placed = s.text.clone()
+        }
+    }
+    h
+}

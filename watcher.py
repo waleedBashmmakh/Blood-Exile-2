@@ -17,6 +17,24 @@ def luma(a):
     return a.astype(np.float32) @ np.array([0.3, 0.6, 0.1], np.float32)
 
 
+_looks = {}
+
+
+def once(x, y, w, h):
+    """A part of the screen, looked at once for all that want it in the same moment: each look waits for the next picture
+    of the screen and costs the game time as well, however small it is."""
+    now = time.monotonic()
+    for (a, b, wide, tall), (when, picture) in list(_looks.items()):
+        if now - when > .1:
+            del _looks[a, b, wide, tall]
+        elif a <= x and b <= y and x + w <= a + wide and y + h <= b + tall:
+            return picture[y - b:y - b + h, x - a:x - a + w]
+    picture = screen.grab(x, y, w, h)
+    if picture is not None:
+        _looks[x, y, w, h] = now, picture
+    return picture
+
+
 class StashReader:
     """Keeps what was read from the open tab between looks."""
 
@@ -259,11 +277,12 @@ class Watcher(QThread):
             beacons, soon = self.beacons, False
             if beacons:
                 soon = beacons.busy(time.monotonic())       # a crystal may be taken any moment: no time for anything slow
-            if state is not None or is_open or not self.want_map:
+            hides = is_open or state is None and self._panel(rect, s)
+            # a picture of the whole game costs the game time as well: only while a panel that can be the map fills the screen
+            if not hides or is_open or not self.want_map:
                 sight = self._map_gone(sight)
             elif not soon:
                 self._look_for_map(sight, rect)
-            hides = is_open or state is None and self._panel(rect, s)
             if hides != covered:
                 covered = hides
                 self.panel.emit(hides)
@@ -287,7 +306,7 @@ class Watcher(QThread):
     def _panel(rect, s):
         gx, gy, gw, _ = rect
         x, y, w, h = crystals.panel_box(gw, s)
-        a = screen.grab(gx + x, gy + y, w, h)
+        a = once(gx + x, gy + y, w, h)
         return a is not None and crystals.panel_open(luma(a), s)
 
     def _read_vault(self, rgb):
@@ -322,5 +341,8 @@ class Watcher(QThread):
     def _title(where, text, rect, s, needed):
         gx, gy, gw, gh = rect
         x, y, w, h = reader.title_box(where, gw, s)
-        a = screen.grab(gx + x, gy + y, w, h)
+        if where != "stash":                    # it lies in the place where _panel looks next
+            a, b, wide, tall = crystals.panel_box(gw, s)
+            once(gx + a, gy + b, wide, tall)
+        a = once(gx + x, gy + y, w, h)
         return a is not None and reader.title_score(luma(a), text, s) >= needed

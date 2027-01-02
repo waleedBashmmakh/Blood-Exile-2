@@ -86,6 +86,21 @@ test "the sentences of the site are found under the same names" {
     }
 }
 
+test "attack speed of gloves is not that of a weapon" {
+    provide { std.sys.Host } {
+        let facts = items.load_facts("../data")?
+        let asker = Asker.new(facts)
+        for (cls, base, want) in [("Gloves", "Massive Mitts", "explicit.stat_681332047"), ("Quivers", "Visceral Quiver", "explicit.stat_681332047"), ("Bows", "Gemini Bow", "explicit.stat_210067635")] {
+            let said = "Item Class: $cls\nRarity: Rare\nDoom Loop\n$base\n--------\nItem Level: 80\n--------\n12% increased Attack Speed\n"
+            let it = items.parse(said, facts) ?? fail NotFound {}
+            let c = asker.check(it, said, exchange_names) ?? fail NotFound {}
+            let found = ""
+            for f in c.filters { if f.label == "12% increased Attack Speed" { found = f.ids[0].clone() } }
+            std.r#test.assert_eq_str("attack speed of $cls", found, want)
+        }
+    }
+}
+
 test "every kind of item has a name at the site" {
     provide { std.sys.Host } {
         let facts = items.load_facts("../data")?

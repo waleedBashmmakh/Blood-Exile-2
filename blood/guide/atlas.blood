@@ -1,0 +1,151 @@
+/// The Atlas: what each node carries, which tower reveals it, and every map.
+///
+/// The tables say what a node carries and which tower reveals it; they do not say where a node lies on the
+/// screen, so this finds things in the Atlas and not on the picture of it.
+namespace guide
+
+@derive(std.Json)
+pub struct Goal { pub text: str, pub done: str }
+@derive(std.Json)
+pub struct Biome { pub name: str, pub area: str, pub boss: str }
+@derive(std.Json)
+pub struct Node { pub maps: Vec<str>, pub objective: str, pub biomes: Vec<str> }
+@derive(std.Json)
+pub struct Tower { pub reveal: str, pub nodes: Vec<u64>, pub tower: Vec<u64>, pub fortress: Vec<u64> }
+@derive(std.Json)
+pub struct Reveal { pub id: str, pub areas: Vec<str> }
+@derive(std.Json)
+pub struct MapFacts { pub flavour: str, pub content: Vec<str> }
+@derive(std.Json)
+pub struct Location { pub biomes: Vec<str>, pub next: Vec<str> }
+@derive(std.Json)
+pub struct Content { pub name: str, pub text: str }
+
+@derive(std.Json)
+pub struct Atlas {
+    pub objectives: Map<str, Goal>
+    pub biomes: Map<str, Biome>
+    /// by their numbers
+    pub nodes: Map<str, Node>
+    pub towers: Vec<Tower>
+    pub reveals: Vec<Reveal>
+    pub maps: Map<str, MapFacts>
+    pub locations: Map<str, Location>
+    pub content: Map<str, Content>
+}
+
+/// The tower that reveals a node of the Atlas, or None.
+pub fn Guide.atlas_tower(g: Guide, node: u64) -> Option<view Tower> {
+    for i in 0..g.atlas.towers.len() { if g.atlas.towers[i].nodes.contains(node) { return .Some(g.atlas.towers[i]) } }
+    .None
+}
+
+/// A node of the Atlas: its fixed maps, its objective, its biomes and the tower over it.
+@derive(Eq)
+pub struct NodeFacts {
+    pub node: u64
+    pub maps: Vec<str>
+    pub objective: str
+    pub objective_text: str
+    pub biomes: Vec<str>
+    pub tower: str
+    pub flavour: str
+    pub content: Vec<str>
+}
+
+pub fn Guide.atlas_node(g: Guide, node: str) -> Option<NodeFacts> {
+    let .Some(n) = g.atlas.nodes.get_view(node) else { return .None }
+    let number = std.num.parse_u64(node) catch { _ => { return .None } }
+    let flavours: Vec<str> = []
+    let content: Vec<str> = []
+    for c in n.maps {
+        if g.atlas.maps.get_view(c) is .Some(m) {
+            flavours.push(m.flavour.clone())
+            for x in m.content { if !content.contains(x) { content.push(x.clone()) } }
+        } else { flavours.push("") }
+    }
+    content.sort()
+    .Some(NodeFacts {
+        node: number, maps: [g.name(c) for c in n.maps], objective: n.objective.clone(),
+        objective_text: if g.atlas.objectives.get_view(n.objective) is .Some(o) { o.text.clone() } else { "" },
+        biomes: once(n.biomes),                     // two rows can share a name
+        tower: if g.atlas_tower(number) is .Some(t) { t.reveal.clone() } else { "" },
+        flavour: items.re.strip(std.text.join(flavours, " ")).to_owned(), content,
+    })
+}
+
+/// Nodes of the Atlas that hold a word: an objective, a biome, a map name, its flavour or its content.
+pub fn Guide.atlas_find(g: Guide, word: str) -> Vec<NodeFacts> {
+    let w = items.re.lower(word)
+    let out: Vec<NodeFacts> = []
+    for node in g.atlas.nodes.keys_view() {
+        let .Some(got) = g.atlas_node(node) else { continue }
+        let hay: Vec<str> = [got.objective.clone(), got.objective_text.clone()]
+        for list in [got.biomes.view_of(), got.maps.view_of()] { for x in list { hay.push(x.clone()) } }
+        hay.push(got.flavour.clone())
+        for x in got.content { hay.push(x.clone()) }
+        if items.re.lower(std.text.join(hay, " ")).contains(w) { out.push(move got) }
+    }
+    out.sort_by { a, b =>
+        let first = first_map(a).cmp(first_map(b))
+        if first != .Equal { first } else { a.node.cmp(b.node) }
+    }
+    out
+}
+
+priv fn first_map(n: NodeFacts) -> str { if n.maps.is_empty() { "~" } else { n.maps[0].clone() } }
+
+/// What the Atlas knows about one map: flavour, content, the biomes it lies in and those next to it, and the
+/// objective and tower of the node that carries it. None of it depends on where the player is.
+pub struct MapCard {
+    pub code: str
+    pub name: str
+    pub flavour: str
+    pub content: Vec<str>
+    pub biomes: Vec<str>
+    pub next: Vec<str>
+    pub objective: str
+    pub tower: str
+}
+
+pub fn Guide.atlas_map(g: Guide, code: str) -> Option<MapCard> {
+    let .Some(m) = g.atlas.maps.get_view(code) else { return .None }
+    let out = MapCard { code: code.clone(), name: g.name(code), flavour: m.flavour.clone(), content: m.content.clone(), biomes: [], next: [], objective: "", tower: "" }
+    if g.atlas.locations.get_view(code) is .Some(at) {
+        out.biomes = once(at.biomes)
+        out.next = once(at.next)
+    }
+    let asked = false
+    for id in g.atlas.nodes.keys_view() {
+        if g.atlas.nodes.get_view(id) is .Some(n) && n.maps.contains(code) && g.atlas_node(id) is .Some(got) {
+            if !asked && !got.objective.is_empty() {
+                asked = true
+                out.objective = got.objective_text.clone()
+            }
+            if out.tower.is_empty() { out.tower = got.tower.clone() }
+        }
+    }
+    .Some(move out)
+}
+
+/// Every map of the Atlas, or those that hold a word: its name, flavour, content, biome or objective.
+pub fn Guide.atlas_maps(g: Guide, word: str = "") -> Vec<MapCard> {
+    let w = items.re.lower(word)
+    let out: Vec<MapCard> = []
+    for code in g.atlas.maps.keys_view() {
+        let .Some(got) = g.atlas_map(code) else { continue }
+        let hay: Vec<str> = [got.name.clone(), got.flavour.clone()]
+        for list in [got.content.view_of(), got.biomes.view_of(), got.next.view_of()] { for x in list { hay.push(x.clone()) } }
+        hay.push(got.objective.clone())
+        if w.is_empty() || items.re.lower(std.text.join(hay, " ")).contains(w) { out.push(move got) }
+    }
+    out.sort_by { a, b => a.name.cmp(b.name) }
+    out
+}
+
+/// Each of them once, in their order.
+priv fn once(list: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in list { if !out.contains(x) { out.push(x.clone()) } }
+    out
+}

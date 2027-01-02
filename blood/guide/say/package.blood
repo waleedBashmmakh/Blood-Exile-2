@@ -1,0 +1,9 @@
+/// The command line of `guide`. A package of its own, because a library's folder can't hold programs.
+Package {
+    name: "guide.say"
+    entry: "guide.say.main"
+    deps: [
+        Dep { name: "guide", allow_ffi: true }
+        Dep { name: "book", allow_ffi: true }
+    ]
+}

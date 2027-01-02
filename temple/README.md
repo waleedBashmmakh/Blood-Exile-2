@@ -18,6 +18,13 @@
 
 [![A solved turn with four numbered placements, a B7 upgrade, C8 protection and the resulting temple bonuses](docs/images/turn.jpg)](https://honorcodes.github.io/a-temple-solver/)
 
+> **This copy** is part of the Blood Exile 2 overlay. It is commit `2e22ff1` with these changes, so that it only proposes steps the game accepts. Most of them follow the later versions of the original.
+>
+> - `connections.mjs`, `engine.mjs`: a Synthflesh Lab only links to a Garrison that is still tier I. Away from a Path, a room only fits beside a room when one of the two gains from it, and each room gives that once (an Alchemy Lab twice). No Path or Generator beside a Path that a run has rebuilt.
+> - `capture-board.mjs`, `capture-worker.mjs`, `capture-state.mjs`, `state.mjs`: a screenshot with a Path card held shows which Paths were rebuilt, by the tiles the game lights up.
+> - `snake.mjs`, `layouts.mjs`: the older rule about chains that turn a corner is gone.
+> - `rooms.mjs`: the wording of one hint.
+
 ## Pick a strategy
 
 | Strategy | What the solver aims for |

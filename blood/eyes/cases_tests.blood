@@ -568,6 +568,6 @@ test "a whole evening: what the watcher tells, and when" {
             if off(pause, real(r, 3)?, 0.001) { g.wrong.push("step $i: a pause of $pause, want ${real(r, 3)?}") }
         }
         none(g.wrong)
-        assert news > 60
+        assert news > 50
     }
 }

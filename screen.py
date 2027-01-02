@@ -1,7 +1,7 @@
 """The only contact with Windows: find the game window and copy its picture from the screen.
 
 No handle to the game process is opened, no memory is read and nothing is injected. One thing is ever sent, and only
-when the player presses Alt+E: the game's own Ctrl+C, so that it copies the item under the mouse.
+when the player presses Alt+C or clicks on an item the adviser works on: the game's own Ctrl+C, so that it copies the item under the mouse.
 """
 import ctypes
 import time

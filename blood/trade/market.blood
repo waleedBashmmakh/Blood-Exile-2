@@ -412,7 +412,8 @@ priv fn sums_of(item: items.Item) -> Sums {
 }
 
 priv fn filters_of(a: Asker, item: items.Item, text: str) -> Vec<Filter> {
-    let local = category(item.cls).starts_with("weapon.") || category(item.cls).starts_with("armour.")
+    let armour = category(item.cls).starts_with("armour.")
+    let local = armour || category(item.cls).starts_with("weapon.")
     let out: Vec<Filter> = []
     let sums = sums_of(item)
     let (life, elemental, chaos) = (
@@ -428,7 +429,9 @@ priv fn filters_of(a: Asker, item: items.Item, text: str) -> Vec<Filter> {
             let k = items.key(line)
             if life && k == "# to maximum life" { continue }
             if !resisted(k).is_empty() && (if k.contains("chaos") { chaos } else { elemental }) { continue }
-            let ids = find_ids(a, line, local)
+            // on armour these two count for the whole character, not for the piece
+            let whole = armour && (k == "#% increased attack speed" || k == "# to accuracy rating")
+            let ids = find_ids(a, line, local && !whole)
             if ids.is_empty() { continue }
             // the best few count; the others are there to be switched on
             let on: u64 = 0

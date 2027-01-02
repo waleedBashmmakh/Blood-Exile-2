@@ -9,6 +9,7 @@ import itertools
 import json
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 import zipfile
@@ -569,6 +570,46 @@ class Crystals(unittest.TestCase):
                 w._watch()
             self.assertEqual(news, [(32, 60, False)])
             self.assertEqual(bool(given), planner)
+
+
+class QuietWatcher(unittest.TestCase):
+    """Every look at the screen costs the game some time, a large one most."""
+
+    def looks(self, panel):
+        w, asked, maps, turns = watcher.Watcher(), [], [], itertools.count()
+        w.campaign.connect(maps.append)
+
+        def rest(_):
+            w.running = next(turns) < 12
+        still = np.zeros((1440, 2560, 3), np.uint8)
+        with mock.patch.object(screen, "game_rect", lambda: (0, 0, 2560, 1440)), mock.patch.object(screen, "grab", lambda x, y, w, h: asked.append((w, h)) or still[y:y + h, x:x + w]), \
+                mock.patch.object(watcher.Watcher, "_title", staticmethod(lambda *_: False)), mock.patch.object(watcher.Watcher, "_panel", staticmethod(lambda *_: panel)), \
+                mock.patch.object(watcher.MapSight, "look", lambda *_: "read"), mock.patch.object(watcher.mapreader, "find", lambda *_: {"act": 1}), mock.patch.object(watcher.time, "sleep", rest):
+            w._watch()
+        return asked, maps
+
+    def test_one_look_for_all_in_the_same_moment(self):
+        """Both titles of the stash stand at the same place, and that of the temple where the plaque of a panel is."""
+        watcher._looks.clear()
+        asked = []
+        picture = np.random.default_rng(2).integers(0, 255, (1440, 2560, 3), np.uint8)
+        with mock.patch.object(screen, "grab", lambda x, y, w, h: asked.append((x, y, w, h)) or picture[y:y + h, x:x + w]), mock.patch.object(reader, "title_score", lambda g, *_: g.mean()), \
+                mock.patch.object(crystals, "panel_open", lambda g, s: g.mean()):
+            look = lambda: [watcher.Watcher._title(*t, (0, 0, 2560, 1440), .9, .1) for t in (("stash", "Stash"), ("stash", "Guild Stash"), ("temple", "Temple Console"))] + [watcher.Watcher._panel((0, 0, 2560, 1440), .9)]
+            look()
+            self.assertEqual(len(asked), 2)
+            x, y, w, h = reader.title_box("temple", 2560, .9)
+            self.assertTrue((watcher.once(x, y, w, h) == picture[y:y + h, x:x + w]).all())
+            time.sleep(.12)
+            look()                                              # a moment later the screen is another
+            self.assertEqual(len(asked), 4)
+        watcher._looks.clear()
+
+    def test_the_whole_game_is_looked_at_only_under_a_panel(self):
+        self.assertEqual(self.looks(False), ([], []))           # fighting, or sorting the bag
+        asked, maps = self.looks(True)
+        self.assertIn((2560, 1440), asked)
+        self.assertEqual(maps[0], {"act": 1})
 
 
 class VaalBeacon(unittest.TestCase):

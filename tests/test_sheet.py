@@ -809,7 +809,7 @@ class TheApp(unittest.TestCase):
                 self.assertEqual(v.isVisible(), not covered)
             for bag in (True, False):                                   # the bag lies over the place as well
                 with mock.patch.object(self.overlay.spot, "bag_open", lambda *_: bag):
-                    self.app.mind_alt_e()
+                    self.app.mind_bag()
                 self.assertEqual(v.isVisible(), not bag)
             self.app.toggle_crystals()
             self.assertFalse(v.isVisible())

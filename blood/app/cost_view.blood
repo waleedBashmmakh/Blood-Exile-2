@@ -42,7 +42,7 @@ pub fn draw(c: Cost, shop: app.shop.Shop, pics: app.icons.Shown, mut v: ui.View<
         v.col("body", ui.Box { h: .Fill, pad: ui.Insets.xy(PAD, 10.0), gap: 8.0 }) { mut v =>
             if c.list { list(c, shop, pics, mut v, mut tip) }
             else if c.check is .Some(k) { if k.kind == "exchange" { exchange(c, k, shop, pics, mut v, mut tip) } else { gear(c, k, shop, pics, mut v, mut tip) } }
-            else { app.look.say_wide(mut v, "none", "Point at an item in the game and press Alt+E", 15.0, app.look.soft(), false, .Center) }
+            else { app.look.say_wide(mut v, "none", "Point at an item in the game and press Ctrl+C", 15.0, app.look.soft(), false, .Center) }
         }
         app.look.rule(mut v, "over")
         let words = if tip.is_empty() { "It stays open until you close it with ✕ or Ctrl+Alt+P." } else { tip }
@@ -386,7 +386,7 @@ priv fn list(c: Cost, shop: app.shop.Shop, pics: app.icons.Shown, mut v: ui.View
     v.on_input_masked(ui.InputMask.of(.Focus)) { move _ev => .Send(say(.Type)) }
     let all = entries(c, shop)
     if all.is_empty() {
-        app.look.say_wide(mut v, "none", if c.find.trim().is_empty() { "Items you look up with Alt+E appear here. Star the ones you want to keep, or search above." } else { "Nothing is called that." }, 14.5, app.look.dim())
+        app.look.say_wide(mut v, "none", if c.find.trim().is_empty() { "Items you look up with Ctrl+C appear here. Star the ones you want to keep, or search above." } else { "Nothing is called that." }, 14.5, app.look.dim())
         return
     }
     v.scroll("rows", ui.Box { h: .Fill, gap: 3.0 }) { mut v =>

@@ -11,7 +11,6 @@ const FRESH: f64 = 600.0
 /// The numbers of the menu.
 const MENU_ADVISER: u32 = 1
 const MENU_PRICES: u32 = 2
-const MENU_ALT_E: u32 = 3
 const MENU_COPIED: u32 = 4
 const MENU_UNIT: u32 = 10            // and the two after it
 const MENU_FRAME: u32 = 5
@@ -190,10 +189,9 @@ linear struct Kit {
     zone: i64
     place: book.Place
     folder: str
-    /// (when, what) was copied last; when Alt+E and Alt+C were pressed. In milliseconds.
-    copied: (u64, str)
-    priced: u64
+    /// when Alt+C was pressed; when the keys of another price app were last seen held: what it copies is not ours. In milliseconds.
     crafted: u64
+    others: u64
     /// when the keys for copying are due, 0: they are not
     press: u64
     /// questions that wait for more clicks: (when it is time, which)
@@ -468,7 +466,7 @@ priv fn take_item(mut a: App, mut k: Kit, it: items.Item) needs { win.Windows, s
     ask_way(mut a, k)
 }
 
-/// Something was copied while the game is in front: with Ctrl+C or Alt+E for its price, with Alt+C or Ctrl+Alt+C, which
+/// Something was copied while the game is in front: with Ctrl+C for its price, with Alt+C or Ctrl+Alt+C, which
 /// names every modifier, for the crafting adviser.
 priv fn copied(mut a: App, mut k: Kit, desk: win.Desk) needs { win.Windows, std.sys.Env, std.sys.Fs, std.sys.Clock } {
     if ms() < k.picture && a.bench.open && win.has_clipboard_picture() {
@@ -494,20 +492,19 @@ priv fn copy_item(mut k: Kit) needs { win.Windows } {
     if win.to_game() { k.press = ms() + 120 } else { let _ = win.copy_item() }
 }
 
+/// Whether the keys are down that other price apps listen to (E with Ctrl or Alt). None of them is ours.
+priv fn others_ask() -> bool needs { win.Windows } { win.held([0x12, 0x45]) || win.held([0x11, 0x45]) }
+
 priv fn taken(mut a: App, mut k: Kit, text: str, desk: win.Desk) needs { win.Windows, std.sys.Env, std.sys.Fs, std.sys.Clock } {
     let now = ms()
     let on = a.set.prices                                   // off: another app does it, and may copy with Ctrl+Alt+C itself; only our own Alt+C counts
-    let cost = on && (k.priced > 0 && now - k.priced < 1200 || a.set.alt_e && (win.held([0x12, 0x45]) || win.held([0x11, 0x45])))        // Ctrl+E is PoE Overlay II's key for the same question
-    let advice = !cost && (k.crafted > 0 && now - k.crafted < 1200 || on && win.held([0x11, 0x12]))
+    let ours = k.crafted > 0 && now - k.crafted < 1200
+    if !ours && (k.others > 0 && now - k.others < 700 || others_ask()) { return }      // another price app copied it, for its own window
+    let advice = ours || on && win.held([0x11, 0x12])
     let may = may_craft(a.code, k.friendly, k.areas)
-    if !(cost || advice && may || on && a.set.ask_prices) { return }
-    if cost && text == k.copied.1 && now - k.copied.0 < 1500 && a.cost.open {
-        k.copied.0 = now
-        return                                              // both programs copied it
-    }
+    if !(advice && may || on && a.set.ask_prices) { return }
     let .Some(it) = items.parse(text, k.facts) else { return }
-    k.copied = (now, text.clone())
-    if !cost && may && (advice || text.contains("\n{ ")) {
+    if may && (advice || text.contains("\n{ ")) {
         take_item(mut a, mut k, it)
         return
     }
@@ -515,14 +512,9 @@ priv fn taken(mut a: App, mut k: Kit, text: str, desk: win.Desk) needs { win.Win
 }
 
 priv fn hit(mut a: App, mut k: Kit, what: str, mut desk: win.Desk) needs { win.Windows, std.sys.Env, std.sys.Fs, std.sys.Clock } {
-    if !a.set.prices && (what == "ask" || what == "prices") { return }
+    if !a.set.prices && what == "prices" { return }
     match what {
-        "ask" => {
-            k.priced = ms()
-            copy_item(mut k)
-        }
         "craft" => {
-            k.priced = 0
             k.crafted = ms()
             copy_item(mut k)
         }
@@ -582,7 +574,6 @@ priv fn menu(a: App, mut desk: win.Desk) {
     m.tick(MENU_USE_PRICES, "Show item prices (turn it off if you use another price app)", a.set.prices)
     if a.set.prices {
         m.add(MENU_PRICES, "Prices and my items\tCtrl+Alt+P")
-        m.tick(MENU_ALT_E, "Price of the item under the mouse\tAlt+E", a.set.alt_e)
         m.tick(MENU_COPIED, "Prices of what I copy with Ctrl+C", a.set.ask_prices)
     }
     m.line()
@@ -611,7 +602,6 @@ priv fn picked(mut a: App, mut k: Kit, id: u32, mut desk: win.Desk) needs { win.
     match id {
         1 => hit(mut a, mut k, "adviser", mut desk)
         2 => hit(mut a, mut k, "prices", mut desk)
-        3 => { a.set.alt_e = !a.set.alt_e; a.set.save() }
         4 => { a.set.ask_prices = !a.set.ask_prices; a.set.save() }
         10 | 11 | 12 => set_unit(mut a, trade.UNITS[(id - MENU_UNIT).to_u64()])
         5 => { a.set.craft_frame = !a.set.craft_frame; a.set.save() }
@@ -887,7 +877,7 @@ pub fn run(data: str, move trial: Option<Trial>) needs { std.sys.Env, std.sys.Fs
     let home = "$data/.."                              // where the solver's page is
     let k = Kit {
         facts, asker, friendly: sheet.facts.friendly.clone(), areas, icons: app.icons.Icons.open(data), asks: asks.sink(), craft: questions.sink(), look: orders.sink(), planner: app.planner.Planner.new(home, folder, true), tasks: [], beacons: false, layouts, tracker, table, bonuses, about, history: book.History.new(), keeper: app.hud.Keeper.new(), screen: win.Screen.open(set.share), zone: app.tracker.zone(today()), place: book.Place.new(), folder: folder.clone()
-        copied: (0, ""), priced: 0, crafted: 0, press: 0, soon: .None, hush: 0, picture: 0, fetching: false, offered: Set.new()
+        crafted: 0, others: 0, press: 0, soon: .None, hush: 0, picture: 0, fetching: false, offered: Set.new()
     }
     let shop = app.shop.Shop { shelf: trade.Shelf.new("$folder/items.json"), book: trade.load("$folder/prices.json", set.league), unit: set.unit.clone(), now: today() }
     let a = App.new(move shop, move set, move sheet)
@@ -949,7 +939,6 @@ pub fn run(data: str, move trial: Option<Trial>) needs { std.sys.Env, std.sys.Fs
             if known { ask_book(a, mut k) }
         }
         let may = may_craft(a.code, k.friendly, k.areas)
-        desk.keys.ask(ours && a.set.alt_e && (may || a.hud.bag))
         let here = a.hud.minds_beacons(may, a.code)
         if here != k.beacons {
             k.beacons = here
@@ -1034,7 +1023,6 @@ pub fn run(data: str, move trial: Option<Trial>) needs { std.sys.Env, std.sys.Fs
         if trial is .Some(t) {
             if t.until == 0 {
                 a.rect = .Some(win.Rect { x: 0, y: 0, w: 2560, h: 1440 })
-                k.priced = if t.wish.is_none() { ms() } else { 0 }
                 k.crafted = if t.wish.is_none() { 0 } else { ms() }
                 taken(mut a, mut k, t.text, desk)
                 if t.picture is .Some(p) { let _ = k.craft.send(.Picture { p: p.clone() }) }
@@ -1059,12 +1047,7 @@ pub fn run(data: str, move trial: Option<Trial>) needs { std.sys.Env, std.sys.Fs
             let w = a.cost.on(.Soon { turn: s.1 })
             do_cost(mut a, mut k, move w, desk)
         }
-        if k.priced > 0 && ms() - k.priced > 600 && ms() - k.priced < 1200 && k.copied.0 < k.priced {     // no item came: it says so, and never goes by itself
-            if a.cost.open { a.cost.say = "No item under the mouse. Point at one and press Alt+E again." }
-            k.hush = ms() + 6000
-            k.priced = 0
-            news = true
-        }
+        if known && others_ask() { k.others = ms() }
         if k.hush > 0 && ms() > k.hush {
             k.hush = 0
             a.cost.say = ""

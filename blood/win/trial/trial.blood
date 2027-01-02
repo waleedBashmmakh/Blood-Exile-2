@@ -3,7 +3,7 @@
 ///     blood build win.trial.main -o trial.exe
 ///     trial.exe screen [picture.ppm]    copies the main screen, says how long it takes, and saves it if you name a file
 ///     trial.exe game                    needs the game in front within 10 seconds: its place, its own picture, its text
-///     trial.exe keys                    25 seconds: every shortcut you press while the game is in front, Alt+E copies the item
+///     trial.exe keys                    25 seconds: every shortcut you press while the game is in front, Alt+C copies the item
 ///     trial.exe clipboard               25 seconds: says what you copy (its length, not what it is); then puts a text there and the old one back
 ///     trial.exe tray                    40 seconds: icon, message, menu with a right click, and the same menu beside the mouse
 ///     trial.exe page                    opens poe.ninja in the browser, then Windows' cutting tool
@@ -49,7 +49,6 @@ fn watch(mut d: win.Desk, seconds: u64, keys: bool, each: |mut win.Desk, win.Eve
         if keys {
             let front = win.game_rect().is_some()
             d.keys.claim(front)
-            d.keys.ask(front)
             d.keys.craft(front)
         }
         d.wait_alone(200)
@@ -118,7 +117,7 @@ fn game() needs { win.Windows, std.sys.Host } fails { std.sys.IoError, win.Faile
 }
 
 fn keys() needs { win.Windows, std.sys.Host } fails { std.sys.IoError, win.Failed } {
-    say("press Ctrl+Alt+U H T S M R G F A P, F5, Alt+E and Alt+C in the game, and then the same elsewhere: there they must not be taken")?
+    say("press Ctrl+Alt+U H T S M R G F A P, F5 and Alt+C in the game, and then the same elsewhere: there they must not be taken")?
     let d = win.Desk.open()?
     d.keys.pick(.Some("F5"))
     d.keys.with_sheet(true)
@@ -126,7 +125,7 @@ fn keys() needs { win.Windows, std.sys.Host } fails { std.sys.IoError, win.Faile
         match e {
             .Hit { what } => {
                 say("shortcut: $what")?
-                if what == "ask" { say("copied: ${win.copy_item()}, Alt held: ${win.held([0x12])}")? }
+                if what == "craft" { say("copied: ${win.copy_item()}, Alt held: ${win.held([0x12])}")? }
             }
             .Copied => say("something was copied, ${d.clipboard_text().len()} bytes of text")?
             _ => ()

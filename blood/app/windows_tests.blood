@@ -167,7 +167,7 @@ test "a window is always whole inside the game" {
 test "the settings of the Python version are understood, and ours come back the same" {
     let old = "{\"unit\": \"exalted\", \"league\": \"Test\", \"craft_at\": [0.39, 0.12], \"wishes\": {\"Rings\": [[[\"p|# to maximum life\"], 2, 0, \"life t2\"]]}, \"base_ex\": 20.0, \"alt_e\": false, \"price_at\": null}"
     let s = app.settings.Settings.from_json(old)
-    assert s.unit == "exalted" && s.league == "Test" && !s.alt_e && s.base_ex == 20.0 && s.price_at == .None && s.craft_at == .Some((0.39, 0.12))
+    assert s.unit == "exalted" && s.league == "Test" && s.base_ex == 20.0 && s.price_at == .None && s.craft_at == .Some((0.39, 0.12))
     let again = app.settings.Settings.from_json(s.to_json())
     assert again.to_json() == s.to_json()
     assert s.prices && !app.settings.Settings.from_json("{\"prices\": false}").prices && !app.settings.Settings.from_json(app.settings.Settings { prices: false }.to_json()).prices

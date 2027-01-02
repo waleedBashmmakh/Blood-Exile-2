@@ -1,3 +1,4 @@
+import { clearRebuilt, matchExits, rebuild } from './connections.mjs'
 import { minimum, paths, recordedRoom, tile } from './engine.mjs'
 import { rooms, offered, medallionRooms } from './rooms.mjs'
 import { medallions, runLayout } from './state.mjs'
@@ -21,6 +22,13 @@ function readTile(card, previous) {
   return recordedRoom(tile(id, t, mask))
 }
 
+function readPath(board, card, previous, next, i) {
+  const path = previous?.id === 'path' ? { ...matchExits(board, previous, i, next.mask) } : next
+  if (card.mask) path.seen = true
+  if (card.converted) return rebuild(path)
+  return card.converted === false ? clearRebuilt(path) : path
+}
+
 function readBoard(state, cells) {
   const board = state.run ? Object.assign(state.board.slice(), state.run.edits) : state.board
   const edits = {}
@@ -30,9 +38,10 @@ function readBoard(state, cells) {
     if (!Number.isInteger(i) || i < 0 || i >= board.length || key !== String(i)) return
     const old = state.board[i]
     const previous = board[i]?.id !== card?.id && old?.id === card?.id ? old : board[i]
-    const next = readTile(card, previous)
+    let next = readTile(card, previous)
     if (i === 76 && !(next?.id === 'path' && next.mask & 4)) continue
     if (next === undefined) return
+    if (i !== 76 && next?.id === 'path') next = readPath(state.board, card, previous, next, i)
     if (singleRooms.has(next?.id)) {
       if (seen.has(next.id)) return
       seen.add(next.id)
@@ -55,6 +64,7 @@ function updateRun(state, edits) {
       card?.mask === old?.mask &&
       card?.t === old?.t &&
       card?.converted === old?.converted &&
+      card?.seen === old?.seen &&
       card?.upgraded === old?.upgraded
     ) {
       delete run.edits[i]

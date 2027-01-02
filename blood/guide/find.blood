@@ -1,0 +1,91 @@
+/// The search over the areas and their bosses, the game's own objectives, the Atlas and the Ritual chain.
+namespace guide
+
+/// Something that was found. `rank`: 0 is the thing itself. `steps`: how many areas away it lies, when that is known.
+pub struct Hit {
+    pub rank: u64
+    pub kind: str
+    pub title: str
+    pub text: str
+    pub place: str
+    pub code: Option<str>
+    pub steps: Option<u64>
+}
+
+priv struct Search { parts: Vec<str>, whole: str, far: Map<str, u64>, out: Vec<Hit> = [] }
+
+priv fn Search.add(mut f: Search, kind: str, title: str, text: str, place: str, code: Option<str> = .None) {
+    let hay = items.re.lower(words_of([title.clone(), text.clone(), place.clone()], " "))
+    for p in f.parts { if !hay.contains(p) { return } }
+    let low = items.re.lower(title)
+    let all = true
+    for p in f.parts { if !low.contains(p) { all = false } }
+    let rank: u64 = if low == f.whole { 0 } else if low.starts_with(f.whole) { 1 } else if " $low ".contains(" ${f.whole} ") { 2 } else if all { 3 } else { 4 }
+    let steps: Option<u64> = if code is .Some(c) { f.far.get_cloned(c) } else { .None }
+    let code: Option<str> = if code is .Some(c) { .Some("$c") } else { .None }
+    f.out.push(Hit { rank, kind: "$kind", title: "$title", text: "$text", place: "$place", code, steps })
+}
+
+/// Those that are not empty, with this between them.
+priv fn words_of(list: [str], between: str) -> str { std.text.join([x.clone() for x in list if !x.is_empty()], between) }
+
+/// How an area reads in one line: its act, what kind of place it is and its level.
+pub fn Guide.where_is(g: Guide, code: str) -> str {
+    let .Some(a) = g.areas.get_view(code) else { return "" }
+    let act = if a.hideout { "" } else if a.act >= 1 && a.act <= 6 { "act ${a.act}" } else if a.act == 10 { "endgame" } else { "" }
+    words_of([act, if a.town { "town" } else { "" }, if a.hideout { "hideout" } else { "" }, if a.map { "map" } else { "" }, if a.unique { "unique map" } else { "" }, if a.level != 0 { "area level ${a.level}" } else { "" }], " · ")
+}
+
+/// Everything the game's files hold under these words, the surest match first. `here`: where the player is, to say
+/// how many areas away each place lies.
+pub fn Guide.find(g: Guide, words: str, most: u64 = 40, here: Option<str> = .None) -> Vec<Hit> {
+    let parts: Vec<str> = [p.clone() for p in items.re.Re.new(r"\s+", "").split(items.re.lower(words)) if !p.is_empty()]
+    if parts.is_empty() { return [] }
+    let whole = std.text.join(parts, " ")
+    let f = Search { parts, whole, far: if here is .Some(h) { g.steps(h) } else { Map.new() } }
+
+    for code in g.areas.keys_view() {
+        let .Some(a) = g.areas.get_view(code) else { continue }
+        let place = g.where_is(code)
+        f.add("Area", a.n, a.about, place, .Some(code.clone()))
+        for b in a.boss { f.add("Boss", b, "", "in ${a.n}, $place", .Some(code.clone())) }
+    }
+    for id in g.quests.keys_view() {
+        let .Some(q) = g.quests.get_view(id) else { continue }
+        for s in q.states {
+            let code: Option<str> = if s.areas.is_empty() { .None } else { .Some(s.areas[0].clone()) }
+            let place = if s.areas.is_empty() { q.name.clone() } else { "${q.name}, in ${g.names(s.areas)}" }
+            f.add("Objective", if s.msg.is_empty() { s.text.clone() } else { s.msg.clone() }, s.text, place, code)
+        }
+    }
+    for node in g.atlas.nodes.keys_view() {
+        let .Some(got) = g.atlas_node(node) else { continue }
+        let place = words_of([std.text.join(got.biomes, ", "), if got.tower.is_empty() { "" } else { "tower ${got.tower}" }, if got.maps.is_empty() { "no fixed map" } else { "" }], " · ")
+        let text: Vec<str> = [got.objective_text.clone(), got.flavour.clone()]
+        for c in got.content { text.push(c.clone()) }
+        f.add("Atlas", if got.maps.is_empty() { "node ${got.node}" } else { std.text.join(got.maps, ", ") }, words_of(text, " "), place)
+    }
+    for id in g.atlas.objectives.keys_view() {
+        if g.atlas.objectives.get_view(id) is .Some(o) { f.add("Atlas objective", id, o.text, "what a map asks of you") }
+    }
+    for id in g.atlas.biomes.keys_view() {
+        if g.atlas.biomes.get_view(id) is .Some(b) { f.add("Biome", b.name, "", if b.area.is_empty() { "" } else { "its area is ${g.name(b.area)}" }) }
+    }
+    for r in g.atlas.reveals { f.add("Reveal", r.id, "", if r.areas.is_empty() { "" } else { "in ${g.names(r.areas)}" }) }
+    for id in g.ritual.items.keys_view() {
+        let .Some(i) = g.ritual.items.get_view(id) else { continue }
+        let parts = id.split("/")
+        let last = parts.pop() ?? ""
+        f.add("Ritual item", if i.name.is_empty() { last } else { i.name.clone() }, i.says, "the Ritual chain")
+    }
+
+    f.out.sort_by { a, b =>
+        let first = a.rank.cmp(b.rank)
+        if first != .Equal { return first }
+        let second = std.text.char_count(a.title).cmp(std.text.char_count(b.title))
+        if second != .Equal { second } else { a.kind.cmp(b.kind) }
+    }
+    let out = move f.out
+    out.truncate(std.num.min(most, out.len()))
+    out
+}

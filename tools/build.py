@@ -18,7 +18,7 @@ SRC = Path(__file__).resolve().parent.parent
 OUT, DIST = SRC / "build" / "Blood-Exile-2", SRC / "dist"
 PYTHON = "3.14.4"
 PYTHON_SHA256 = "cda80a9b1e75c0f1b4f9872ca1b417f0d19bce32facc811aea9180e70fad5fb9"
-APP = ["overlay.py", "crafting.py", "craft_view.py", "craft_worker.py", "board.py", "market.py", "price_view.py", "itemtext.py", "spot.py", "crystals.py", "hello.py", "history.py", "look.py", "mapreader.py", "prices.py", "reader.py", "screen.py", "sheet.py", "sheet_view.py", "temple.py", "tracker.py", "tracker_view.py", "uniques.py", "update.py", "watcher.py", "temple_bridge.js",
+APP = ["overlay.py", "crafting.py", "craft_view.py", "craft_worker.py", "board.py", "market.py", "price_view.py", "itemtext.py", "spot.py", "crystals.py", "guide.py", "hello.py", "history.py", "look.py", "mapreader.py", "prices.py", "reader.py", "screen.py", "sheet.py", "sheet_view.py", "temple.py", "tracker.py", "tracker_view.py", "uniques.py", "update.py", "watcher.py", "temple_bridge.js",
        "temple_skin.css", "README.md", "VERSION", "requirements.txt", "data", "temple"]
 QT = {"Core", "Gui", "Widgets", "Network", "WebEngineCore", "WebEngineWidgets", "WebChannel", "WebChannelQuick", "Positioning",
       "PrintSupport", "Quick", "QuickWidgets", "Qml", "QmlModels", "QmlMeta", "QmlWorkerScript", "OpenGL", "OpenGLWidgets", "Svg"}

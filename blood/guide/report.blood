@@ -1,0 +1,203 @@
+/// Everything in words, line for line as `python guide.py` prints it.
+namespace guide
+
+priv fn line(mut out: str, text: str) {
+    out.push(text)
+    out.push("\n")
+}
+
+/// Whether nobody can walk away from here: a hideout, or a map.
+priv fn alone(g: Guide, here: str) -> bool { g.steps(here).len() <= 1 }
+
+/// How far away a place is, in words.
+priv fn away(steps: u64) -> str { if steps == 1 { "next door" } else { "${steps.to_i64() - 1} areas on" } }
+
+/// What to say about where the player is.
+pub fn report(g: Guide, p: Place, most: u64 = 8) -> str {
+    let out = ""
+    let code = p.code ?? ""
+    let name = g.name(code)
+    line(mut out, "Where: $name${if code.is_empty() { "" } else { "  [$code]" }}${if p.level != 0 { "  level ${p.level}" } else { "" }}")
+    let .Some(a) = g.areas.get_view(code) else {
+        line(mut out, "  The game's files do not know this area.")
+        return out
+    }
+    line(mut out, "  ${g.where_is(code)}")
+    if !a.about.is_empty() { line(mut out, "  ${a.about}") }
+    if p.scene is .Some(s) && s != name { line(mut out, "  Drawn over it: $s") }
+    if !p.focus { line(mut out, "  The game window is not in front.") }
+    if !a.boss.is_empty() {
+        let bosses: Vec<str> = ["$b${if p.slain.contains(b) { " (killed)" } else { "" }}" for b in a.boss]
+        line(mut out, "Bosses here: ${std.text.join(bosses, ", ")}")
+    }
+    let todo = g.objectives(code)
+    if !todo.is_empty() {
+        line(mut out, "What the game says to do here:")
+        for o in todo { line(mut out, "  [${o.quest}] ${o.state.text}") }
+    }
+    let ways = g.ways(code)
+    if !ways.is_empty() { line(mut out, "Ways on: ${g.names(ways)}") }
+    let ahead: Vec<Ahead> = if p.seen.is_empty() { [] } else { g.ahead(code, p.seen, most) }
+    if !ahead.is_empty() {
+        line(mut out, "Not entered yet, the nearest first (a guess: the log has no quest flags):")
+        for x in ahead { line(mut out, "  [${x.quest}] ${x.text}  — ${g.name(x.area)}, ${away(x.steps)}") }
+    } else if ways.is_empty() {
+        line(mut out, "The files give no way on foot from here: a hideout or a map is left by the world map, not by the areas that join it.")
+    }
+    out
+}
+
+/// The Ritual chain, in the game's own words.
+pub fn ritual_report(g: Guide) -> str {
+    let out = ""
+    let h = g.head_of_the_king()
+    line(mut out, "\n${h.name}")
+    line(mut out, "  ${h.says}")
+    if !h.picked_up.is_empty() { line(mut out, "  Picked up in ${g.name(h.picked_up_in)}: ${h.picked_up}") }
+    if !h.placed.is_empty() { line(mut out, "  Used in ${g.name(h.placed_in)}: ${h.placed}") }
+    if !h.door.is_empty() { line(mut out, "  The game calls the place “${h.door}” and asks: “${h.door_says}”. Without it: “${h.door_wants}”.") }
+    line(mut out, "The other things of the chain:")
+    for id in g.ritual.items.keys_view() {
+        if g.ritual.items.get_view(id) is .Some(i) && !i.name.is_empty() && i.name != h.name { line(mut out, "  ${i.name}: ${i.says}") }
+    }
+    for (key, label) in [("TributeButtonPopup", "At a Ritual"), ("EndgameForestRevealNeedAudience", "On the Atlas"), ("EndgameForestRevealNeedToRevealQuestFirst", "On the Atlas"),
+        ("RitualWendigoBossFightStartButton", "At the effigy"), ("RitualCollectedPointsTitle", "Ritual points"), ("AtlasPassiveEndgameRitualMemoryLineMapsChosen", "An Atlas passive")] {
+        let said = g.word(key)
+        if !said.is_empty() { line(mut out, "  $label: $said".replace("\n", " ")) }
+    }
+    let steps = g.ritual_steps()
+    line(mut out, "The chain, first step first (${steps.len()} steps, all from the game's files):")
+    for i in 0..steps.len() {
+        let n = i + 1
+        line(mut out, "  ${if n < 10 { " " } else { "" }}$n. ${steps[i].text}${if steps[i].areas.is_empty() { "" } else { "  [${g.names(steps[i].areas)}]" }}")
+    }
+    out
+}
+
+/// What the Atlas holds, or what it holds under a word.
+pub fn atlas_report(g: Guide, word: str = "", most: u64 = 30) -> str {
+    let out = ""
+    let a: view Atlas = g.atlas
+    if word.is_empty() {
+        line(mut out, "\nThe Atlas, as the game's tables have it")
+        line(mut out, "  ${a.nodes.len()} nodes carry something, ${a.towers.len()} towers reveal them, ${a.maps.len()} maps exist.")
+        let goals = a.objectives.keys()
+        goals.sort()
+        line(mut out, "  Objectives: ${std.text.join(goals, ", ")}")
+        let biomes: Vec<str> = []
+        for id in a.biomes.keys_view() { if a.biomes.get_view(id) is .Some(b) && !b.name.is_empty() && !biomes.contains(b.name) { biomes.push(b.name.clone()) } }
+        biomes.sort()
+        line(mut out, "  Biomes: ${std.text.join(biomes, ", ")}")
+        let towers: Vec<str> = ["${t.reveal} (${t.nodes.len()} nodes)" for t in a.towers]
+        line(mut out, "  Towers: ${std.text.join(towers, ", ")}")
+        let said: Vec<str> = ["${r.id} in ${g.names(r.areas)}" for r in a.reveals if !r.areas.is_empty()]
+        if !said.is_empty() { line(mut out, "  What gates a reveal, and where it happens: ${std.text.join(said, "; ")}") }
+        let covered: Set<u64> = Set.new()
+        for t in a.towers { for n in t.nodes { covered.insert(n) } }
+        line(mut out, "  The ${a.towers.len()} towers name ${covered.len()} nodes; the other reveals have no list of nodes in the tables.")
+        line(mut out, "  The tables say nothing about where a node lies on the screen: AtlasNode and AtlasRegions are empty in this game.")
+        return out
+    }
+    let found = g.atlas_find(word)
+    let groups: Vec<(NodeFacts, u64)> = []              // nodes that carry the very same thing are said once
+    for r in found {
+        let known = false
+        for i in 0..groups.len() {
+            if !known && same(groups[i].0, r) {
+                groups[i].1 += 1
+                known = true
+            }
+        }
+        if !known { groups.push((r.clone(), 1)) }
+    }
+    line(mut out, "\nThe Atlas holds “$word” in ${found.len()} node(s), ${groups.len()} kind(s) of them:")
+    for i in 0..std.num.min(most, groups.len()) {
+        let (r, many) = groups[i].clone()
+        line(mut out, "  $many node(s) · ${or(std.text.join(r.maps, ", "), "no fixed map")} · ${or(std.text.join(r.biomes, ", "), "no biome")} · tower ${or(r.tower, "none")}")
+        if !r.objective.is_empty() { line(mut out, "    objective: ${or(r.objective_text, r.objective)}") }
+        if !r.content.is_empty() { line(mut out, "    content: ${std.text.join(r.content, ", ")}") }
+        if !r.flavour.is_empty() { line(mut out, "    ${r.flavour}") }
+    }
+    if found.is_empty() { line(mut out, "  nothing under that word") }
+    out
+}
+
+priv fn or(text: str, other: str) -> str { if text.is_empty() { other.clone() } else { text.clone() } }
+
+/// Whether two nodes carry the very same thing.
+priv fn same(a: NodeFacts, b: NodeFacts) -> bool {
+    a.maps == b.maps && a.biomes == b.biomes && a.objective == b.objective && a.tower == b.tower && a.content == b.content && a.flavour == b.flavour
+}
+
+/// What the game's files hold under these words, and how far away each place is.
+pub fn find_report(g: Guide, words: str, here: Option<str> = .None, most: u64 = 40) -> str {
+    let out = ""
+    let found = g.find(words, most, here)
+    let from = if here is .Some(h) { ", counted from ${g.name(h)}" } else { "" }
+    line(mut out, "\n“$words” in the game's files$from: ${found.len()}${if found.len() == most { " (the surest first, more exist)" } else { "" }}")
+    if here is .Some(h) && alone(g, h) {
+        line(mut out, "  ${g.name(h)} joins no other area on foot, so no distances are shown; the list is the whole game, not your surroundings.")
+    }
+    for r in found {
+        let far = if r.steps is .Some(n) && n > 0 { " · ${away(n)}" } else { "" }
+        line(mut out, "  [${r.kind}] ${r.title} — ${r.place}$far")
+        if !r.text.is_empty() && r.text != r.title { line(mut out, "      ${beginning(r.text, 220)}") }
+    }
+    if found.is_empty() { line(mut out, "  nothing under those words") }
+    out
+}
+
+/// The first letters of a text.
+priv fn beginning(text: str, letters: u64) -> str {
+    let out = ""
+    let n: u64 = 0
+    for c in text.chars() {
+        if n == letters { break }
+        std.text.push_char(mut out, c)
+        n += 1
+    }
+    out
+}
+
+/// Every map of the Atlas, whatever the player is doing.
+pub fn maps_report(g: Guide, word: str = "", most: u64 = 300) -> str {
+    let out = ""
+    let found = g.atlas_maps(word)
+    line(mut out, "\n${found.len()} map(s) of the Atlas${if word.is_empty() { "" } else { " under “$word”" }}:")
+    for i in 0..std.num.min(most, found.len()) {
+        let r: view MapCard = found[i]
+        let bits: Vec<str> = [r.name.clone()]
+        if !r.biomes.is_empty() { bits.push("in ${std.text.join(r.biomes, ", ")}") }
+        if !r.next.is_empty() { bits.push("next to ${std.text.join(r.next, ", ")}") }
+        if !r.objective.is_empty() { bits.push(r.objective.clone()) }
+        if !r.tower.is_empty() { bits.push("tower ${r.tower}") }
+        line(mut out, "  ${std.text.join(bits, " · ")}")
+        if !r.content.is_empty() { line(mut out, "    content: ${std.text.join(r.content, ", ")}") }
+        if !r.flavour.is_empty() { line(mut out, "    ${r.flavour}") }
+    }
+    out
+}
+
+/// What the command line says, and the number it ends with. `log`: the game's log, or None.
+pub fn answer(g: Guide, args: [str], log: Option<str>) -> (str, u8) needs { std.sys.Fs } {
+    let what = if args.is_empty() { "" } else { args[0].clone() }
+    let more = if args.is_empty() { "" } else { std.text.join(args[1..args.len()].to_vec(), " ") }
+    if what == "atlas" { return (atlas_report(g, if args.len() > 1 { args[1] } else { "" }), 0) }
+    if what == "maps" { return (maps_report(g, more), 0) }
+    let p = Place.new(log)
+    if what == "find" {
+        let _ = p.read()
+        return (find_report(g, more, p.code), 0)
+    }
+    if args.len() >= 2 {
+        let way = g.route(args[0], args[1])
+        if way.is_empty() { return ("There is no way from ${g.name(args[0])} to ${g.name(args[1])}.\n", 1) }
+        let said: Vec<str> = ["${g.name(c)} [$c]" for c in way]
+        return ("${std.text.join(said, " → ")}\n", 0)
+    }
+    if args.is_empty() {
+        let _ = p.read()
+        if p.code is .None { return ("The log says nothing about an area: is the game running, and was a character picked?\n", 1) }
+    } else { p.code = .Some(what.clone()) }
+    ("${report(g, p)}${ritual_report(g)}", 0)
+}

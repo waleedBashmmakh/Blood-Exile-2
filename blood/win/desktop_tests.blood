@@ -80,8 +80,7 @@ test "shortcuts are claimed and given back as in Python" {
     let stage = std.hot.box_new<Stage>(Stage {})
     provide { Windows } { provide { Play(stage) } {
         let k = HotKeys { hwnd: 5, sheet: true }
-        k.ask(true)                 // the game is not in front: nothing is taken
-        k.craft(true)
+        k.craft(true)               // the game is not in front: nothing is taken
         k.pick(.Some("F5"))
         assert said(stage).is_empty()
         k.claim(true)
@@ -90,18 +89,14 @@ test "shortcuts are claimed and given back as in Python" {
         assert all[1] == "claim 5 1 16387 85" && all[10] == "claim 5 11 16387 80"
         k.claim(true)
         assert said(stage) == []
-        k.ask(true)
-        k.ask(true)
-        assert said(stage) == ["claim 5 12 16385 69"]
+        k.craft(true)
         k.craft(true)
         assert said(stage) == ["claim 5 13 16385 67"]
-        k.ask(false)
-        assert said(stage) == ["free 5 12"]
         k.pick(.None)               // everything goes back, then the Ctrl+Alt keys alone come again
         let again = said(stage)
         assert again[0] == "free 5 13" && again[1] == "free 5 9" && again.len() == 22 && again[12] == "claim 5 1 16387 85"
         k.claim(false)
-        assert !k.on && !k.asking && !k.crafting
+        assert !k.on && !k.crafting
         assert said(stage).len() == 11
         k.pick(.Some("F5"))
         k.with_sheet(false)         // no cheat sheet: G, F and the single key are left to others
@@ -111,16 +106,12 @@ test "shortcuts are claimed and given back as in Python" {
         assert few.len() == 8 && !few.contains("claim 5 7 16387 71") && !few.contains("claim 5 8 16387 70") && !few.contains("claim 5 9 16384 116")
         k.with_sheet(true)
         assert said(stage).len() == 9 + 11 && k.on
-        k.ask(true)
-        let _ = said(stage)
-        k.with_prices(false)        // no prices: Alt+E and Ctrl+Alt+P are left to others
-        k.ask(true)
+        k.with_prices(false)        // no prices: Ctrl+Alt+P is left to others
         let gone = said(stage)
-        assert !k.asking && gone.contains("free 5 12") && gone.contains("free 5 11") && gone.contains("claim 5 10 16387 65") && !gone.contains("claim 5 11 16387 80") && !gone.contains("claim 5 12 16385 69")
+        assert gone.contains("free 5 11") && gone.contains("claim 5 10 16387 65") && !gone.contains("claim 5 11 16387 80")
         k.with_prices(true)
-        k.ask(true)
         let back = said(stage)
-        assert back.contains("claim 5 11 16387 80") && back.contains("claim 5 12 16385 69")
+        assert back.contains("claim 5 11 16387 80")
         k.claim(false)
     } }
     std.hot.box_drop<Stage>(stage)
@@ -129,7 +120,7 @@ test "shortcuts are claimed and given back as in Python" {
 test "words and keys of the shortcuts" {
     let words: Vec<str> = []
     for id in 1..14 { words.push(HotKeys.what(id) ?? "-") }
-    assert words == ["unit", "labels", "planner", "tracker", "missing", "refresh", "sheet", "find", "sheet", "adviser", "prices", "ask", "craft"]
+    assert words == ["unit", "labels", "planner", "tracker", "missing", "refresh", "sheet", "find", "sheet", "adviser", "prices", "-", "craft"]
     assert HotKeys.what(0).is_none() && HotKeys.what(14).is_none()
     assert function_key(.Some("F1")) == .Some(0x70) && function_key(.Some("F11")) == .Some(0x7A)
     for wrong in ["F12", "F0", "F", "", "G5", "Fx"] { assert function_key(.Some(wrong.clone())).is_none() }
